@@ -54,7 +54,7 @@ fn every_contents_option_fills() {
 /// method and the edge band; Parity, other contents and masks run Fill itself.
 #[test]
 fn photocraft_content_aware_runs_the_content_aware_fill_command() {
-    let mut f = defaults([1.0, 0.0, 0.0], None);
+    let mut f = defaults([1.0, 0.0, 0.0], None, None);
     let pixels = json!({"target": "pixels", "layer": 7});
     assert_eq!(f.text("fillMode"), Some("photocraft"));
     assert_eq!(photocraft_params(&f, &pixels), None, "Foreground is Fill's");
