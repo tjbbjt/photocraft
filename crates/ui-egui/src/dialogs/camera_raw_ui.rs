@@ -125,7 +125,11 @@ impl RasterSource for AfterRaster {
     }
 
     fn revision(&self) -> Revision {
-        Revision::of(&(RasterSource::revision(&*self.picture), self.detail().ready))
+        // The canvas asks every frame: a refinement that landed since is taken here, and its
+        // generation makes the canvas read the new pixels.
+        let mut detail = self.detail();
+        detail.poll_latest();
+        Revision::of(&(RasterSource::revision(&*self.picture), detail.ready, detail.generation))
     }
 
     fn damage(&self, since: Revision) -> Option<PixelRect> {
@@ -218,6 +222,8 @@ impl PcRawSource {
         // Before (Y) is the undeveloped proxy, shown through the document's display.
         let before = SharedPicture::new(size);
         before.replace(image(&proxy, proxy_size.0, proxy_size.1, &display), block as u32);
+        let mut detail = detail;
+        detail.proxy_block = block as u32;
         let detail = Arc::new(Mutex::new(detail));
         let picture = SharedPicture::new(size);
         let after = AfterRaster { picture, detail: detail.clone(), display: display.clone() };
@@ -317,7 +323,14 @@ impl RawDevelopSource for PcRawSource {
 
     fn develop(&self, request: &RawPreviewRequest) -> Job<PreviewDone, String> {
         if self.needs_detail(request) {
-            self.detail.lock().unwrap_or_else(std::sync::PoisonError::into_inner).request(&self.ctx, request.revision, &request.settings, &self.inputs);
+            self.detail.lock().unwrap_or_else(std::sync::PoisonError::into_inner).request(
+                &self.ctx,
+                request.revision,
+                &request.settings,
+                &self.inputs,
+                request.visible,
+                request.zoom,
+            );
         }
         // The request's revision only counts source changes; the develops of one source are told apart by this order, so
         // an older job that finishes after a newer one does not replace its result.
