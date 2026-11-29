@@ -10,12 +10,14 @@
 //! A tile is developed with a margin of [`HALO`] texels of the picture around it, cut off after, so
 //! the neighbourhood filters (Clarity, Texture, sharpening) see across its edges.
 //!
-//! The pyramids of every open raw shown are kept (their levels spill to the scratch disk, so the
-//! scratch disk's settings bound them, not a count); a closed document's goes. The smaller levels
-//! (a quarter of the raw's size and less, [`SAVED_FROM`]) are also saved to the preview cache beside
-//! the scratch folder, under the raw file and the settings (what its XMP sidecar holds): opening
-//! the same raws again with the same settings, in this session or a later one, shows them from
-//! the cache. The cache is trimmed oldest first to [`cache_cap`].
+//! RAW Develop is an intermediary step, so a raw's tiles and cache last until the raw is opened
+//! into PhotoCraft ([`forget_raw`]); until then the pyramids of every open raw shown are kept (their
+//! levels spill to the scratch disk, so the scratch disk's settings bound them, not a count), and
+//! a closed document's goes from memory only. The smaller levels (a quarter of the raw's size and
+//! less, [`SAVED_FROM`]) are also saved to the preview cache beside the scratch folder, a folder
+//! per raw file, under the file and the settings (what its XMP sidecar holds): opening the same
+//! raws again with the same settings, in this session or a later one, shows them from the cache.
+//! Past [`cache_cap`] (a safety net: the disk filled before) the files written longest ago go.
 use super::camera_raw_detail_ui::{Coverage, crop_image, develop, develop_at, reduce};
 use craft::imaging::raw::RawDevelopSettings as CameraRaw;
 use craft::ui::canvas::PixelRect as RasterRect;
@@ -338,6 +340,7 @@ impl Pyramid {
         }
         let settings = serde_json::to_string(settings).ok()?;
         let a = self.area;
+        let folder = format!("{:016x}", fnv(raw_path(file).as_bytes()));
         let what = format!(
             "{file}|{settings}|{curve}|{:?}|{}|{},{},{},{}|{level}|{col}|{row}",
             self.source.format(),
@@ -347,7 +350,7 @@ impl Pyramid {
             a.x1,
             a.y1
         );
-        Some(format!("{:016x}.tile", fnv(what.as_bytes())))
+        Some(format!("{folder}/{:016x}.tile", fnv(what.as_bytes())))
     }
 
     /// `tile` from the preview cache, when it holds it for the current settings.
@@ -360,6 +363,21 @@ impl Pyramid {
 /// FNV-1a: a name that stays the same from one build to the next.
 fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// The path part of a file key ([`file_name_key`]): a raw's folder in the preview cache.
+fn raw_path(key: &str) -> &str {
+    key.rsplitn(3, '|').last().unwrap_or(key)
+}
+
+/// Drops RAW Develop's tiles of document `doc` and the preview cache's folder of the raw file at
+/// `path`: the raw was opened into PhotoCraft (or removed from RAW Develop).
+pub(crate) fn forget_raw(doc: photocraft_doc::DocId, path: Option<&str>) {
+    PYRAMIDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(d, _)| *d != doc);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Some(path), Some(dir)) = (path, cache_dir()) {
+        let _ = std::fs::remove_dir_all(dir.join(format!("{:016x}", fnv(path.as_bytes()))));
+    }
 }
 
 /// The raw file at `path` as it is on disk: its path, length and when it was last changed.
@@ -399,7 +417,8 @@ fn save(name: &str, texels: PixelRect, data: &[f32]) {
 fn save_in(dir: &std::path::Path, name: &str, texels: PixelRect, data: &[f32]) {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if std::fs::create_dir_all(dir).is_err() {
+        let file = dir.join(name);
+        if file.parent().is_none_or(|p| std::fs::create_dir_all(p).is_err()) {
             return;
         }
         let n = (texels.width() as usize * texels.height() as usize).max(1);
@@ -415,7 +434,7 @@ fn save_in(dir: &std::path::Path, name: &str, texels: PixelRect, data: &[f32]) {
         // Written aside and moved in, so a reader never sees half a tile.
         let part = dir.join(format!("{name}.part"));
         if std::fs::write(&part, &bytes).is_ok() {
-            let _ = std::fs::rename(&part, dir.join(name));
+            let _ = std::fs::rename(&part, file);
         }
     }
     #[cfg(target_arch = "wasm32")]
@@ -456,9 +475,11 @@ fn trim_cache() {
         let Some(dir) = cache_dir() else { return };
         let cap = cache_cap();
         let _ = std::thread::Builder::new().name("raw-preview-trim".into()).spawn(move || {
-            let Ok(entries) = std::fs::read_dir(&dir) else { return };
-            let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = entries
+            let Ok(folders) = std::fs::read_dir(&dir) else { return };
+            let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = folders
                 .flatten()
+                .filter_map(|f| std::fs::read_dir(f.path()).ok())
+                .flat_map(|entries| entries.flatten())
                 .filter_map(|e| {
                     let meta = e.metadata().ok()?;
                     meta.is_file().then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len(), e.path()))
@@ -568,15 +589,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("photocraft-raw-previews-{}", std::process::id()));
         let texels = PixelRect::new(256, 0, 259, 2);
         let data: Vec<f32> = (0..3 * 2 * 4).map(|i| i as f32 / 24.0).collect();
-        save_in(&dir, "a.tile", texels, &data);
-        let (back, read) = load_from(&dir, "a.tile", 4).expect("the tile reads back");
+        save_in(&dir, "raw/a.tile", texels, &data);
+        let (back, read) = load_from(&dir, "raw/a.tile", 4).expect("the tile reads back");
         assert_eq!(back, texels);
         assert!(read.iter().zip(&data).all(|(a, b)| (a - b).abs() < 1e-4), "within the cache's 16 bits");
-        assert!(load_from(&dir, "a.tile", 3).is_none(), "another channel count is another tile");
-        let path = dir.join("a.tile");
+        assert!(load_from(&dir, "raw/a.tile", 3).is_none(), "another channel count is another tile");
+        let path = dir.join("raw/a.tile");
         let bytes = std::fs::read(&path).unwrap();
         std::fs::write(&path, &bytes[..bytes.len() - 2]).unwrap();
-        assert!(load_from(&dir, "a.tile", 4).is_none(), "a cut-off file is not read");
+        assert!(load_from(&dir, "raw/a.tile", 4).is_none(), "a cut-off file is not read");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
