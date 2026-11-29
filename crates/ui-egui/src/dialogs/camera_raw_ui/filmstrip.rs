@@ -237,54 +237,46 @@ pub(super) fn first_settings(app: &PhotocraftApp, raw: &RawOpen) -> (CameraRaw, 
     (p, None)
 }
 
-/// Open with raws in the filmstrip: the shown one as the dialog has it, then every other with
-/// its own settings. One reply for one raw, `{"opened": [...]}` for several. A raw leaves the
-/// filmstrip once it has opened or its background develop has started: one that fails stays or
-/// comes back there with its settings, so the dialog returns for it (or Cancel still closes it).
-pub(super) fn open_all(app: &mut PhotocraftApp, params: &CameraRaw, raw: &RawOpen, original: &CameraRaw) -> Result<Value, String> {
-    let others: Vec<photocraft_doc::DocId> = app.raw_shelf.iter().map(|h| h.raw.document).filter(|id| *id != raw.document).collect();
-    let first = commit_open_raw(app, params, raw, Some(original));
-    if let Ok(v) = &first {
-        return_on_failure(app, v, original);
-        app.raw_shelf.retain(|h| h.raw.document != raw.document);
-    }
-    if others.is_empty() {
-        if first.is_ok() {
-            super::coming::open_the_rest_plain(app);
-        }
-        return first;
-    }
-    let mut opened = Vec::new();
-    let mut failed = Vec::new();
-    match first {
-        Ok(v) => opened.push(v),
-        Err(e) => failed.push(format!("{}: {e}", raw.name)),
-    }
-    for id in others {
-        let Some(held) = app.raw_shelf.iter().find(|h| h.raw.document == id) else { continue };
-        let (held_raw, kept) = (held.raw.clone(), held.kept.clone());
-        let (p, loaded) = match kept {
-            Some((p, original)) => (p, Some(original)),
-            None => first_settings(app, &held_raw),
+/// Open with raws in the filmstrip: the shown one opens as the dialog has it, as a pick of one
+/// raw opens that one; the others are left as Done leaves them (their settings saved to their
+/// sidecars, and closed), and the raws still on their way stop. The shown raw's reply. When it
+/// fails, the dialog and every raw stay; when its background develop fails later, it comes back to
+/// the filmstrip with its settings.
+pub(super) fn open_shown(app: &mut PhotocraftApp, params: &CameraRaw, raw: &RawOpen, original: &CameraRaw) -> Result<Value, String> {
+    use super::sidecar::Stored;
+    let mut others: Vec<(RawOpen, CameraRaw)> = Vec::new();
+    for held in app.raw_shelf.iter().filter(|h| h.raw.document != raw.document) {
+        let p = match &held.kept {
+            Some((p, _)) => p.clone(),
+            None => first_settings(app, &held.raw).0,
         };
-        match commit_open_raw(app, &p, &held_raw, loaded.as_ref()) {
-            Ok(v) => {
-                return_on_failure(app, &v, loaded.as_ref().unwrap_or(&CameraRaw::default()));
-                opened.push(v);
-                app.raw_shelf.retain(|h| h.raw.document != id);
-            }
-            Err(e) => failed.push(format!("{}: {e}", held_raw.name)),
+        others.push((held.raw.clone(), p));
+    }
+    let mut opened = commit_open_raw(app, params, raw, Some(original))?;
+    return_on_failure(app, &opened, original);
+    app.raw_shelf.clear();
+    super::coming::stop_the_rest(app);
+    let mut unsaved = Vec::new();
+    for (other, p) in &others {
+        if super::sidecar::store_sidecar(app, other, p) == Stored::Failed {
+            // Its settings would be lost: it stays open, as Done keeps a raw whose sidecar failed.
+            unsaved.push(other.name.clone());
+            continue;
+        }
+        if let Some(index) = super::open::document_index(app, other.document) {
+            app.session.close(index);
         }
     }
-    if !failed.is_empty() {
-        let e = failed.join("; ");
-        if opened.is_empty() {
-            return Err(e);
-        }
-        crate::notices::error(app, e);
+    if !unsaved.is_empty() {
+        crate::notices::error(app, crate::i18n::fmt(tl!("Settings could not be saved for {files}; they stay open"), &[("files", &unsaved.join(", "))]));
     }
-    super::coming::open_the_rest_plain(app);
-    Ok(json!({"opened": opened}))
+    // The tab index the reply gives moved as the others closed.
+    if let Some(index) = super::open::document_index(app, raw.document) {
+        opened["document"] = json!(index);
+        app.session.set_active(index);
+    }
+    app.sync_views();
+    Ok(opened)
 }
 
 /// Done: saves each raw's settings to its sidecar, as Camera Raw's Done does, and opens none of

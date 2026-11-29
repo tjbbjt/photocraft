@@ -641,7 +641,7 @@ fn finish(app: &mut PhotocraftApp, result: &RawDevelopResult) -> Result<Value, S
                 }
                 reply
             } else {
-                filmstrip::open_all(app, settings, &raw, &original)?
+                filmstrip::open_shown(app, settings, &raw, &original)?
             }
         }
         (_, Target::NewFilter) => {

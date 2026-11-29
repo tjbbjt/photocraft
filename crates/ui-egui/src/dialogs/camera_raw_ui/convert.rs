@@ -272,7 +272,7 @@ fn open_session(
         let (_, current) = film.unwrap_or_default();
         if let Some(hosted) = hosted_mut(app) {
             hosted.set_source(dyn_source);
-            hosted.workspace_mut().show_item(current, settings, original.clone(), demosaic);
+            hosted.workspace_mut().show_item_of(current, PixelSize::new(w as u32, h as u32), settings, original.clone(), demosaic);
         }
     } else {
         let mut open = RawDevelopOpen::new(subject, PixelSize::new(w as u32, h as u32), raw_target, settings).original(original.clone()).navigation(navigation);

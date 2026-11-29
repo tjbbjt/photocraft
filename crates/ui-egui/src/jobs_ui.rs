@@ -878,8 +878,8 @@ pub(crate) fn after_open(
     let opened = crate::i18n::fmt(tl!("Opened {name}"), &[("name", name)]);
     app.ui.status = opened.clone();
     app.ui.status_error = false;
-    // A raw of a set whose Camera Raw dialog closed while it was being developed: Cancel or Done
-    // closes it, Open keeps it as developed with its defaults.
+    // A raw of a set whose Camera Raw dialog closed while it was being developed closes again
+    // (Open opens the shown raw only).
     let after_dialog = crate::camera_raw_ui::after_dialog(app, path);
     if after_dialog == Some(crate::camera_raw_ui::AfterDialog::Close) {
         if let Some(i) = app.session.documents().iter().position(|st| st.doc.id == document) {
