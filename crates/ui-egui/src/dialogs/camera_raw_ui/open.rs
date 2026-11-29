@@ -158,11 +158,13 @@ fn attach_decode(raw: &mut RawOpen) {
 
 /// A raw file as it is on disk: its path, length and when it was last changed.
 type FileKey = (String, u64, Option<std::time::SystemTime>);
+/// A raw's camera tone curve.
+type Curve = std::sync::Arc<Vec<[f32; 2]>>;
 
 /// The camera tone curves of the raws decoded this session, by file: all the preview takes from a decode. A raw
 /// shown again (or decoded ahead, [`decode_ahead`]) is then shown without reading or decoding its file on the UI
 /// thread, which took seconds a switch once the decodes no longer fitted in memory. A few hundred bytes each.
-static CURVES: std::sync::Mutex<Vec<(FileKey, std::sync::Arc<Vec<[f32; 2]>>)>> = std::sync::Mutex::new(Vec::new());
+static CURVES: std::sync::Mutex<Vec<(FileKey, Curve)>> = std::sync::Mutex::new(Vec::new());
 /// Curves remembered at most; the oldest go first.
 const CURVES_MAX: usize = 4096;
 
@@ -179,12 +181,12 @@ fn file_key(path: &str) -> Option<FileKey> {
     }
 }
 
-fn curves() -> std::sync::MutexGuard<'static, Vec<(FileKey, std::sync::Arc<Vec<[f32; 2]>>)>> {
+fn curves() -> std::sync::MutexGuard<'static, Vec<(FileKey, Curve)>> {
     CURVES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The camera tone curve of the raw at `path` when it was decoded this session and has not changed since.
-pub(super) fn known_curve(path: &str) -> Option<std::sync::Arc<Vec<[f32; 2]>>> {
+pub(super) fn known_curve(path: &str) -> Option<Curve> {
     let key = file_key(path)?;
     curves().iter().find(|(k, _)| *k == key).map(|(_, c)| c.clone())
 }
