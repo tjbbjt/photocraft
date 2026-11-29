@@ -328,6 +328,21 @@ pub fn take_kept_decode(bytes: &[u8]) -> Option<Arc<RawDecode>> {
     Some(kept.remove(at))
 }
 
+/// Keeps `decode` again for a later [`take_kept_decode`]: a raw the open-time dialog showed and
+/// left, so showing it again reads its file but does not decode it (seconds for a large raw). The
+/// oldest go first past [`kept_budget`], as with the opens' own.
+pub fn keep_decode(decode: Arc<RawDecode>) {
+    let budget = kept_budget();
+    let mut kept = kept();
+    if kept.iter().any(|d| d.fingerprint == decode.fingerprint) {
+        return;
+    }
+    kept.push(decode);
+    while kept.len() > KEPT_MIN && (kept.len() > KEPT_MAX || kept.iter().map(|d| d.memory()).sum::<u64>() > budget) {
+        kept.remove(0);
+    }
+}
+
 /// Frees every kept decode (the Camera Raw dialog they waited for has closed).
 pub fn drop_kept_decodes() {
     kept().clear();

@@ -147,6 +147,11 @@ pub(super) fn show_raw(app: &mut PhotocraftApp, ctx: &egui::Context, to: usize) 
         return Ok(());
     }
     keep_settings(app);
+    // The raw being left keeps its decode for when it is shown again: taken from the kept ones when it
+    // was shown, it would otherwise be decoded anew each time (seconds for a large raw).
+    if let Some(decode) = app.raw.as_ref().and_then(|s| s.raw_open.as_ref()).and_then(|r| r.decoded.clone()) {
+        photocraft_io::raw::keep_decode(decode);
+    }
     sync_pictures(app, ctx);
     // On success this shows the raw in the workspace. On failure the workspace stays on the raw being left, and
     // the other keeps its place in the filmstrip.
