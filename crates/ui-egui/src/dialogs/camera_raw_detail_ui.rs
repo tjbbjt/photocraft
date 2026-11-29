@@ -228,6 +228,9 @@ impl DetailPreview {
         let cancel = self.cancel.clone();
         let job_cancel = Arc::new(AtomicBool::new(false));
         let stop = job_cancel.clone();
+        // The window the request came from: the workspace has its own, and waking only the main one
+        // left a landed refinement unseen until the next input there.
+        let viewport = ctx.viewport_id();
         let ctx = ctx.clone();
         let (tx, rx) = std::sync::mpsc::channel::<DetailResult>();
         let work = move || {
@@ -240,6 +243,9 @@ impl DetailPreview {
                     develop(&source, raw_curve.as_deref().map(Vec::as_slice), place.region, &params, &inputs, &coverage)
                 } else {
                     let reduced = reduce(&source, place.region, place.scale);
+                    if stopped() {
+                        return Surface::new(source.format());
+                    }
                     let size = PixelRect::new(0, 0, place.region.width().div_ceil(place.scale) as i32, place.region.height().div_ceil(place.scale) as i32);
                     let at = (place.region.x0, place.region.y0, place.scale as i32);
                     develop_at(&reduced, raw_curve.as_deref().map(Vec::as_slice), size, &params, &inputs, &coverage, at)
@@ -249,6 +255,7 @@ impl DetailPreview {
             .map_err(|_| "RAW Develop detail preview failed; the proxy remains available".into());
             if !stopped() {
                 let _ = tx.send(result);
+                ctx.request_repaint_of(viewport);
                 ctx.request_repaint();
             }
         };
