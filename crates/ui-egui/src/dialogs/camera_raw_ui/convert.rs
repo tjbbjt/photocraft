@@ -125,7 +125,7 @@ pub(super) struct RawStart {
 /// The camera tone curve a raw was developed with: Shadows / Highlights act on the raw data in linear light before it, and
 /// the full-size preview retones the whole frame with it, as Open will.
 fn tone_curve(raw: &RawOpen) -> Option<Arc<Vec<[f32; 2]>>> {
-    raw.decoded.as_ref().map(|d| Arc::new(d.tone_curve().to_vec()))
+    raw.decoded.as_ref().map(|d| Arc::new(d.tone_curve().to_vec())).or_else(|| raw.path.as_deref().and_then(super::open::known_curve))
 }
 
 /// The filmstrip tiles of the open-time dialog (one per raw of the set, developed or not, and per

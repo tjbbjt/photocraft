@@ -919,6 +919,22 @@ fn auto_sets_the_light_sliders_from_the_image() {
     assert_eq!(shown(&app), p, "Apply auto tone opens the dialog with Auto's settings");
 }
 
+/// A raw shown again takes its remembered tone curve instead of a decode, but only while its file is as it was:
+/// a file changed since is decoded anew.
+#[test]
+fn a_remembered_curve_holds_only_for_the_file_as_it_was() {
+    let dir = std::env::temp_dir().join(format!("photocraft-curve-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("IMG_0010.dng").to_string_lossy().into_owned();
+    std::fs::write(&path, b"first").unwrap();
+    assert!(super::open::known_curve(&path).is_none());
+    super::open::remember_curve(&path, &[[0.0, 0.0], [0.5, 0.6], [1.0, 1.0]]);
+    assert_eq!(super::open::known_curve(&path).map(|c| c.len()), Some(3));
+    std::fs::write(&path, b"changed, and longer").unwrap();
+    assert!(super::open::known_curve(&path).is_none(), "a changed file is not served the old curve");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_sidecar_fills_the_dialog_and_open_writes_it_back() {
     use std::sync::{Arc, Mutex};

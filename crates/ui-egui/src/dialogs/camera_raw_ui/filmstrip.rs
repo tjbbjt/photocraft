@@ -125,7 +125,13 @@ pub(super) fn sync_pictures(app: &mut PhotocraftApp, ctx: &egui::Context) {
 pub(super) fn open_held(app: &mut PhotocraftApp, ctx: &egui::Context, i: usize) -> Result<(), String> {
     let held = app.raw_shelf.get(i).ok_or("no raw file at that place in the filmstrip")?;
     let (raw, kept) = (held.raw.clone(), held.kept.clone());
-    open_raw_with(app, ctx, raw, kept)
+    let started = std::time::Instant::now();
+    let shown = open_raw_with(app, ctx, raw, kept);
+    log::info!("RAW Develop: showed filmstrip raw {} in {} ms", i + 1, started.elapsed().as_millis());
+    // The raws beside it next, nearest first, in the background.
+    let near = [i + 1, i.wrapping_sub(1), i + 2, i.wrapping_sub(2)];
+    super::open::decode_ahead(near.iter().filter_map(|&j| app.raw_shelf.get(j)).filter_map(|h| h.raw.path.clone()).collect());
+    shown
 }
 
 /// Shows the raw of filmstrip tile `to`; the one being left keeps its settings, and its thumbnail

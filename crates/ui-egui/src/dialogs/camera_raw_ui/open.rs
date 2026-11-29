@@ -131,11 +131,14 @@ pub(super) fn open_raw_with(app: &mut PhotocraftApp, ctx: &egui::Context, mut ra
 }
 
 /// Gives `raw` the decode (the open's kept one, else one made now) the dialog's preview curve and Open's re-develop
-/// share, so the file is decoded once. A raw that already holds its decode, or whose file is gone, is left as it is.
+/// share, so the file is decoded once. A raw that already holds its decode, whose file is gone, or whose curve is
+/// already known ([`known_curve`]) is left as it is: the preview needs only the curve, and Open decodes in its own
+/// background job.
 fn attach_decode(raw: &mut RawOpen) {
-    if raw.decoded.is_some() {
+    if raw.decoded.is_some() || raw.path.as_deref().and_then(known_curve).is_some() {
         return;
     }
+    let started = std::time::Instant::now();
     let file = match (&raw.bytes, &raw.path) {
         (Some(b), _) => Some(std::borrow::Cow::Borrowed(b.as_slice())),
         #[cfg(not(target_arch = "wasm32"))]
@@ -143,9 +146,111 @@ fn attach_decode(raw: &mut RawOpen) {
         _ => None,
     };
     if let Some(b) = file {
-        raw.decoded = photocraft_io::raw::take_kept_decode(&b).or_else(|| photocraft_io::raw::RawDecode::new(&b).ok().map(std::sync::Arc::new));
+        let kept = photocraft_io::raw::take_kept_decode(&b);
+        let how = if kept.is_some() { "kept" } else { "decoded now" };
+        raw.decoded = kept.or_else(|| photocraft_io::raw::RawDecode::new(&b).ok().map(std::sync::Arc::new));
+        log::info!("RAW Develop: {} {how} in {} ms", raw.name, started.elapsed().as_millis());
+    }
+    if let (Some(d), Some(p)) = (&raw.decoded, raw.path.as_deref()) {
+        remember_curve(p, d.tone_curve());
     }
 }
+
+/// A raw file as it is on disk: its path, length and when it was last changed.
+type FileKey = (String, u64, Option<std::time::SystemTime>);
+
+/// The camera tone curves of the raws decoded this session, by file: all the preview takes from a decode. A raw
+/// shown again (or decoded ahead, [`decode_ahead`]) is then shown without reading or decoding its file on the UI
+/// thread, which took seconds a switch once the decodes no longer fitted in memory. A few hundred bytes each.
+static CURVES: std::sync::Mutex<Vec<(FileKey, std::sync::Arc<Vec<[f32; 2]>>)>> = std::sync::Mutex::new(Vec::new());
+/// Curves remembered at most; the oldest go first.
+const CURVES_MAX: usize = 4096;
+
+fn file_key(path: &str) -> Option<FileKey> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let meta = std::fs::metadata(path).ok()?;
+        Some((path.to_string(), meta.len(), meta.modified().ok()))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn curves() -> std::sync::MutexGuard<'static, Vec<(FileKey, std::sync::Arc<Vec<[f32; 2]>>)>> {
+    CURVES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The camera tone curve of the raw at `path` when it was decoded this session and has not changed since.
+pub(super) fn known_curve(path: &str) -> Option<std::sync::Arc<Vec<[f32; 2]>>> {
+    let key = file_key(path)?;
+    curves().iter().find(|(k, _)| *k == key).map(|(_, c)| c.clone())
+}
+
+pub(super) fn remember_curve(path: &str, curve: &[[f32; 2]]) {
+    let Some(key) = file_key(path) else { return };
+    let mut curves = curves();
+    if curves.iter().any(|(k, _)| *k == key) {
+        return;
+    }
+    curves.push((key, std::sync::Arc::new(curve.to_vec())));
+    if curves.len() > CURVES_MAX {
+        curves.remove(0);
+    }
+}
+
+/// Decodes the raws at `paths` in the background, one at a time, for their curves ([`known_curve`]), so showing one
+/// of them next needs no decode on the UI thread. The latest call's list replaces an earlier one still waiting; a
+/// raw whose curve is known is passed over, and the work stops while memory runs short ([`AHEAD_MIN_FREE`]). The
+/// decodes themselves are dropped: Open decodes again in its own background job.
+pub(super) fn decode_ahead(paths: Vec<String>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static AHEAD: std::sync::Mutex<(Vec<String>, bool)> = std::sync::Mutex::new((Vec::new(), false));
+        let lock = || AHEAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ahead = lock();
+        ahead.0 = paths;
+        if ahead.1 || ahead.0.is_empty() {
+            return;
+        }
+        ahead.1 = true;
+        drop(ahead);
+        let work = move || {
+            loop {
+                let next = {
+                    let mut ahead = lock();
+                    let short = photocraft_io::memory::available().is_some_and(|a| a < AHEAD_MIN_FREE);
+                    if ahead.0.is_empty() || short {
+                        ahead.0.clear();
+                        ahead.1 = false;
+                        return;
+                    }
+                    ahead.0.remove(0)
+                };
+                if known_curve(&next).is_some() {
+                    continue;
+                }
+                let started = std::time::Instant::now();
+                let Ok(bytes) = std::fs::read(&next) else { continue };
+                if let Ok(decode) = photocraft_io::raw::RawDecode::new(&bytes) {
+                    remember_curve(&next, decode.tone_curve());
+                    log::info!("RAW Develop: decoded {next} ahead in {} ms", started.elapsed().as_millis());
+                }
+            }
+        };
+        if std::thread::Builder::new().name("raw-decode-ahead".into()).spawn(work).is_err() {
+            lock().1 = false;
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    drop(paths);
+}
+
+/// Memory that must be left free to decode a raw ahead (a large raw's decode takes a few GiB while it is made).
+#[cfg(not(target_arch = "wasm32"))]
+const AHEAD_MIN_FREE: u64 = 6 << 30;
 
 pub(super) fn document_index(app: &PhotocraftApp, id: photocraft_doc::DocId) -> Option<usize> {
     app.session.documents().iter().position(|st| st.doc.id == id)
