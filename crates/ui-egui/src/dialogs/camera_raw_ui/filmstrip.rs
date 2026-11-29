@@ -101,7 +101,20 @@ pub(super) fn sync_pictures(app: &mut PhotocraftApp, ctx: &egui::Context) {
             }
         }
     }
+    // A raw that finished opening after the dialog opened follows the set's tiles in the order;
+    // its tile is added once, at the end, where that order has it.
+    let names: Vec<String> = super::coming::tile_order(app)
+        .iter()
+        .map(|tile| match *tile {
+            TileRef::Ready(s) => app.raw_shelf[s].raw.name.clone(),
+            TileRef::Coming(i) => app.raw_coming.tiles[i].name.clone(),
+        })
+        .collect();
     let Some(workspace) = app.framework.dialogs.get_mut::<super::Hosted>() else { return };
+    let shown = workspace.workspace().item_count();
+    for name in names.into_iter().skip(shown) {
+        workspace.workspace_mut().push_item(craft::imaging::ui::raw_develop::RawFilmItem::new(name));
+    }
     for (at, tex, edited) in pictures {
         workspace.workspace_mut().set_item_picture(at, tex, edited);
     }

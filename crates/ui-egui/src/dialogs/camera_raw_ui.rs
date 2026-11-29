@@ -580,8 +580,8 @@ pub(crate) fn take_with(app: &mut PhotocraftApp, ctx: &egui::Context) -> Option<
         sidecar::report_file_error(app, outcome);
     }
     let mut reply = None;
-    // PLAN: raws queued with `queue_open_dialog` after the workspace opened are not in its filmstrip: the workspace has no call to add a tile
-    // (owner: dialogs-w17). The raws of one File › Open have their tiles from the start (`coming`), so this only leaves out later opens.
+    // Raws queued with `queue_open_dialog` after the workspace opened get their tiles at the end of the filmstrip
+    // (`filmstrip::sync_pictures`); the raws of one File › Open have theirs from the start (`coming`).
     if app.raw.as_ref().is_some_and(|s| s.target == Target::OpenRaw) {
         // A tile picked before its raw was developed shows once it is.
         if let Some(at) = coming::take_wanted(app)
