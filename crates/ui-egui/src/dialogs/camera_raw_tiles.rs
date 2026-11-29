@@ -42,6 +42,15 @@ const SHOWN_MAX: usize = 512;
 /// A level's tile: the level (its reduction, a power of two) and the tile's column and row.
 type TileAt = (u32, i32, i32);
 
+/// Where [`Pyramid::paint`] draws: `out` holds `region` at one texel per `factor` document pixels,
+/// shown through `display`.
+struct Out<'a> {
+    region: RasterRect,
+    factor: u32,
+    display: &'a photocraft_engine::display_color::CanvasDisplay,
+    out: &'a mut ColorImage,
+}
+
 /// One raw's pyramid.
 pub(crate) struct Pyramid {
     /// The document's pixels the develops read, and the previewed area.
@@ -67,7 +76,12 @@ struct State {
     wanted: Vec<TileAt>,
     workers: usize,
     wake: Option<(Context, ViewportId)>,
+    /// What changed lately: the revision each change made, and the document pixels it changed.
+    log: std::collections::VecDeque<(u64, PixelRect)>,
 }
+
+/// Changes [`State::log`] remembers.
+const LOG_MAX: usize = 1024;
 
 /// One level: its developed texels, at one per `level` document pixels from the area's corner,
 /// and which tiles are done.
@@ -131,6 +145,7 @@ impl Pyramid {
                 wanted: Vec::new(),
                 workers: 0,
                 wake: None,
+                log: std::collections::VecDeque::new(),
             }),
             landed: AtomicU64::new(0),
         }
@@ -155,8 +170,27 @@ impl Pyramid {
         state.inputs = *inputs;
         state.levels.clear();
         state.wanted.clear();
-        drop(state);
-        self.landed.fetch_add(1, Ordering::Relaxed);
+        let now = self.landed.fetch_add(1, Ordering::Relaxed) + 1;
+        let area = self.area;
+        state.note(now, area);
+    }
+
+    /// The document pixels changed since the revision `then` matches, as one rectangle: empty when
+    /// nothing changed, `None` when it is older than what is remembered.
+    pub(crate) fn damage_since(&self, then: impl Fn(u64) -> bool) -> Option<PixelRect> {
+        let state = self.state();
+        let now = self.landed.load(Ordering::Relaxed);
+        if then(now) {
+            return Some(PixelRect::new(0, 0, 0, 0));
+        }
+        let mut changed: Option<PixelRect> = None;
+        for &(at, rect) in state.log.iter().rev() {
+            changed = Some(changed.map_or(rect, |c| c.union(&rect)));
+            if then(at.wrapping_sub(1)) {
+                return changed;
+            }
+        }
+        None
     }
 
     /// A number that changes as tiles land or the settings change.
@@ -166,7 +200,10 @@ impl Pyramid {
 
     /// Draws over `out` (the proxy's pixels of `region`, one texel per `factor` document pixels)
     /// the developed tiles of the level nearest `factor` that are done, and asks for those that are
-    /// not. Nothing for a factor at or past `coarsest` (the proxy is as fine).
+    /// not. Where a tile isn't done, a done tile of a coarser level stands in for it (sharper than
+    /// the proxy). The ring of tiles around the view is asked for after the view's, so a pan finds
+    /// them done, and the level four times coarser after those, for the next pan or zoom out.
+    /// Nothing for a factor at or past `coarsest` (the proxy is as fine).
     pub(crate) fn paint(
         self: &Arc<Self>,
         region: RasterRect,
@@ -183,57 +220,128 @@ impl Pyramid {
         if want.is_empty() {
             return;
         }
-        let span = TILE * level as i32;
-        let (ax, ay) = (self.area.x0, self.area.y0);
-        let (c0, r0) = ((want.x0 - ax).div_euclid(span), (want.y0 - ay).div_euclid(span));
-        let (c1, r1) = ((want.x1 - 1 - ax).div_euclid(span), (want.y1 - 1 - ay).div_euclid(span));
         let mut state = self.state();
         if state.settings.is_none() {
             return;
         }
-        let mut asked = false;
+        let (c0, r0, c1, r1) = self.tiles_over(want, level);
+        let mut to = Out { region, factor, display, out };
+        let mut missing = Vec::new();
         for row in r0..=r1 {
             for col in c0..=c1 {
-                let mut done = state.levels.get(&level).is_some_and(|l| l.done.contains(&(col, row)));
-                if !done && let Some((texels, data)) = self.load((level, col, row), &state) {
-                    let lv = state.levels.entry(level).or_insert_with(|| Level::new(self.source.format()));
-                    lv.pixels.write_region(texels, &data);
-                    lv.done.insert((col, row));
-                    done = true;
-                }
-                if !done {
-                    let tile = (level, col, row);
-                    if let Some(at) = state.wanted.iter().position(|t| *t == tile) {
-                        state.wanted.remove(at);
-                    }
-                    state.wanted.push(tile);
-                    asked = true;
+                let tile = (level, col, row);
+                if self.done_or_cached(tile, &mut state) {
+                    self.draw(tile, &mut state, want, &mut to);
                     continue;
                 }
-                // The whole tile in level texels, converted for the screen once.
-                let tile_doc = PixelRect::new(ax + col * span, ay + row * span, ax + (col + 1) * span, ay + (row + 1) * span).intersect(&self.area);
-                let s = level as i32;
-                let texels = PixelRect::new((tile_doc.x0 - ax) / s, (tile_doc.y0 - ay) / s, (tile_doc.x1 - ax + s - 1) / s, (tile_doc.y1 - ay + s - 1) / s);
-                let Some(lv) = state.levels.get_mut(&level) else { continue };
-                let img = match lv.shown.get(&(col, row)) {
-                    Some(img) => img.clone(),
-                    None => {
-                        let img = Arc::new(crop_image(&lv.pixels, texels, display));
-                        if lv.shown.len() >= SHOWN_MAX
-                            && let Some(old) = lv.shown.keys().next().copied()
-                        {
-                            lv.shown.remove(&old);
-                        }
-                        lv.shown.insert((col, row), img.clone());
-                        img
+                missing.push(tile);
+                // A coarser level's tile over it, while it develops.
+                let mut coarser = level * 2;
+                while coarser < coarsest {
+                    let span = TILE * coarser as i32;
+                    let (cx, cy) = self.corner_of(tile);
+                    let over = (coarser, (cx - self.area.x0).div_euclid(span), (cy - self.area.y0).div_euclid(span));
+                    if self.done_or_cached(over, &mut state) {
+                        self.draw(over, &mut state, want.intersect(&self.tile_rect(tile)), &mut to);
+                        break;
                     }
-                };
-                write_texels(out, region, factor, tile_doc.intersect(&want), &img, texels, (ax, ay, level));
+                    coarser *= 2;
+                }
             }
         }
-        if asked {
+        // Asked for: the view's tiles last (developed first), the ring around it before them, and
+        // the coarser level first of all.
+        let mut asked: Vec<TileAt> = Vec::new();
+        if level * 4 < coarsest {
+            let (a0, b0, a1, b1) = self.tiles_over(want, level * 4);
+            asked.extend((b0..=b1).flat_map(|r| (a0..=a1).map(move |c| (level * 4, c, r))));
+        }
+        let (n_cols, n_rows) = self.tile_count(level);
+        for row in (r0 - 1).max(0)..=(r1 + 1).min(n_rows - 1) {
+            for col in (c0 - 1).max(0)..=(c1 + 1).min(n_cols - 1) {
+                if row < r0 || row > r1 || col < c0 || col > c1 {
+                    asked.push((level, col, row));
+                }
+            }
+        }
+        asked.extend(missing);
+        let mut any = false;
+        for tile in asked {
+            if state.levels.get(&tile.0).is_some_and(|l| l.done.contains(&(tile.1, tile.2))) {
+                continue;
+            }
+            if let Some(at) = state.wanted.iter().position(|t| *t == tile) {
+                state.wanted.remove(at);
+            }
+            state.wanted.push(tile);
+            any = true;
+        }
+        if any {
             self.start(&mut state);
         }
+    }
+
+    /// The columns and rows of `level`'s tiles over `rect` (first and last, inclusive).
+    fn tiles_over(&self, rect: PixelRect, level: u32) -> (i32, i32, i32, i32) {
+        let span = TILE * level as i32;
+        let (ax, ay) = (self.area.x0, self.area.y0);
+        ((rect.x0 - ax).div_euclid(span), (rect.y0 - ay).div_euclid(span), (rect.x1 - 1 - ax).div_euclid(span), (rect.y1 - 1 - ay).div_euclid(span))
+    }
+
+    /// How many tiles `level` has across and down.
+    fn tile_count(&self, level: u32) -> (i32, i32) {
+        let span = TILE * level as i32;
+        ((self.area.width() as i32 + span - 1) / span, (self.area.height() as i32 + span - 1) / span)
+    }
+
+    /// The document pixels `tile` covers.
+    fn tile_rect(&self, (level, col, row): TileAt) -> PixelRect {
+        let span = TILE * level as i32;
+        let (ax, ay) = (self.area.x0, self.area.y0);
+        PixelRect::new(ax + col * span, ay + row * span, ax + (col + 1) * span, ay + (row + 1) * span).intersect(&self.area)
+    }
+
+    fn corner_of(&self, tile: TileAt) -> (i32, i32) {
+        let r = self.tile_rect(tile);
+        (r.x0, r.y0)
+    }
+
+    /// Whether `tile` is done, taking it from the preview cache if it holds it.
+    fn done_or_cached(&self, tile: TileAt, state: &mut State) -> bool {
+        let (level, col, row) = tile;
+        if state.levels.get(&level).is_some_and(|l| l.done.contains(&(col, row))) {
+            return true;
+        }
+        let Some((texels, data)) = self.load(tile, state) else { return false };
+        let lv = state.levels.entry(level).or_insert_with(|| Level::new(self.source.format()));
+        lv.pixels.write_region(texels, &data);
+        lv.done.insert((col, row));
+        true
+    }
+
+    /// Draws the part of done `tile` within `within` into `to`, converting the tile for the screen
+    /// once.
+    fn draw(&self, tile: TileAt, state: &mut State, within: PixelRect, to: &mut Out<'_>) {
+        let (level, col, row) = tile;
+        let (ax, ay) = (self.area.x0, self.area.y0);
+        let tile_doc = self.tile_rect(tile);
+        let s = level as i32;
+        let texels = PixelRect::new((tile_doc.x0 - ax) / s, (tile_doc.y0 - ay) / s, (tile_doc.x1 - ax + s - 1) / s, (tile_doc.y1 - ay + s - 1) / s);
+        let Some(lv) = state.levels.get_mut(&level) else { return };
+        let img = match lv.shown.get(&(col, row)) {
+            Some(img) => img.clone(),
+            None => {
+                let img = Arc::new(crop_image(&lv.pixels, texels, to.display));
+                if lv.shown.len() >= SHOWN_MAX
+                    && let Some(old) = lv.shown.keys().next().copied()
+                {
+                    lv.shown.remove(&old);
+                }
+                lv.shown.insert((col, row), img.clone());
+                img
+            }
+        };
+        write_texels(to.out, to.region, to.factor, tile_doc.intersect(&within), &img, texels, (ax, ay, level));
     }
 
     /// Starts background workers while there are tiles to develop, up to half the cores.
@@ -275,11 +383,13 @@ impl Pyramid {
             level.done.insert((tile.1, tile.2));
             let wake = state.wake.clone();
             let name = self.cache_name(tile, &state);
+            let now = self.landed.fetch_add(1, Ordering::Relaxed) + 1;
+            let rect = self.tile_rect(tile);
+            state.note(now, rect);
             drop(state);
             if let Some(name) = name {
                 save(&name, texels, &data);
             }
-            self.landed.fetch_add(1, Ordering::Relaxed);
             log::debug!("RAW Develop: tile {tile:?} in {} ms", started.elapsed().as_millis());
             if let Some((ctx, viewport)) = wake {
                 ctx.request_repaint_of(viewport);
@@ -319,6 +429,15 @@ impl Pyramid {
             out.read_region_into(inner, &mut data);
         }
         Some((texels, data))
+    }
+}
+
+impl State {
+    fn note(&mut self, at: u64, rect: PixelRect) {
+        self.log.push_back((at, rect));
+        if self.log.len() > LOG_MAX {
+            self.log.pop_front();
+        }
     }
 }
 

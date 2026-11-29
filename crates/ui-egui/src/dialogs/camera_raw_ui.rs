@@ -138,8 +138,17 @@ impl RasterSource for AfterRaster {
     }
 
     fn damage(&self, since: Revision) -> Option<PixelRect> {
-        // The refinement and the tiles replace whole regions without a damage record.
-        if self.detail().ready || self.tiles.revision() > 0 { None } else { RasterSource::damage(&*self.picture, since) }
+        // Tiles landing since: only their pixels are read again (a whole view's read for each tile
+        // made panning stutter). Anything else (a new refinement, the proxy) reads it all again.
+        let picture = RasterSource::revision(&*self.picture);
+        let (ready, generation) = {
+            let detail = self.detail();
+            (detail.ready, detail.generation)
+        };
+        if let Some(rect) = self.tiles.damage_since(|k| Revision::of(&(picture, ready, generation, k)) == since) {
+            return Some(PixelRect::new(rect.x0, rect.y0, rect.x1, rect.y1));
+        }
+        if ready || self.tiles.revision() > 0 { None } else { RasterSource::damage(&*self.picture, since) }
     }
 
     fn read(&self, region: PixelRect, factor: u32, out: &mut ColorImage) {
