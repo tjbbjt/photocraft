@@ -145,7 +145,7 @@ impl Solver<'_> {
     pub(super) fn allowed(&self, t: (i32, i32), s: (i32, i32)) -> bool {
         self.reach <= 0
             || ((s.0 - t.0).abs() <= self.reach
-                && self.depth_step(t, s).abs() <= self.rows_of(t)
+                && (self.depth_step(t, s).abs() <= self.rows_of(t) || self.depth.as_ref().is_some_and(|d| d.same_sky(t, s)))
                 && self.depth.as_ref().and_then(|d| d.sky.as_ref()).is_none_or(|k| k.allows(t, s, self.w)))
     }
 
@@ -528,6 +528,29 @@ impl Solver<'_> {
         // The copies are written; the picture beside the hole is put back as it was before it was
         // relit, so the fill is evened out against, and lit like, the picture it really sits in.
         relit.put_back(&mut self.img[..], self.ch);
+        // Sky copied from elsewhere takes this place's light: each copy is shifted by what the
+        // sky's surface gives between where it came from and where it lies.
+        if let Some(depth) = self.depth.as_ref().filter(|d| d.sky_model.is_some()) {
+            let ch = self.ch;
+            let img = &mut self.img[..];
+            par::chunks_mut(img, w * ch, w * h >= PAR_MIN_PATCHES, |y, row| {
+                let Some(model) = depth.sky_model.as_ref() else { return };
+                for x in 0..w {
+                    let i = y * w + x;
+                    let t = (x as i32, y as i32);
+                    if !active[i] || t.1 >= depth.horizon_at(t.0) {
+                        continue;
+                    }
+                    let s = (t.0 + labels[i].0, t.1 + labels[i].1);
+                    if s.1 >= depth.horizon_at(s.0) {
+                        continue;
+                    }
+                    for (c, v) in row[x * ch..(x + 1) * ch].iter_mut().enumerate().take(3) {
+                        *v += model.shift(t, s, c);
+                    }
+                }
+            });
+        }
         times.mark("cut");
         let dims = (w, h, self.ch);
         // Then evened out with their neighbours and the picture over their whole size, keeping
@@ -1160,6 +1183,8 @@ pub(super) struct Depth {
     bw: usize,
     /// Above the horizon: which targets copy only sky ([`super::sky::SkyRule`]).
     pub(super) sky: Option<super::sky::SkyRule>,
+    /// The sky's light and colour ([`super::sky_model::SkyModel`]).
+    pub(super) sky_model: Option<super::sky_model::SkyModel>,
 }
 
 /// The block [`Depth`] measures in, px.
@@ -1232,7 +1257,7 @@ impl Depth {
             k.0 = k.0.saturating_mul(DEPTH_BLOCK as u16);
         }
         let horizon = horizon.iter().map(|v| v.round() as i32).collect();
-        Self { least: least.max(1), per_row, horizon, to_sources, bw, sky: None }
+        Self { least: least.max(1), per_row, horizon, to_sources, bw, sky: None, sky_model: None }
     }
 
     #[inline]
@@ -1252,6 +1277,13 @@ impl Depth {
     pub(super) fn rows(&self, t: (i32, i32)) -> i32 {
         let off = ((t.1 - self.horizon_at(t.0)).abs() as f32 * self.per_row) as i32;
         off.max(self.least) + 2 * i32::from(self.block(t).map_or(0, |b| b.0))
+    }
+
+    /// Whether `t` and `s` both lie in the sky and the sky has the same light at both: then `s` is
+    /// as good a source as one in `t`'s own rows.
+    #[inline]
+    pub(super) fn same_sky(&self, t: (i32, i32), s: (i32, i32)) -> bool {
+        self.sky_model.as_ref().is_some_and(|m| t.1 < self.horizon_at(t.0) && s.1 < self.horizon_at(s.0) && m.same_light(t, s))
     }
 
     /// A valid source within reach of `t` and within its rows, found ahead.

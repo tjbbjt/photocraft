@@ -57,6 +57,7 @@ mod horizon;
 mod levels;
 mod seams;
 mod sky;
+mod sky_model;
 mod solver;
 mod sources;
 mod synthesis;
@@ -528,6 +529,10 @@ fn complete_cow<'a>(
                 // Above the horizon: cut clouds go on, no new cloud where the edge is sky.
                 if !horizon.is_empty() && lw <= SKY_RULE_MAX_W {
                     d.sky = sky::SkyRule::new(&limg, &lpx, lw, lh, ch, |x| d.horizon_at(x), p.patch_radius);
+                }
+                // And the sky's light: sky may come from wherever it has the same, and takes this place's.
+                if !horizon.is_empty() {
+                    d.sky_model = sky_model::SkyModel::fit(&limg, &lpx, lw, lh, ch, |x| d.horizon_at(x));
                 }
                 d
             } else {
