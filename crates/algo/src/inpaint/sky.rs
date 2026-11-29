@@ -21,6 +21,10 @@ const MIN_CLOUD: f32 = 0.01;
 const MIN_SKY_PX: usize = 256;
 /// Next to a cut cloud, the fill is cloud up to 1/this of the cut's length into the hole.
 const DOME: u32 = 1;
+/// And within this share of the cut's length of the cut's middle, so the cloud goes on as a
+/// rounded body (a little fuller than a half disc on the cut), not a point: by distance through
+/// the hole alone it came to a diamond's tip, and with its sides given to the sky it was a wisp.
+const ROUND: f32 = 0.75;
 /// A cloud is cut (and finished) when the edge runs across at least 1/this of its width; less
 /// and it only grazes the border, and the fill beside it is sky.
 const GRAZE: f32 = 4.0;
@@ -59,18 +63,20 @@ impl SkyRule {
         let (run, run_len) = runs(&cloudy, w, h);
         let cut = cuts(&run, &run_len, &cloud, w, h);
         let cloudy: Vec<bool> = (0..w * h).map(|i| cloudy[i] && cut[run[i] as usize]).collect();
-        let call = calls(&edge, &cloudy, &run, &run_len, px, w, h);
+        let centre = centres(&run, run_len.len(), w);
+        let call = calls(&edge, &cloudy, &run, &run_len, &centre, px, (w, h));
         let sky_only: Vec<bool> = (0..w * h).map(|i| px[i] == Px::Hole && above(i) && call[i] == SKY).collect();
         if !sky_only.iter().any(|s| *s) {
             return None;
         }
         let near_cloud = super::levels::dilate_mask(&cloud, w, h, r + 1);
         let cloud_call: Vec<bool> = (0..w * h).map(|i| px[i] == Px::Hole && above(i) && call[i] == CLOUD).collect();
-        // Where a finished cloud meets the sky the fill is free a few patches each way, so the
-        // cloud's outline is the picture's, not the line where the two calls meet.
+        // Where a finished cloud meets the sky the fill is free a few patches out into the sky,
+        // and a patch into the cloud, so the cloud's outline is the picture's, not the line where
+        // the two calls meet, while its body stays cloud.
         let m = 2 * (2 * r + 1);
         let by_cloud = super::levels::dilate_mask(&cloud_call, w, h, m);
-        let by_sky = super::levels::dilate_mask(&sky_only, w, h, m);
+        let by_sky = super::levels::dilate_mask(&sky_only, w, h, r + 1);
         let sky_only: Vec<bool> = sky_only.iter().zip(&by_cloud).map(|(s, c)| *s && !*c).collect();
         let cloud_only: Vec<bool> = cloud_call.iter().zip(&by_sky).map(|(c, s)| *c && !*s).collect();
         Some(Self { sky_only, near_cloud, cloud_only, cloud })
@@ -256,10 +262,22 @@ fn cuts(run: &[u32], run_len: &[u32], cloud: &[bool], w: usize, h: usize) -> Vec
     run_len.iter().zip(&run_cloud).map(|(&n, &a)| n as f32 * GRAZE >= 2.0 * (a as f32 / std::f32::consts::PI).sqrt()).collect()
 }
 
+/// Each run's middle: the mean of its pixels.
+fn centres(run: &[u32], runs: usize, w: usize) -> Vec<(f32, f32)> {
+    let mut sum = vec![(0.0f64, 0.0f64, 0u32); runs];
+    for (i, &id) in run.iter().enumerate() {
+        if id != NONE {
+            let a = &mut sum[id as usize];
+            *a = (a.0 + (i % w) as f64, a.1 + (i / w) as f64, a.2 + 1);
+        }
+    }
+    sum.iter().map(|a| if a.2 == 0 { (0.0, 0.0) } else { ((a.0 / f64::from(a.2)) as f32, (a.1 / f64::from(a.2)) as f32) }).collect()
+}
+
 /// Each hole pixel takes the nearest edge pixel's call (breadth first through the hole). Next to
-/// a cut cloud it copies cloud, within the cut's length of the edge ([`DOME`]), so the cloud goes
-/// on past the border; farther in, sky.
-fn calls(edge: &[bool], cloudy: &[bool], run: &[u32], run_len: &[u32], px: &[Px], w: usize, h: usize) -> Vec<u8> {
+/// a cut cloud it copies cloud, within the cut's length of the edge ([`DOME`]) and of the cut's
+/// middle ([`ROUND`]), so the cloud goes on past the border as a body; farther in, sky.
+fn calls(edge: &[bool], cloudy: &[bool], run: &[u32], run_len: &[u32], centre: &[(f32, f32)], px: &[Px], (w, h): (usize, usize)) -> Vec<u8> {
     let mut call = vec![0u8; w * h];
     let mut from = vec![(NONE, 0u32); w * h];
     let mut queue = VecDeque::new();
@@ -275,7 +293,11 @@ fn calls(edge: &[bool], cloudy: &[bool], run: &[u32], run_len: &[u32], px: &[Px]
         let next = [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)];
         for j in next.into_iter().flatten() {
             if px[j] == Px::Hole && call[j] == 0 {
-                call[j] = if cloud_on { CLOUD } else { SKY };
+                let round = || {
+                    let (c, n) = (centre[id as usize], run_len[id as usize] as f32);
+                    ((j % w) as f32 - c.0).hypot((j / w) as f32 - c.1) <= ROUND * n
+                };
+                call[j] = if cloud_on && round() { CLOUD } else { SKY };
                 from[j] = (id, d + 1);
                 queue.push_back(j);
             }

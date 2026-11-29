@@ -1169,3 +1169,31 @@ fn a_cut_cloud_goes_on_and_a_grazing_one_gets_sky_above_it() {
         .collect();
     assert!(super::sky::SkyRule::new(&overcast, &px, w, h, ch, |_| horizon as i32, 1).is_none(), "a mostly cloudy sky has no rule");
 }
+
+/// A cloud the hole cuts goes on into it as a rounded body, not a point that tapers to a wisp:
+/// the sky beside it no longer takes the cloud's sides.
+#[test]
+fn a_cut_cloud_goes_on_as_a_body_not_a_point() {
+    let (w, h, ch, horizon, r) = (160usize, 120usize, 3usize, 90usize, 3usize);
+    let (sky, cloud, ground) = ([0.2f32, 0.27, 0.42], [0.82f32, 0.82, 0.84], [0.35f32, 0.3, 0.25]);
+    let img: Vec<f32> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            if i / w >= horizon {
+                ground
+            } else if ((30.0..54.0).contains(&x) && y < 50.0) || (x - 130.0).powi(2) + (y - 45.0).powi(2) < 64.0 {
+                cloud
+            } else {
+                sky
+            }
+        })
+        .collect();
+    // A deep hole over the top 30 rows; the cloud below it is cut along 24 px.
+    let px: Vec<Px> = (0..w * h).map(|i| if i / w < 30 { Px::Hole } else { Px::Source }).collect();
+    let k = super::sky::SkyRule::new(&img, &px, w, h, ch, |_| horizon as i32, r).expect("a sky rule");
+    let (sky_src, cloud_src) = ((100, 70), (40, 45));
+    assert!(!k.allows((42, 20), sky_src, w), "well into the hole over the cut, the cloud's body goes on");
+    assert!(k.allows((42, 20), cloud_src, w), "as cloud");
+    assert!(!k.allows((120, 10), cloud_src, w), "over sky, no cloud");
+    assert!(k.allows((60, 8), sky_src, w), "beside the rounded top, sky may go");
+}

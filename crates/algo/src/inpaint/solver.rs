@@ -538,11 +538,11 @@ impl Solver<'_> {
                 for x in 0..w {
                     let i = y * w + x;
                     let t = (x as i32, y as i32);
-                    if !active[i] || t.1 >= depth.horizon_at(t.0) {
+                    if !active[i] || !depth.clear_sky(t) {
                         continue;
                     }
                     let s = (t.0 + labels[i].0, t.1 + labels[i].1);
-                    if s.1 >= depth.horizon_at(s.0) {
+                    if !depth.clear_sky(s) {
                         continue;
                     }
                     for (c, v) in row[x * ch..(x + 1) * ch].iter_mut().enumerate().take(3) {
@@ -551,6 +551,17 @@ impl Solver<'_> {
                 }
             });
         }
+        // And the sky in the hole evened out to the sky's smooth light: the copies' own tone
+        // (each brings its source's light, a little off from its neighbours') made a mottled sky.
+        let even_sky = |img: &mut [f32], when: &str| {
+            let Some(depth) = self.depth.as_ref() else { return };
+            let Some(model) = depth.sky_model.as_ref() else { return };
+            let r = self.r.max(1) as usize;
+            let weight = fill_weight(&active, w, h, (4 * r).max(8));
+            let n = model.even(img, (w, h, self.ch), &weight, |p| depth.clear_sky(p), (2 * (2 * r + 1)).max(8));
+            eprintln!("content-aware fill sky {when}: {n} px evened at {w}x{h} ({})", model.describe());
+        };
+        even_sky(&mut self.img[..], "before fusing");
         times.mark("cut");
         let dims = (w, h, self.ch);
         // Then evened out with their neighbours and the picture over their whole size, keeping
@@ -567,6 +578,9 @@ impl Solver<'_> {
         let (radius, band, cap) = super::relight_params(self.r.max(1) as usize, w, h);
         super::seams::relight(&mut self.img[..], self.px, dims, &active, radius, band, cap);
         times.mark("relight");
+        // Fusing and relighting bring back some of the picture's light; evened out once more,
+        // fading in from where the hole meets the picture.
+        even_sky(&mut self.img[..], "after relighting");
         times.report(w, h);
         if !super::fuse_on() {
             // Without the fusion, brought to the picture where they meet, fading in over about
@@ -1162,6 +1176,49 @@ pub(super) fn least_sum(v: f32, n: f32, strict: bool) -> f32 {
 /// Where a nearby fill copies from, up and down ([`CompleteParams::nearby`](super::CompleteParams::nearby)),
 /// and a source it can always fall back on.
 ///
+/// Per pixel: 0 off `active`, else its distance from the nearest pixel off it over `fade` (at
+/// most 1), by a two-pass chamfer.
+fn fill_weight(active: &[bool], w: usize, h: usize, fade: usize) -> Vec<f32> {
+    const FAR: u32 = u32::MAX / 4;
+    let mut d: Vec<u32> = active.iter().map(|a| if *a { FAR } else { 0 }).collect();
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            if x > 0 {
+                d[i] = d[i].min(d[i - 1] + 2);
+            }
+            if y > 0 {
+                d[i] = d[i].min(d[i - w] + 2);
+                if x > 0 {
+                    d[i] = d[i].min(d[i - w - 1] + 3);
+                }
+                if x + 1 < w {
+                    d[i] = d[i].min(d[i - w + 1] + 3);
+                }
+            }
+        }
+    }
+    for y in (0..h).rev() {
+        for x in (0..w).rev() {
+            let i = y * w + x;
+            if x + 1 < w {
+                d[i] = d[i].min(d[i + 1] + 2);
+            }
+            if y + 1 < h {
+                d[i] = d[i].min(d[i + w] + 2);
+                if x + 1 < w {
+                    d[i] = d[i].min(d[i + w + 1] + 3);
+                }
+                if x > 0 {
+                    d[i] = d[i].min(d[i + w - 1] + 3);
+                }
+            }
+        }
+    }
+    let fade = (2 * fade.max(1)) as f32;
+    d.iter().map(|&v| (v.min(FAR) as f32 / fade).min(1.0)).collect()
+}
+
 /// At the same depth ([`CompleteParams::same_depth`](super::CompleteParams::same_depth)): in a
 /// landscape the distance goes with the height in the picture, so a target copies from about
 /// its own rows, and a far, finer stretch of ground never lands in a near one. How many rows
@@ -1185,6 +1242,9 @@ pub(super) struct Depth {
     pub(super) sky: Option<super::sky::SkyRule>,
     /// The sky's light and colour ([`super::sky_model::SkyModel`]).
     pub(super) sky_model: Option<super::sky_model::SkyModel>,
+    /// Per pixel, `w` across: whether it looks like clear sky ([`super::sky_model::SkyModel::sky_look`]).
+    pub(super) sky_look: Vec<bool>,
+    w: usize,
 }
 
 /// The block [`Depth`] measures in, px.
@@ -1257,7 +1317,7 @@ impl Depth {
             k.0 = k.0.saturating_mul(DEPTH_BLOCK as u16);
         }
         let horizon = horizon.iter().map(|v| v.round() as i32).collect();
-        Self { least: least.max(1), per_row, horizon, to_sources, bw, sky: None, sky_model: None }
+        Self { least: least.max(1), per_row, horizon, to_sources, bw, sky: None, sky_model: None, sky_look: Vec::new(), w }
     }
 
     #[inline]
@@ -1280,10 +1340,21 @@ impl Depth {
     }
 
     /// Whether `t` and `s` both lie in the sky and the sky has the same light at both: then `s` is
-    /// as good a source as one in `t`'s own rows.
+    /// as good a source as one in `t`'s own rows. Both must lie clear of the horizon (a few patches
+    /// above it): the line found there is not exact, and ground or a ridge copied as sky came out
+    /// as dark smudges along it.
+    /// And both must look like clear sky: a cloud going on into the hole copies from about its own
+    /// rows (wisps from anywhere with its light made its body a wisp).
     #[inline]
     pub(super) fn same_sky(&self, t: (i32, i32), s: (i32, i32)) -> bool {
-        self.sky_model.as_ref().is_some_and(|m| t.1 < self.horizon_at(t.0) && s.1 < self.horizon_at(s.0) && m.same_light(t, s))
+        let looks = |p: (i32, i32)| self.sky_look.get(p.1 as usize * self.w + p.0 as usize).copied().unwrap_or(false);
+        self.sky_model.as_ref().is_some_and(|m| self.clear_sky(t) && self.clear_sky(s) && looks(t) && looks(s) && m.same_light(t, s))
+    }
+
+    /// Whether `p` lies in the sky clear of the horizon: a few patches above it.
+    #[inline]
+    pub(super) fn clear_sky(&self, p: (i32, i32)) -> bool {
+        p.1 < self.horizon_at(p.0) - 4 * self.least
     }
 
     /// A valid source within reach of `t` and within its rows, found ahead.

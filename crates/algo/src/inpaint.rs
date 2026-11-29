@@ -533,6 +533,9 @@ fn complete_cow<'a>(
                 // And the sky's light: sky may come from wherever it has the same, and takes this place's.
                 if !horizon.is_empty() {
                     d.sky_model = sky_model::SkyModel::fit(&limg, &lpx, lw, lh, ch, |x| d.horizon_at(x));
+                    // Only what looks like clear sky copies from afar: a cloud going on into the
+                    // hole copies from about its own rows, not wisps from anywhere with its light.
+                    d.sky_look = d.sky_model.as_ref().map_or_else(Vec::new, |m| m.sky_look(&limg, (lw, lh, ch)));
                 }
                 d
             } else {

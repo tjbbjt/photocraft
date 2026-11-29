@@ -24,6 +24,9 @@ const OUTLIER: f32 = 2.5;
 const SAME_LIGHT: f32 = 0.01;
 /// The most a copy's tone is shifted per channel.
 const MAX_SHIFT: f32 = 0.08;
+/// A filled pixel farther from the surface than this (mean over RGB) is cloud: its light is left
+/// as copied. Up to half this again it is evened less and less (a cloud's soft edge is left be).
+const CLOUD_OFF: f32 = 0.04;
 
 /// The fitted surface, per channel (the first three: RGB).
 pub(super) struct SkyModel {
@@ -31,6 +34,9 @@ pub(super) struct SkyModel {
     /// Scales from pixels to the surface's coordinates.
     sx: f64,
     sy: f64,
+    /// The known sky pixels the fit read, and their typical distance from it (mean over RGB).
+    samples: usize,
+    typical: f32,
 }
 
 impl SkyModel {
@@ -59,7 +65,7 @@ impl SkyModel {
         if samples.len() < MIN_SAMPLES {
             return None;
         }
-        let mut model = Self { coef: [[0.0; TERMS]; 3], sx: 2.0 / w as f64, sy: 2.0 / h as f64 };
+        let mut model = Self { coef: [[0.0; TERMS]; 3], sx: 2.0 / w as f64, sy: 2.0 / h as f64, samples: samples.len(), typical: 0.0 };
         let value = |x: usize, y: usize, c: usize| f64::from(img[(y * w + x) * ch + c]);
         let solve_all = |model: &mut Self, keep: &dyn Fn(usize) -> bool| -> Option<()> {
             for c in 0..3 {
@@ -89,6 +95,7 @@ impl SkyModel {
         let mut sorted = off.clone();
         sorted.sort_by(f32::total_cmp);
         let typical = sorted[sorted.len() / 2].max(1e-4);
+        model.typical = typical;
         let keep = |i: usize| off[i] <= OUTLIER * typical;
         if (0..samples.len()).filter(|i| keep(*i)).count() < MIN_SAMPLES {
             return Some(model);
@@ -123,6 +130,141 @@ impl SkyModel {
     #[inline]
     pub(super) fn same_light(&self, t: (i32, i32), s: (i32, i32)) -> bool {
         (self.light(t) - self.light(s)).abs() <= SAME_LIGHT
+    }
+
+    /// Per pixel of `img` (`w` × `h` by `ch` channels, RGB first): whether it looks like clear
+    /// sky, near the surface rather than cloud.
+    pub(super) fn sky_look(&self, img: &[f32], (w, h, ch): (usize, usize, usize)) -> Vec<bool> {
+        if ch < 3 {
+            return vec![false; w * h];
+        }
+        (0..w * h)
+            .map(|i| {
+                let p = ((i % w) as i32, (i / w) as i32);
+                (0..3).map(|c| (img[i * ch + c] - self.at(p, c)).abs()).sum::<f32>() / 3.0 < CLOUD_OFF
+            })
+            .collect()
+    }
+
+    /// The fit, for the fill's log: how much sky it read and how closely the sky follows it.
+    pub(super) fn describe(&self) -> String {
+        format!("{} sky samples, typical distance from the fit {:.4}", self.samples, self.typical)
+    }
+
+    /// Evens out the light of the sky filled into the hole, block by block: in each block of
+    /// `block` px, the filled sky's mean distance from the surface (smoothed with the blocks around
+    /// it) is taken off its pixels, so the fill's light follows the sky's smooth surface while each
+    /// copy keeps its fine texture. `fill` weighs the filled pixels of `img` (`w` × `h` by `ch`
+    /// channels, RGB first): 0 outside the fill, rising to 1 away from the picture so the evened
+    /// fill still meets it; `sky` says which lie in the sky. Cloud (far from the surface) is left as
+    /// copied. Returns how many pixels changed.
+    pub(super) fn even(
+        &self,
+        img: &mut [f32],
+        (w, h, ch): (usize, usize, usize),
+        fill: &[f32],
+        sky: impl Fn((i32, i32)) -> bool + Sync,
+        block: usize,
+    ) -> usize {
+        if ch < 3 || w == 0 || h == 0 {
+            return 0;
+        }
+        let b = block.max(1);
+        let (bw, bh) = (w.div_ceil(b), h.div_ceil(b));
+        let par = w * h >= 1 << 16;
+        let off = |img: &[f32], i: usize, p: (i32, i32)| -> [f32; 3] { [0, 1, 2].map(|c| img[i * ch + c] - self.at(p, c)) };
+        let skyness = |d: &[f32; 3]| ((1.5 * CLOUD_OFF - (d[0].abs() + d[1].abs() + d[2].abs()) / 3.0) / (0.5 * CLOUD_OFF)).clamp(0.0, 1.0);
+        // Per block: the filled sky's summed distance from the surface per channel, and its count.
+        let sums: Vec<[f64; 4]> = {
+            let img = &*img;
+            crate::par::map(bh, par, |by| {
+                let mut row = vec![[0.0f64; 4]; bw];
+                for y in by * b..((by + 1) * b).min(h) {
+                    for x in 0..w {
+                        let i = y * w + x;
+                        let p = (x as i32, y as i32);
+                        if fill[i] <= 0.0 || !sky(p) {
+                            continue;
+                        }
+                        let d = off(img, i, p);
+                        if skyness(&d) < 1.0 {
+                            continue;
+                        }
+                        let a = &mut row[x / b];
+                        for (sum, v) in a.iter_mut().zip(d) {
+                            *sum += f64::from(v);
+                        }
+                        a[3] += 1.0;
+                    }
+                }
+                row
+            })
+            .concat()
+        };
+        // Each block's mean, then smoothed over the blocks around it that have one.
+        let least = (b * b / 8).max(1) as f64;
+        let mean: Vec<Option<[f32; 3]>> = sums.iter().map(|a| (a[3] >= least).then(|| [0, 1, 2].map(|c| (a[c] / a[3]) as f32))).collect();
+        let smooth: Vec<Option<[f32; 3]>> = (0..bw * bh)
+            .map(|k| {
+                let (bx, by) = ((k % bw) as i64, (k / bw) as i64);
+                let mut acc = [0.0f32; 3];
+                let mut n = 0.0f32;
+                for (dx, dy) in (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (dx, dy))) {
+                    let (x, y) = (bx + dx, by + dy);
+                    if x < 0 || y < 0 || x >= bw as i64 || y >= bh as i64 {
+                        continue;
+                    }
+                    if let Some(m) = mean[y as usize * bw + x as usize] {
+                        acc.iter_mut().zip(m).for_each(|(a, v)| *a += v);
+                        n += 1.0;
+                    }
+                }
+                (n > 0.0).then(|| acc.map(|a| a / n))
+            })
+            .collect();
+        // Spread over the pixels between block centres, and taken off the sky.
+        let at_block = |x: usize, y: usize| -> Option<[f32; 3]> {
+            let fx = (x as f32 + 0.5) / b as f32 - 0.5;
+            let fy = (y as f32 + 0.5) / b as f32 - 0.5;
+            let (ix, iy) = (fx.floor().max(0.0) as usize, fy.floor().max(0.0) as usize);
+            let (ix, iy) = (ix.min(bw - 1), iy.min(bh - 1));
+            let (jx, jy) = ((ix + 1).min(bw - 1), (iy + 1).min(bh - 1));
+            let (tx, ty) = ((fx - ix as f32).clamp(0.0, 1.0), (fy - iy as f32).clamp(0.0, 1.0));
+            let mut acc = [0.0f32; 3];
+            let mut wsum = 0.0f32;
+            for (bx, by, wt) in [(ix, iy, (1.0 - tx) * (1.0 - ty)), (jx, iy, tx * (1.0 - ty)), (ix, jy, (1.0 - tx) * ty), (jx, jy, tx * ty)] {
+                if let Some(m) = smooth[by * bw + bx]
+                    && wt > 0.0
+                {
+                    acc.iter_mut().zip(m).for_each(|(a, v)| *a += v * wt);
+                    wsum += wt;
+                }
+            }
+            (wsum > 0.0).then(|| acc.map(|a| a / wsum))
+        };
+        let changed = std::sync::atomic::AtomicUsize::new(0);
+        crate::par::chunks_mut(img, w * ch, par, |y, row| {
+            let mut n = 0;
+            for x in 0..w {
+                let i = y * w + x;
+                let p = (x as i32, y as i32);
+                if fill[i] <= 0.0 || !sky(p) {
+                    continue;
+                }
+                let d: [f32; 3] = [0, 1, 2].map(|c| row[x * ch + c] - self.at(p, c));
+                let weight = skyness(&d) * fill[i].min(1.0);
+                if weight <= 0.0 {
+                    continue;
+                }
+                let Some(corr) = at_block(x, y) else { continue };
+                for (v, c) in row[x * ch..x * ch + 3].iter_mut().zip(corr) {
+                    *v -= c * weight;
+                }
+                n += 1;
+            }
+            changed.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        });
+        changed.into_inner()
     }
 
     /// What a copy of `s` placed at `t` needs added in channel `c` to take `t`'s light.
@@ -195,6 +337,33 @@ mod tests {
         assert!(model.same_light((10, 50), (12, 50)));
         // A copy from a darker row is brightened toward its new place.
         assert!(model.shift((60, 70), (60, 10), 0) > 0.0);
+    }
+
+    #[test]
+    fn blotchy_filled_sky_is_evened_to_the_surface_and_cloud_is_left() {
+        let (w, h) = (128, 96);
+        let (mut img, px) = sky(w, h);
+        let model = SkyModel::fit(&img, &px, w, h, 3, |_| h as i32).expect("a fit");
+        // The fill: the top 32 rows, with a darker blotch over its left half and a cloud in it.
+        let fill: Vec<f32> = (0..w * h).map(|i| if i / w < 32 { 1.0 } else { 0.0 }).collect();
+        for y in 0..32 {
+            for x in 0..64 {
+                let p = (y * w + x) * 3;
+                img[p..p + 3].iter_mut().for_each(|v| *v -= 0.025);
+            }
+        }
+        let cloud_at = (10 * w + 100) * 3;
+        img[cloud_at..cloud_at + 3].copy_from_slice(&[0.95, 0.95, 0.95]);
+        let blotch_before = (img[(16 * w + 20) * 3] - model.at((20, 16), 0)).abs();
+        let changed = model.even(&mut img, (w, h, 3), &fill, |_| true, 16);
+        assert!(changed > 0);
+        let blotch_after = (img[(16 * w + 20) * 3] - model.at((20, 16), 0)).abs();
+        assert!(blotch_after < blotch_before / 2.0, "{blotch_before} -> {blotch_after}");
+        assert_eq!(img[cloud_at], 0.95, "cloud keeps its light");
+        // Outside the fill nothing changes.
+        let below = (60 * w + 20) * 3;
+        let (fresh, _) = sky(w, h);
+        assert_eq!(img[below], fresh[below]);
     }
 
     #[test]
