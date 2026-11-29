@@ -165,15 +165,16 @@ pub(super) fn feather(img: &mut [f32], px: &[Px], dims: (usize, usize, usize), a
     if f == 0 || ch > MAX_CH {
         return;
     }
-    let seam: Vec<bool> = (0..w * h)
-        .map(|p| {
-            let (x, y) = (p % w, p / w);
-            let differs = |q: usize| active[q] && labels[q] != labels[p];
-            active[p] && ((x > 0 && differs(p - 1)) || (x + 1 < w && differs(p + 1)) || (y > 0 && differs(p - w)) || (y + 1 < h && differs(p + w)))
-        })
-        .collect();
-    let near = dilate_box(&seam, w, h, f);
     let par = w * h >= PAR_MIN;
+    let mut seam = vec![false; w * h];
+    par::chunks_mut(&mut seam, w, par, |y, row| {
+        for (x, out) in row.iter_mut().enumerate() {
+            let p = y * w + x;
+            let differs = |q: usize| active[q] && labels[q] != labels[p];
+            *out = active[p] && ((x > 0 && differs(p - 1)) || (x + 1 < w && differs(p + 1)) || (y > 0 && differs(p - w)) || (y + 1 < h && differs(p + w)));
+        }
+    });
+    let near = dilate_box(&seam, w, h, f);
     let view = View { img: &*img, px, w, h, ch };
     // The neighbourhood is sampled every `step` pixels: a wide feather reads about the same
     // 9 × 9 samples as a narrow one, not (2f + 1)², and gives the same blend (the copies change
@@ -238,33 +239,61 @@ pub(super) fn feather(img: &mut [f32], px: &[Px], dims: (usize, usize, usize), a
 
 /// `mask` grown by `f` pixels in each direction (a `(2f + 1)²` box).
 fn dilate_box(mask: &[bool], w: usize, h: usize, f: usize) -> Vec<bool> {
-    let grow = |get: &dyn Fn(usize) -> bool, len: usize, out: &mut dyn FnMut(usize, bool)| {
-        // The distance back to the last set pixel, then forward to the next.
+    let par = w * h >= PAR_MIN;
+    // Along each row: the distance back to the last set pixel, then forward to the next.
+    let mut rows = vec![false; w * h];
+    par::chunks_mut(&mut rows, w, par, |y, out| {
+        let line = &mask[y * w..(y + 1) * w];
         let mut last: Option<usize> = None;
-        let mut near = vec![false; len];
-        for (i, n) in near.iter_mut().enumerate() {
-            if get(i) {
+        for (i, (o, &set)) in out.iter_mut().zip(line).enumerate() {
+            if set {
                 last = Some(i);
             }
-            *n = last.is_some_and(|l| i - l <= f);
+            *o = last.is_some_and(|l| i - l <= f);
         }
         last = None;
-        for i in (0..len).rev() {
-            if get(i) {
+        for (i, (o, &set)) in out.iter_mut().zip(line).enumerate().rev() {
+            if set {
                 last = Some(i);
             }
-            out(i, near[i] || last.is_some_and(|l| l - i <= f));
+            *o |= last.is_some_and(|l| l - i <= f);
         }
-    };
-    let mut rows = vec![false; w * h];
-    for y in 0..h {
-        let line = &mask[y * w..(y + 1) * w];
-        grow(&|i| line[i], w, &mut |c, v| rows[y * w + c] = v);
-    }
+    });
+    // Down the columns, a band of rows at a time and each band on its own thread, reading whole
+    // rows (column by column, a large mask was read a cache line per pixel): per column the rows
+    // since the last set pixel above, then until the next one below, starting `f` rows outside
+    // the band so its first and last rows see as far as any other.
+    const BAND: usize = 256;
     let mut out = vec![false; w * h];
-    for x in 0..w {
-        grow(&|i| rows[i * w + x], h, &mut |c, v| out[c * w + x] = v);
-    }
+    let rows = &rows;
+    par::chunks_mut(&mut out, w * BAND, par, |band, chunk| {
+        let y0 = band * BAND;
+        let y1 = y0 + chunk.len() / w.max(1);
+        let mut since = vec![usize::MAX; w];
+        for y in y0.saturating_sub(f)..y1 {
+            let line = &rows[y * w..(y + 1) * w];
+            for (d, &set) in since.iter_mut().zip(line) {
+                *d = if set { 0 } else { d.saturating_add(1) };
+            }
+            if y >= y0 {
+                for (o, d) in chunk[(y - y0) * w..(y - y0 + 1) * w].iter_mut().zip(&since) {
+                    *o = *d <= f;
+                }
+            }
+        }
+        let mut until = vec![usize::MAX; w];
+        for y in (y0..(y1.saturating_add(f)).min(h)).rev() {
+            let line = &rows[y * w..(y + 1) * w];
+            for (d, &set) in until.iter_mut().zip(line) {
+                *d = if set { 0 } else { d.saturating_add(1) };
+            }
+            if y < y1 {
+                for (o, d) in chunk[(y - y0) * w..(y - y0 + 1) * w].iter_mut().zip(&until) {
+                    *o |= *d <= f;
+                }
+            }
+        }
+    });
     out
 }
 
@@ -410,8 +439,10 @@ impl Level {
     fn pixels(w: usize, h: usize, kind: &[u8]) -> Level {
         let solve: Vec<bool> = kind.iter().map(|k| *k == SOLVE).collect();
         let (mut diag, mut right, mut down) = (vec![0.0f32; w * h], vec![0.0f32; w * h], vec![0.0f32; w * h]);
-        for y in 0..h {
-            for x in 0..w {
+        let par = w * h >= PAR_MIN;
+        // Each row's links on its own thread (a panorama's border fill has a box of 100+ MP).
+        par::chunks_mut(&mut diag, w.max(1), par, |y, diag| {
+            for (x, d) in diag.iter_mut().enumerate() {
                 let p = y * w + x;
                 if !solve[p] {
                     continue;
@@ -422,15 +453,23 @@ impl Level {
                     .filter(|q| kind[*q] != OUT)
                     .count();
                 // A little pull to 0, so a region that touches nothing held still has one answer.
-                diag[p] = n as f32 + 1e-3;
+                *d = n as f32 + 1e-3;
+            }
+        });
+        par::chunks2_mut(&mut right, w.max(1), &mut down, w.max(1), par, |y, right, down| {
+            for (x, (r, d)) in right.iter_mut().zip(down.iter_mut()).enumerate() {
+                let p = y * w + x;
+                if !solve[p] {
+                    continue;
+                }
                 if x + 1 < w && solve[p + 1] {
-                    right[p] = 1.0;
+                    *r = 1.0;
                 }
                 if y + 1 < h && solve[p + w] {
-                    down[p] = 1.0;
+                    *d = 1.0;
                 }
             }
-        }
+        });
         let unknowns = solve.iter().filter(|s| **s).count();
         let spans = spans_of(&solve, w, h);
         Level { w, h, solve, diag, right, down, unknowns, spans }
@@ -527,6 +566,39 @@ impl Level {
             half(&other, v, 1);
         }
     }
+}
+
+/// A first answer for `levels[0]` (full multigrid): the problem solved on the coarser levels
+/// first, its answer carried up as the start, then one V-cycle. The V-cycles that follow start
+/// close to the answer instead of from nothing, so far fewer of them reach the tolerance.
+fn first_answer(levels: &[Level], b: &[f32]) -> Vec<f32> {
+    let l = &levels[0];
+    let mut v = vec![0.0f32; l.w * l.h];
+    if levels.len() == 1 || l.unknowns <= COARSEST {
+        v_cycle(levels, &mut v, b);
+        return v;
+    }
+    let c = &levels[1];
+    let par = l.w * l.h >= PAR_MIN;
+    // The right-hand side summed into the coarser cells, as a V-cycle sums the residual.
+    let cb: Vec<f32> = par::map(c.h, par, |cy| {
+        let mut row = vec![0.0f32; c.w];
+        for y in (2 * cy)..(2 * cy + 2).min(l.h) {
+            for x in l.spans[y].iter().flat_map(|&(a, e)| a..e) {
+                row[x / 2] += b[y * l.w + x];
+            }
+        }
+        row
+    })
+    .concat();
+    let cv = first_answer(&levels[1..], &cb);
+    par::chunks_mut(&mut v, l.w, par, |y, row| {
+        for x in l.spans[y].iter().flat_map(|&(a, e)| a..e) {
+            row[x] = cv[(y / 2) * c.w + x / 2];
+        }
+    });
+    v_cycle(levels, &mut v, b);
+    v
 }
 
 /// One multigrid V-cycle at `levels[0]`.
@@ -642,12 +714,12 @@ pub(super) fn fuse(img: &mut [f32], px: &[Px], dims: (usize, usize, usize), acti
             row
         });
         let b: Vec<f32> = rows.into_iter().flatten().collect();
-        let mut v = vec![0.0f32; bw * bh];
-        for _ in 0..CYCLES {
-            v_cycle(&levels, &mut v, &b);
+        let mut v = first_answer(&levels, &b);
+        for _ in 1..CYCLES {
             if levels[0].residual(&v, &b) < TOL {
                 break;
             }
+            v_cycle(&levels, &mut v, &b);
         }
         drop(b);
         for (i, x) in v.iter().enumerate() {
@@ -983,7 +1055,22 @@ const EVEN: f32 = 3.0 / 255.0;
 /// `px` with the picture within `m` px of the hole matched against but not copied from
 /// ([`Px::Known`]).
 pub(super) fn keep_off_edge(px: &[Px], w: usize, h: usize, m: usize) -> Vec<Px> {
-    let hole: Vec<bool> = px.iter().map(|p| *p == Px::Hole).collect();
+    let par = w * h >= PAR_MIN;
+    let mut hole = vec![false; w * h];
+    par::chunks_mut(&mut hole, w.max(1), par, |y, row| {
+        for (o, p) in row.iter_mut().zip(&px[y * w..]) {
+            *o = *p == Px::Hole;
+        }
+    });
     let near = dilate_box(&hole, w, h, m);
-    px.iter().zip(&near).map(|(p, n)| if *n && *p == Px::Source { Px::Known } else { *p }).collect()
+    drop(hole);
+    let mut out = px.to_vec();
+    par::chunks_mut(&mut out, w.max(1), par, |y, row| {
+        for (o, n) in row.iter_mut().zip(&near[y * w..]) {
+            if *n && *o == Px::Source {
+                *o = Px::Known;
+            }
+        }
+    });
+    out
 }
