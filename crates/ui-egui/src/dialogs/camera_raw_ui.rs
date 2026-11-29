@@ -143,10 +143,15 @@ impl RasterSource for AfterRaster {
     }
 
     fn read(&self, region: PixelRect, factor: u32, out: &mut ColorImage) {
-        // The proxy, the refined part of the region over it, and the developed tiles over that:
-        // tiles not developed yet are asked for here.
-        RasterSource::read(&*self.picture, region, factor, out);
-        self.detail().overlay(region, factor, &self.display, out);
+        // The refinement where it covers the whole region, else the proxy with the refined part
+        // over it; then the developed tiles over that (tiles not developed yet are asked for here).
+        {
+            let detail = self.detail();
+            if !detail.read(region, factor, &self.display, out) {
+                RasterSource::read(&*self.picture, region, factor, out);
+                detail.overlay(region, factor, &self.display, out);
+            }
+        }
         self.tiles.paint(region, factor, self.block, &self.display, out);
     }
 }

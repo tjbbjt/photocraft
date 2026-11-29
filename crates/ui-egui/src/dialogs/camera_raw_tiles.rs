@@ -536,7 +536,7 @@ mod tests {
     use photocraft_color::PixelFormat;
 
     /// A picture of `w` × `h` with detail in it, and the display the tests read it through.
-    fn picture(w: i32, h: i32) -> (Surface, photocraft_engine::display_color::CanvasDisplay) {
+    fn picture(w: i32, h: i32) -> (Surface, Arc<photocraft_engine::display_color::CanvasDisplay>) {
         let mut source = Surface::new(PixelFormat::RGBA8);
         let mut values = vec![0.0f32; (w * h * 4) as usize];
         for (i, p) in values.as_chunks_mut::<4>().0.iter_mut().enumerate() {
