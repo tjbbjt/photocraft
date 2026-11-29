@@ -458,7 +458,7 @@ fn load_from(dir: &std::path::Path, name: &str, channels: usize) -> Option<(Pixe
         if stored != channels || bytes.len() != 20 + n * 2 {
             return None;
         }
-        let data = bytes[20..].chunks_exact(2).map(|b| f32::from(u16::from_le_bytes([b[0], b[1]])) / 65535.0).collect();
+        let data = bytes[20..].as_chunks::<2>().0.iter().map(|b| f32::from(u16::from_le_bytes(*b)) / 65535.0).collect();
         Some((texels, data))
     }
     #[cfg(target_arch = "wasm32")]
