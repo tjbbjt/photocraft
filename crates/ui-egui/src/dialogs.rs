@@ -717,6 +717,7 @@ pub mod caf_ui;
 mod calculations_preview_tests;
 pub(crate) mod calculations_ui;
 pub(super) mod camera_raw_detail_ui;
+pub(super) mod camera_raw_tiles;
 pub(super) mod camera_raw_gpu;
 pub(super) mod camera_raw_scope_ui;
 pub mod camera_raw_ui;

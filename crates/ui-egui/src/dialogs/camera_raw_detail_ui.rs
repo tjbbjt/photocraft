@@ -446,13 +446,20 @@ impl DetailPreview {
 /// ([`photocraft_io::raw::retone`]), then the rest of the pipeline: at 1:1 the preview shows close
 /// to what Open will make. It retones the developed pixels, which already carry the black point,
 /// so it differs from Open only in the deepest shadows, as `retone` documents.
-fn develop(source: &Surface, curve: Option<&[[f32; 2]]>, area: PixelRect, params: &CameraRaw, inputs: &DevelopInputs, coverage: &Coverage) -> Surface {
+pub(crate) fn develop(
+    source: &Surface,
+    curve: Option<&[[f32; 2]]>,
+    area: PixelRect,
+    params: &CameraRaw,
+    inputs: &DevelopInputs,
+    coverage: &Coverage,
+) -> Surface {
     develop_at(source, curve, area, params, inputs, coverage, (0, 0, 1))
 }
 
 /// [`develop`] of a reduction of the document: pixel `(x, y)` of `source` stands for document
 /// pixel `(at.0 + x * at.2, at.1 + y * at.2)`, which is where the coverage is sampled.
-fn develop_at(
+pub(crate) fn develop_at(
     source: &Surface,
     curve: Option<&[[f32; 2]]>,
     area: PixelRect,
@@ -535,7 +542,7 @@ fn develop_at(
 /// `region` of `source` averaged down `scale` times each way (a ragged last block averages what
 /// it has), as a surface of the same format from (0, 0). Rows of blocks run in parallel off wasm,
 /// a band of them at a time, so only a band of reduced rows waits to be written.
-fn reduce(source: &Surface, region: PixelRect, scale: u32) -> Surface {
+pub(crate) fn reduce(source: &Surface, region: PixelRect, scale: u32) -> Surface {
     let s = scale.max(1) as usize;
     let fmt = source.format();
     let n = fmt.channels();
@@ -591,7 +598,7 @@ fn reduce(source: &Surface, region: PixelRect, scale: u32) -> Surface {
 const CROP_BAND_PIXELS: usize = 64 * 1024;
 
 /// The visible pixels of `surface`, as the canvas shows them.
-fn crop_image(surface: &Surface, area: PixelRect, display: &photocraft_engine::display_color::CanvasDisplay) -> ColorImage {
+pub(crate) fn crop_image(surface: &Surface, area: PixelRect, display: &photocraft_engine::display_color::CanvasDisplay) -> ColorImage {
     display_image(area, display, |rect, out| surface.read_rgba_into(rect, out))
 }
 

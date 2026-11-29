@@ -41,6 +41,7 @@ use crate::PhotocraftApp;
 use crate::camera_raw_gpu::CameraRawGpu;
 use crate::dialogs::camera_raw_detail_ui::DetailPreview;
 use crate::dialogs::camera_raw_scope_ui as scope_ui;
+use crate::dialogs::camera_raw_tiles::Pyramid;
 use crate::dialogs::shared_picture::SharedPicture;
 
 mod convert;
@@ -109,6 +110,10 @@ impl Drop for Running {
 struct AfterRaster {
     picture: Arc<SharedPicture>,
     detail: Arc<Mutex<DetailPreview>>,
+    /// The developed tiles at the sizes finer than the proxy ([`Pyramid`]), and the proxy's
+    /// reduction (no tiles at or past it).
+    tiles: Arc<Pyramid>,
+    block: u32,
     /// The document's display encoding, for the refinement's pixels.
     display: Arc<photocraft_engine::display_color::CanvasDisplay>,
 }
@@ -129,22 +134,20 @@ impl RasterSource for AfterRaster {
         // generation makes the canvas read the new pixels.
         let mut detail = self.detail();
         detail.poll_latest();
-        Revision::of(&(RasterSource::revision(&*self.picture), detail.ready, detail.generation))
+        Revision::of(&(RasterSource::revision(&*self.picture), detail.ready, detail.generation, self.tiles.revision()))
     }
 
     fn damage(&self, since: Revision) -> Option<PixelRect> {
-        // The refinement replaces whole regions without a damage record.
-        if self.detail().ready { None } else { RasterSource::damage(&*self.picture, since) }
+        // The refinement and the tiles replace whole regions without a damage record.
+        if self.detail().ready || self.tiles.revision() > 0 { None } else { RasterSource::damage(&*self.picture, since) }
     }
 
     fn read(&self, region: PixelRect, factor: u32, out: &mut ColorImage) {
-        let detail = self.detail();
-        if detail.read(region, factor, &self.display, out) {
-            return;
-        }
-        // The proxy, with the refined part of the region over it.
+        // The proxy, the refined part of the region over it, and the developed tiles over that:
+        // tiles not developed yet are asked for here.
         RasterSource::read(&*self.picture, region, factor, out);
-        detail.overlay(region, factor, &self.display, out);
+        self.detail().overlay(region, factor, &self.display, out);
+        self.tiles.paint(region, factor, self.block, &self.display, out);
     }
 }
 
@@ -163,6 +166,8 @@ pub(crate) struct SourceInit {
     pub(crate) lab_transform: Arc<craft::cms::Transform>,
     pub(crate) scope_transform: Arc<craft::cms::Transform>,
     pub(crate) detail: DetailPreview,
+    /// The developed tiles of this raw (kept from when it was shown before, if it was).
+    pub(crate) tiles: Arc<Pyramid>,
     pub(crate) ctx: egui::Context,
 }
 
@@ -194,6 +199,7 @@ pub(crate) struct PcRawSource {
     pub(crate) scope_transform: Arc<craft::cms::Transform>,
     pub(crate) before_histogram: RgbHistogram,
     pub(crate) detail: Arc<Mutex<DetailPreview>>,
+    pub(crate) tiles: Arc<Pyramid>,
     before: Arc<SharedPicture>,
     after: AfterRaster,
     /// The last develop's result; the jobs fill it before they return.
@@ -219,8 +225,22 @@ impl PcRawSource {
 
     /// A source over `init`; its pictures are empty until the first develop lands.
     pub(crate) fn new(init: SourceInit) -> Self {
-        let SourceInit { proxy, selection, proxy_size, full_size, block, float, display, gpu, encoding_gamma, lab_transform, scope_transform, detail, ctx } =
-            init;
+        let SourceInit {
+            proxy,
+            selection,
+            proxy_size,
+            full_size,
+            block,
+            float,
+            display,
+            gpu,
+            encoding_gamma,
+            lab_transform,
+            scope_transform,
+            detail,
+            tiles,
+            ctx,
+        } = init;
         let size = PixelSize::new(full_size.0 as u32, full_size.1 as u32);
         // Before (Y) is the undeveloped proxy, shown through the document's display.
         let before = SharedPicture::new(size);
@@ -229,7 +249,7 @@ impl PcRawSource {
         detail.proxy_block = block as u32;
         let detail = Arc::new(Mutex::new(detail));
         let picture = SharedPicture::new(size);
-        let after = AfterRaster { picture, detail: detail.clone(), display: display.clone() };
+        let after = AfterRaster { picture, detail: detail.clone(), tiles: tiles.clone(), block: block as u32, display: display.clone() };
         PcRawSource {
             before_histogram: RgbHistogram::from_rgba(&proxy),
             proxy: Arc::new(proxy),
@@ -249,6 +269,7 @@ impl PcRawSource {
             before,
             after,
             detail,
+            tiles,
             developed: Arc::default(),
             running: Arc::default(),
             issued: AtomicU64::new(0),
@@ -325,6 +346,8 @@ impl RawDevelopSource for PcRawSource {
     }
 
     fn develop(&self, request: &RawPreviewRequest) -> Job<PreviewDone, String> {
+        let curve = self.raw_curve.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        self.tiles.set_settings(&self.ctx, &request.settings, curve, &self.inputs);
         if self.needs_detail(request) {
             self.detail.lock().unwrap_or_else(std::sync::PoisonError::into_inner).request(
                 &self.ctx,

@@ -208,20 +208,18 @@ fn open_session(
     let float = surf.format().sample == photocraft_color::SampleType::F32;
     // Builds the GPU pass the first time any Camera Raw dialog opens.
     let gpu = crate::camera_raw_gpu::for_app(app);
-    let detail = crate::dialogs::camera_raw_detail_ui::DetailPreview::new(
-        surf,
-        area,
-        match coverage {
-            Coverage::Selection => st
-                .doc
-                .selection
-                .clone()
-                .map(crate::dialogs::camera_raw_detail_ui::Coverage::Selection)
-                .unwrap_or(crate::dialogs::camera_raw_detail_ui::Coverage::None),
-            Coverage::Mask(mask) => crate::dialogs::camera_raw_detail_ui::Coverage::Mask(mask),
-            Coverage::None => crate::dialogs::camera_raw_detail_ui::Coverage::None,
-        },
-    );
+    let detail_coverage = match coverage {
+        Coverage::Selection => st
+            .doc
+            .selection
+            .clone()
+            .map(crate::dialogs::camera_raw_detail_ui::Coverage::Selection)
+            .unwrap_or(crate::dialogs::camera_raw_detail_ui::Coverage::None),
+        Coverage::Mask(mask) => crate::dialogs::camera_raw_detail_ui::Coverage::Mask(mask),
+        Coverage::None => crate::dialogs::camera_raw_detail_ui::Coverage::None,
+    };
+    let tiles = crate::dialogs::camera_raw_tiles::Pyramid::of(st.doc.id, surf.clone(), area, detail_coverage.clone());
+    let detail = crate::dialogs::camera_raw_detail_ui::DetailPreview::new(surf, area, detail_coverage);
     let navigation = crate::canvas::document_display::navigation(app);
     let checkerboard = crate::canvas::document_display::checkerboard(app);
     let source = Arc::new(PcRawSource::new(SourceInit {
@@ -237,6 +235,7 @@ fn open_session(
         lab_transform,
         scope_transform,
         detail,
+        tiles,
         ctx: ctx.clone(),
     }));
     let original = raw.as_ref().and_then(|r| r.original.clone()).unwrap_or_else(|| params.clone());
