@@ -9,6 +9,13 @@
 //!
 //! A tile is developed with a margin of [`HALO`] texels of the picture around it, cut off after, so
 //! the neighbourhood filters (Clarity, Texture, sharpening) see across its edges.
+//!
+//! The pyramids of every open raw shown are kept (their levels spill to the scratch disk, so the
+//! scratch disk's settings bound them, not a count); a closed document's goes. The smaller levels
+//! (a quarter of the raw's size and less, [`SAVED_FROM`]) are also saved to the preview cache beside
+//! the scratch folder, under the raw file and the settings (what its XMP sidecar holds): opening
+//! the same raws again with the same settings, in this session or a later one, shows them from
+//! the cache. The cache is trimmed oldest first to [`cache_cap`].
 use super::camera_raw_detail_ui::{Coverage, crop_image, develop, develop_at, reduce};
 use craft::imaging::raw::RawDevelopSettings as CameraRaw;
 use craft::ui::canvas::PixelRect as RasterRect;
@@ -24,8 +31,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 pub(crate) const TILE: i32 = 256;
 /// Texels of picture developed around a tile and cut off after.
 const HALO: i32 = 32;
-/// Pyramids kept for raws shown before (a filmstrip's), the oldest dropped first.
-const KEPT: usize = 8;
+/// Levels saved to the preview cache: this reduction and coarser.
+const SAVED_FROM: u32 = 4;
 /// Tiles a level keeps converted for the screen (a quarter MiB each): a tile landing reads the
 /// view again, and converting every tile of it each time was most of the work.
 const SHOWN_MAX: usize = 512;
@@ -39,6 +46,8 @@ pub(crate) struct Pyramid {
     source: Surface,
     area: PixelRect,
     coverage: Coverage,
+    /// The raw file it previews (path, length, modified): names its tiles in the preview cache.
+    file: Option<String>,
     state: Mutex<State>,
     /// Bumped as tiles land: part of the after picture's revision.
     landed: AtomicU64,
@@ -71,10 +80,25 @@ struct Level {
 static PYRAMIDS: Mutex<Vec<(photocraft_doc::DocId, Arc<Pyramid>)>> = Mutex::new(Vec::new());
 
 impl Pyramid {
-    /// The pyramid of document `doc`'s `source` over `area`: the one kept for it when it previews
-    /// the same pixels over the same area, else a new one, kept from now on.
-    pub(crate) fn of(doc: photocraft_doc::DocId, source: Surface, area: PixelRect, coverage: Coverage) -> Arc<Self> {
+    /// The pyramid of document `doc`'s `source` over `area`, of the raw file at `path` if there is
+    /// one: the one kept for it when it previews the same pixels over the same area, else a new
+    /// one, kept from now on. Pyramids of documents no longer `open` are dropped, and the others
+    /// let go of their screen copies.
+    pub(crate) fn of(
+        doc: photocraft_doc::DocId,
+        source: Surface,
+        area: PixelRect,
+        coverage: Coverage,
+        path: Option<&str>,
+        open: &[photocraft_doc::DocId],
+    ) -> Arc<Self> {
         let mut kept = PYRAMIDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.retain(|(d, _)| open.contains(d));
+        for (_, p) in kept.iter() {
+            for level in p.state().levels.values_mut() {
+                level.shown.clear();
+            }
+        }
         if let Some(at) =
             kept.iter().position(|(d, p)| *d == doc && p.area == area && p.source.generation() == source.generation() && same_coverage(&p.coverage, &coverage))
         {
@@ -82,11 +106,11 @@ impl Pyramid {
             kept.push((doc, pyramid.clone()));
             return pyramid;
         }
-        let pyramid = Arc::new(Self::new(source, area, coverage));
+        let mut pyramid = Self::new(source, area, coverage);
+        pyramid.file = path.and_then(file_name_key);
+        let pyramid = Arc::new(pyramid);
         kept.push((doc, pyramid.clone()));
-        if kept.len() > KEPT {
-            kept.remove(0);
-        }
+        trim_cache();
         pyramid
     }
 
@@ -95,6 +119,7 @@ impl Pyramid {
             source,
             area,
             coverage,
+            file: None,
             state: Mutex::new(State {
                 settings: None,
                 epoch: 0,
@@ -167,7 +192,13 @@ impl Pyramid {
         let mut asked = false;
         for row in r0..=r1 {
             for col in c0..=c1 {
-                let done = state.levels.get(&level).is_some_and(|l| l.done.contains(&(col, row)));
+                let mut done = state.levels.get(&level).is_some_and(|l| l.done.contains(&(col, row)));
+                if !done && let Some((texels, data)) = self.load((level, col, row), &state) {
+                    let lv = state.levels.entry(level).or_insert_with(|| Level::new(self.source.format()));
+                    lv.pixels.write_region(texels, &data);
+                    lv.done.insert((col, row));
+                    done = true;
+                }
                 if !done {
                     let tile = (level, col, row);
                     if let Some(at) = state.wanted.iter().position(|t| *t == tile) {
@@ -237,15 +268,15 @@ impl Pyramid {
             if state.epoch != epoch {
                 continue;
             }
-            let level = state.levels.entry(tile.0).or_insert_with(|| Level {
-                pixels: Surface::new(self.source.format()),
-                done: Default::default(),
-                shown: HashMap::new(),
-            });
+            let level = state.levels.entry(tile.0).or_insert_with(|| Level::new(self.source.format()));
             level.pixels.write_region(texels, &data);
             level.done.insert((tile.1, tile.2));
             let wake = state.wake.clone();
+            let name = self.cache_name(tile, &state);
             drop(state);
+            if let Some(name) = name {
+                save(&name, texels, &data);
+            }
             self.landed.fetch_add(1, Ordering::Relaxed);
             log::debug!("RAW Develop: tile {tile:?} in {} ms", started.elapsed().as_millis());
             if let Some((ctx, viewport)) = wake {
@@ -286,6 +317,164 @@ impl Pyramid {
             out.read_region_into(inner, &mut data);
         }
         Some((texels, data))
+    }
+}
+
+impl Level {
+    fn new(format: photocraft_color::PixelFormat) -> Self {
+        Self { pixels: Surface::new(format), done: Default::default(), shown: HashMap::new() }
+    }
+}
+
+impl Pyramid {
+    /// The preview cache's name for `tile` under the current settings: none for a level finer
+    /// than [`SAVED_FROM`], a raw not from a file, a coverage (a selection or mask is not named),
+    /// or a float document (its samples are not kept in the cache's 16 bits).
+    fn cache_name(&self, (level, col, row): TileAt, state: &State) -> Option<String> {
+        let file = self.file.as_ref()?;
+        let (settings, curve) = state.settings.as_ref()?;
+        if level < SAVED_FROM || !matches!(self.coverage, Coverage::None) || self.source.format().sample == photocraft_color::SampleType::F32 {
+            return None;
+        }
+        let settings = serde_json::to_string(settings).ok()?;
+        let a = self.area;
+        let what = format!(
+            "{file}|{settings}|{curve}|{:?}|{}|{},{},{},{}|{level}|{col}|{row}",
+            self.source.format(),
+            state.inputs.encoding_gamma,
+            a.x0,
+            a.y0,
+            a.x1,
+            a.y1
+        );
+        Some(format!("{:016x}.tile", fnv(what.as_bytes())))
+    }
+
+    /// `tile` from the preview cache, when it holds it for the current settings.
+    fn load(&self, tile: TileAt, state: &State) -> Option<(PixelRect, Vec<f32>)> {
+        let name = self.cache_name(tile, state)?;
+        load(&name, self.source.format().channels())
+    }
+}
+
+/// FNV-1a: a name that stays the same from one build to the next.
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// The raw file at `path` as it is on disk: its path, length and when it was last changed.
+fn file_name_key(path: &str) -> Option<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let meta = std::fs::metadata(path).ok()?;
+        let changed = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+        Some(format!("{path}|{}|{changed}", meta.len()))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// The preview cache: a folder beside the scratch folder (none while there is no scratch disk).
+fn cache_dir() -> Option<std::path::PathBuf> {
+    let scratch = photocraft_raster::spill::stats().dir?;
+    Some(scratch.parent()?.join("raw-previews"))
+}
+
+/// The most the preview cache holds: a quarter of the scratch disk's size limit, else 8 GiB.
+fn cache_cap() -> u64 {
+    photocraft_raster::spill::stats().size_cap_bytes.map_or(8 << 30, |cap| cap / 4)
+}
+
+/// Saves a tile: its texels (x0, y0, x1, y1 as little-endian i32), its channel count (u32), then
+/// its samples as little-endian u16 (0 to 1).
+fn save(name: &str, texels: PixelRect, data: &[f32]) {
+    if let Some(dir) = cache_dir() {
+        save_in(&dir, name, texels, data);
+    }
+}
+
+fn save_in(dir: &std::path::Path, name: &str, texels: PixelRect, data: &[f32]) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        let n = (texels.width() as usize * texels.height() as usize).max(1);
+        let channels = (data.len() / n) as u32;
+        let mut bytes = Vec::with_capacity(20 + data.len() * 2);
+        for v in [texels.x0, texels.y0, texels.x1, texels.y1] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        for v in data {
+            bytes.extend_from_slice(&((v.clamp(0.0, 1.0) * 65535.0).round() as u16).to_le_bytes());
+        }
+        // Written aside and moved in, so a reader never sees half a tile.
+        let part = dir.join(format!("{name}.part"));
+        if std::fs::write(&part, &bytes).is_ok() {
+            let _ = std::fs::rename(&part, dir.join(name));
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (dir, name, texels, data);
+}
+
+/// A tile from the preview cache: its texels and samples, when its file is whole and has
+/// `channels` samples a texel.
+fn load(name: &str, channels: usize) -> Option<(PixelRect, Vec<f32>)> {
+    load_from(&cache_dir()?, name, channels)
+}
+
+fn load_from(dir: &std::path::Path, name: &str, channels: usize) -> Option<(PixelRect, Vec<f32>)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let bytes = std::fs::read(dir.join(name)).ok()?;
+        let word = |i: usize| bytes.get(i * 4..i * 4 + 4).and_then(|b| b.try_into().ok()).map(i32::from_le_bytes);
+        let texels = PixelRect::new(word(0)?, word(1)?, word(2)?, word(3)?);
+        let stored = word(4)? as usize;
+        let n = texels.width() as usize * texels.height() as usize * channels;
+        if stored != channels || bytes.len() != 20 + n * 2 {
+            return None;
+        }
+        let data = bytes[20..].chunks_exact(2).map(|b| f32::from(u16::from_le_bytes([b[0], b[1]])) / 65535.0).collect();
+        Some((texels, data))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (dir, name, channels);
+        None
+    }
+}
+
+/// Trims the preview cache to [`cache_cap`], the files written longest ago first, off the UI thread.
+fn trim_cache() {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(dir) = cache_dir() else { return };
+        let cap = cache_cap();
+        let _ = std::thread::Builder::new().name("raw-preview-trim".into()).spawn(move || {
+            let Ok(entries) = std::fs::read_dir(&dir) else { return };
+            let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let meta = e.metadata().ok()?;
+                    meta.is_file().then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len(), e.path()))
+                })
+                .collect();
+            let mut total: u64 = files.iter().map(|f| f.1).sum();
+            files.sort_by_key(|f| f.0);
+            for (_, len, path) in files {
+                if total <= cap {
+                    break;
+                }
+                if std::fs::remove_file(&path).is_ok() {
+                    total = total.saturating_sub(len);
+                }
+            }
+        });
     }
 }
 
@@ -372,6 +561,23 @@ mod tests {
         let mut out = ColorImage::new(size, vec![Color32::RED; size[0] * size[1]]);
         p.paint(region, factor, 16, display, &mut out);
         out
+    }
+
+    #[test]
+    fn a_cached_tile_reads_back_as_saved_and_a_damaged_one_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("photocraft-raw-previews-{}", std::process::id()));
+        let texels = PixelRect::new(256, 0, 259, 2);
+        let data: Vec<f32> = (0..3 * 2 * 4).map(|i| i as f32 / 24.0).collect();
+        save_in(&dir, "a.tile", texels, &data);
+        let (back, read) = load_from(&dir, "a.tile", 4).expect("the tile reads back");
+        assert_eq!(back, texels);
+        assert!(read.iter().zip(&data).all(|(a, b)| (a - b).abs() < 1e-4), "within the cache's 16 bits");
+        assert!(load_from(&dir, "a.tile", 3).is_none(), "another channel count is another tile");
+        let path = dir.join("a.tile");
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() - 2]).unwrap();
+        assert!(load_from(&dir, "a.tile", 4).is_none(), "a cut-off file is not read");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
