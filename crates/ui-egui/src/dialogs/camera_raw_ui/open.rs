@@ -133,9 +133,20 @@ pub(super) fn open_raw_with(app: &mut PhotocraftApp, ctx: &egui::Context, mut ra
 /// Gives `raw` the decode (the open's kept one, else one made now) the dialog's preview curve and Open's re-develop
 /// share, so the file is decoded once. A raw that already holds its decode, whose file is gone, or whose curve is
 /// already known ([`known_curve`]) is left as it is: the preview needs only the curve, and Open decodes in its own
-/// background job.
+/// background job. A raw from a file whose curve is not known yet is shown at once without it and decoded first in
+/// the background ([`decode_soon`]); [`curve_arrived`] says when to show it again with its curve. Read through the
+/// sandbox's file portal, even taking a kept decode (it is found by the file's bytes) blocked the switch for
+/// seconds.
 fn attach_decode(raw: &mut RawOpen) {
     if raw.decoded.is_some() || raw.path.as_deref().and_then(known_curve).is_some() {
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if raw.bytes.is_none()
+        && let Some(path) = raw.path.clone()
+    {
+        *SHOWN_WITHOUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path.clone());
+        decode_soon(path);
         return;
     }
     let started = std::time::Instant::now();
@@ -203,51 +214,132 @@ pub(super) fn remember_curve(path: &str, curve: &[[f32; 2]]) {
     }
 }
 
+/// The background decodes: the raw shown waiting for its curve first (whatever the memory), then the raws beside it,
+/// and whether the worker runs.
+#[cfg(not(target_arch = "wasm32"))]
+struct Ahead {
+    soon: Option<String>,
+    near: Vec<String>,
+    running: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static AHEAD: std::sync::Mutex<Ahead> = std::sync::Mutex::new(Ahead { soon: None, near: Vec::new(), running: false });
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ahead() -> std::sync::MutexGuard<'static, Ahead> {
+    AHEAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The window to wake when a curve arrives: RAW Develop's own, and the main one.
+static WAKE: std::sync::Mutex<Option<(egui::Context, egui::ViewportId)>> = std::sync::Mutex::new(None);
+
+/// Wakes `ctx`'s window (and the main one) when a background decode finishes.
+pub(super) fn wake_on_decode(ctx: &egui::Context) {
+    *WAKE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((ctx.clone(), ctx.viewport_id()));
+}
+
+/// Decodes the raw at `path` in the background before any decoded ahead, for its curve: the raw shown without one.
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_soon(path: String) {
+    ahead().soon = Some(path);
+    start_ahead();
+}
+
+/// Whether the curve of the raw at `path` (shown without it) has arrived since: then it is shown again with it.
+pub(super) fn curve_arrived(path: &str) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut without = SHOWN_WITHOUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if without.as_deref() != Some(path) || ahead().soon.as_deref() == Some(path) {
+            return false;
+        }
+        // Done: with its curve, or without one (a file that would not decode keeps the preview as it is).
+        *without = None;
+        known_curve(path).is_some()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// The raw last shown without its curve.
+static SHOWN_WITHOUT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 /// Decodes the raws at `paths` in the background, one at a time, for their curves ([`known_curve`]), so showing one
 /// of them next needs no decode on the UI thread. The latest call's list replaces an earlier one still waiting; a
-/// raw whose curve is known is passed over, and the work stops while memory runs short ([`AHEAD_MIN_FREE`]). The
+/// raw whose curve is known is passed over, and these stop while memory runs short ([`AHEAD_MIN_FREE`]). The
 /// decodes themselves are dropped: Open decodes again in its own background job.
 pub(super) fn decode_ahead(paths: Vec<String>) {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        static AHEAD: std::sync::Mutex<(Vec<String>, bool)> = std::sync::Mutex::new((Vec::new(), false));
-        let lock = || AHEAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut ahead = lock();
-        ahead.0 = paths;
-        if ahead.1 || ahead.0.is_empty() {
-            return;
-        }
-        ahead.1 = true;
-        drop(ahead);
-        let work = move || {
-            loop {
-                let next = {
-                    let mut ahead = lock();
-                    let short = photocraft_io::memory::available().is_some_and(|a| a < AHEAD_MIN_FREE);
-                    if ahead.0.is_empty() || short {
-                        ahead.0.clear();
-                        ahead.1 = false;
-                        return;
-                    }
-                    ahead.0.remove(0)
-                };
-                if known_curve(&next).is_some() {
-                    continue;
-                }
-                let started = std::time::Instant::now();
-                let Ok(bytes) = std::fs::read(&next) else { continue };
-                if let Ok(decode) = photocraft_io::raw::RawDecode::new(&bytes) {
-                    remember_curve(&next, decode.tone_curve());
-                    log::info!("RAW Develop: decoded {next} ahead in {} ms", started.elapsed().as_millis());
-                }
-            }
-        };
-        if std::thread::Builder::new().name("raw-decode-ahead".into()).spawn(work).is_err() {
-            lock().1 = false;
-        }
+        ahead().near = paths;
+        start_ahead();
     }
     #[cfg(target_arch = "wasm32")]
     drop(paths);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn start_ahead() {
+    {
+        let mut a = ahead();
+        if a.running || (a.soon.is_none() && a.near.is_empty()) {
+            return;
+        }
+        a.running = true;
+    }
+    let work = || {
+        loop {
+            let (next, soon) = {
+                let mut a = ahead();
+                if let Some(p) = a.soon.clone() {
+                    (p, true)
+                } else {
+                    let short = photocraft_io::memory::available().is_some_and(|m| m < AHEAD_MIN_FREE);
+                    if a.near.is_empty() || short {
+                        a.near.clear();
+                        a.running = false;
+                        return;
+                    }
+                    (a.near.remove(0), false)
+                }
+            };
+            if known_curve(&next).is_none() {
+                let started = std::time::Instant::now();
+                if let Ok(bytes) = std::fs::read(&next) {
+                    let kept = photocraft_io::raw::take_kept_decode(&bytes);
+                    let how = if kept.is_some() {
+                        "kept"
+                    } else if soon {
+                        "decoded for the raw shown"
+                    } else {
+                        "decoded ahead"
+                    };
+                    if let Some(decode) = kept.or_else(|| photocraft_io::raw::RawDecode::new(&bytes).ok().map(std::sync::Arc::new)) {
+                        remember_curve(&next, decode.tone_curve());
+                        log::info!("RAW Develop: {next} {how} in {} ms", started.elapsed().as_millis());
+                    }
+                }
+            }
+            if soon {
+                let mut a = ahead();
+                if a.soon.as_deref() == Some(next.as_str()) {
+                    a.soon = None;
+                }
+                drop(a);
+                if let Some((ctx, viewport)) = WAKE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
+                    ctx.request_repaint_of(viewport);
+                    ctx.request_repaint();
+                }
+            }
+        }
+    };
+    if std::thread::Builder::new().name("raw-decode-ahead".into()).spawn(work).is_err() {
+        ahead().running = false;
+    }
 }
 
 /// Memory that must be left free to decode a raw ahead (a large raw's decode takes a few GiB while it is made).

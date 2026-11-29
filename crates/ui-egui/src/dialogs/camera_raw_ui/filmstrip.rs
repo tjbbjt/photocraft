@@ -126,6 +126,7 @@ pub(super) fn open_held(app: &mut PhotocraftApp, ctx: &egui::Context, i: usize) 
     let held = app.raw_shelf.get(i).ok_or("no raw file at that place in the filmstrip")?;
     let (raw, kept) = (held.raw.clone(), held.kept.clone());
     let started = std::time::Instant::now();
+    super::open::wake_on_decode(ctx);
     let shown = open_raw_with(app, ctx, raw, kept);
     log::info!("RAW Develop: showed filmstrip raw {} in {} ms", i + 1, started.elapsed().as_millis());
     // The raws beside it next, nearest first, in the background.
@@ -136,6 +137,22 @@ pub(super) fn open_held(app: &mut PhotocraftApp, ctx: &egui::Context, i: usize) 
 
 /// Shows the raw of filmstrip tile `to`; the one being left keeps its settings, and its thumbnail
 /// shows them. A raw not developed yet is developed next and shown when it is.
+/// Gives the raw shown its curve once it has arrived, when it was shown without one (its decode was still running),
+/// and develops the preview again with it; the view and settings stay as they are.
+pub(super) fn show_with_curve(app: &mut PhotocraftApp) {
+    let Some(session) = app.raw.as_ref() else { return };
+    let Some(path) = session.raw_open.as_ref().and_then(|r| r.path.clone()) else { return };
+    if !super::open::curve_arrived(&path) {
+        return;
+    }
+    let source = session.source.clone();
+    source.set_raw_curve(super::open::known_curve(&path));
+    if let Some(hosted) = super::hosted_mut(app) {
+        let again: std::sync::Arc<dyn craft::imaging::ui::raw_develop::RawDevelopSource> = source;
+        hosted.set_source(again);
+    }
+}
+
 pub(super) fn show_raw(app: &mut PhotocraftApp, ctx: &egui::Context, to: usize) -> Result<(), String> {
     let Some(session) = app.raw.as_ref() else { return Ok(()) };
     if session.target != Target::OpenRaw {
