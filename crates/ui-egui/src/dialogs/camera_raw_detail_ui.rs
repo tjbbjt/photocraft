@@ -301,16 +301,18 @@ impl DetailPreview {
             return false;
         }
         let s = i64::from(place.scale.max(1));
-        // The refinement's own pixels under `want`.
+        // Where the refinement's pixels are: a full-resolution one lies at the document's own
+        // pixels, a reduced one from (0, 0), a pixel per `s` document pixels from its region's corner.
+        let origin = if s == 1 { (0, 0) } else { (place.region.x0, place.region.y0) };
         let at = |v: i32, origin: i32| (i64::from(v) - i64::from(origin)).div_euclid(s);
         let src_rect = if want.is_empty() {
             PixelRect::EMPTY
         } else {
             PixelRect::new(
-                at(want.x0, place.region.x0) as i32,
-                at(want.y0, place.region.y0) as i32,
-                (at(want.x1 - 1, place.region.x0) + 1) as i32,
-                (at(want.y1 - 1, place.region.y0) + 1) as i32,
+                at(want.x0, origin.0) as i32,
+                at(want.y0, origin.1) as i32,
+                (at(want.x1 - 1, origin.0) + 1) as i32,
+                (at(want.y1 - 1, origin.1) + 1) as i32,
             )
         };
         if u64::from(src_rect.width()) * u64::from(src_rect.height()) > 16_777_216 {
@@ -329,13 +331,13 @@ impl DetailPreview {
             if y < i64::from(want.y0) || y >= i64::from(want.y1) {
                 continue;
             }
-            let sy = (y - i64::from(place.region.y0)).div_euclid(s) - i64::from(src_rect.y0);
+            let sy = (y - i64::from(origin.1)).div_euclid(s) - i64::from(src_rect.y0);
             for ox in 0..out_w {
                 let x = i64::from(region.x0) + ox as i64 * factor;
                 if x < i64::from(want.x0) || x >= i64::from(want.x1) {
                     continue;
                 }
-                let sx = (x - i64::from(place.region.x0)).div_euclid(s) - i64::from(src_rect.x0);
+                let sx = (x - i64::from(origin.0)).div_euclid(s) - i64::from(src_rect.x0);
                 let from = sy as usize * src_w + sx as usize;
                 if let (Some(o), Some(s)) = (out.pixels.get_mut(oy * out_w + ox), src.pixels.get(from)) {
                     *o = *s;
