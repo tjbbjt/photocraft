@@ -31,6 +31,8 @@ const TRIES: usize = 40;
 const SCALE_RANGE: (f32, f32) = (0.6, 1.6);
 const SCALE_JITTER: f32 = 0.15;
 const LIGHT_JITTER: f32 = 0.1;
+/// A cloud's mean colour is this close to grey (spread of its channels over its brightest).
+const MAX_CHROMA: f32 = 0.12;
 /// Times one cloud may be copied.
 const MAX_USES: u32 = 2;
 
@@ -124,8 +126,26 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
             cut[id as usize] = true;
         }
     }
+    // Each component's mean colour: a cloud is near grey; a lens flare (a green or magenta disc)
+    // is bright enough to pass for one but is coloured, and stamped about the sky it read as one.
+    let mut colour = vec![[0.0f32; 4]; sizes.len()];
+    for (c, &id) in ids.iter().enumerate() {
+        if id != NONE {
+            let m = &mut colour[id as usize];
+            for (a, v) in m.iter_mut().zip(&small[c * 3..c * 3 + 3]) {
+                *a += v;
+            }
+            m[3] += 1.0;
+        }
+    }
+    let grey = |k: usize| {
+        let m = colour[k];
+        let n = m[3].max(1.0);
+        let (r, g, b) = (m[0] / n, m[1] / n, m[2] / n);
+        (r.max(g).max(b) - r.min(g).min(b)) <= MAX_CHROMA * r.max(g).max(b).max(1e-3)
+    };
     let mut clouds: Vec<Cloud> = (0..sizes.len())
-        .filter(|&k| !cut[k] && sizes[k] >= MIN_CELLS && ((bounds[k].2 - bounds[k].0) as f32) <= MAX_WIDTH_SHARE * lw as f32)
+        .filter(|&k| !cut[k] && sizes[k] >= MIN_CELLS && ((bounds[k].2 - bounds[k].0) as f32) <= MAX_WIDTH_SHARE * lw as f32 && grey(k))
         .map(|k| {
             let b = bounds[k];
             let mid = ((b.1 + b.3) / 2) * lw + (b.0 + b.2) / 2;

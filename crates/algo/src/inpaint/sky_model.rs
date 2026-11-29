@@ -30,8 +30,6 @@ const MIN_SAMPLES: usize = 512;
 /// A pixel farther from the first fit than this many of its typical deviations (cloud, a bird, a
 /// lens spot) is left out of the second.
 const OUTLIER: f32 = 2.5;
-/// Two places have the same sky light when the surface's brightness differs by at most this.
-const SAME_LIGHT: f32 = 0.01;
 /// The most a copy's tone is shifted per channel.
 const MAX_SHIFT: f32 = 0.08;
 /// A filled pixel farther from the surface than this (mean over RGB) is cloud: its light is left
@@ -222,32 +220,6 @@ impl SkyModel {
     #[inline]
     pub(super) fn at(&self, p: (i32, i32), c: usize) -> f32 {
         self.at_f64(f64::from(p.0) + 0.5, f64::from(p.1) + 0.5, c) as f32
-    }
-
-    /// The surface's brightness at `p`.
-    #[inline]
-    fn light(&self, p: (i32, i32)) -> f32 {
-        (self.at(p, 0) + self.at(p, 1) + self.at(p, 2)) / 3.0
-    }
-
-    /// Whether the surface gives `t` and `s` the same light.
-    #[inline]
-    pub(super) fn same_light(&self, t: (i32, i32), s: (i32, i32)) -> bool {
-        (self.light(t) - self.light(s)).abs() <= SAME_LIGHT
-    }
-
-    /// Per pixel of `img` (`w` × `h` by `ch` channels, RGB first): whether it looks like clear
-    /// sky, near the surface rather than cloud.
-    pub(super) fn sky_look(&self, img: &[f32], (w, h, ch): (usize, usize, usize)) -> Vec<bool> {
-        if ch < 3 {
-            return vec![false; w * h];
-        }
-        (0..w * h)
-            .map(|i| {
-                let p = ((i % w) as i32, (i / w) as i32);
-                (0..3).map(|c| (img[i * ch + c] - self.at(p, c)).abs()).sum::<f32>() / 3.0 < CLOUD_OFF
-            })
-            .collect()
     }
 
     /// The fit, for the fill's log: how much sky it read and how closely the sky follows it.
@@ -441,9 +413,6 @@ mod tests {
         let under = model.at((30, 20), 0);
         let sky_there = 0.2 + 0.3 * (20.5 / 80.0) + 0.05 * (30.5 / 120.0);
         assert!((under - sky_there).abs() < 0.02, "{under} vs {sky_there}");
-        // Rows apart have other light; the same row far across has about the same.
-        assert!(!model.same_light((60, 10), (60, 70)));
-        assert!(model.same_light((10, 50), (12, 50)));
         // A copy from a darker row is brightened toward its new place.
         assert!(model.shift((60, 70), (60, 10), 0) > 0.0);
     }

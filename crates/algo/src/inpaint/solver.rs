@@ -145,7 +145,7 @@ impl Solver<'_> {
     pub(super) fn allowed(&self, t: (i32, i32), s: (i32, i32)) -> bool {
         self.reach <= 0
             || ((s.0 - t.0).abs() <= self.reach
-                && (self.depth_step(t, s).abs() <= self.rows_of(t) || self.depth.as_ref().is_some_and(|d| d.same_sky(t, s)))
+                && self.depth_step(t, s).abs() <= self.rows_of(t)
                 && self.depth.as_ref().is_none_or(|d| d.off_band(t, s))
                 && self.depth.as_ref().and_then(|d| d.sky.as_ref()).is_none_or(|k| k.allows(t, s, self.w)))
     }
@@ -554,12 +554,14 @@ impl Solver<'_> {
         }
         // And the sky in the hole evened out to the sky's smooth light: the copies' own tone
         // (each brings its source's light, a little off from its neighbours') made a mottled sky.
+        // The fill's weights from the picture's edge, worked out once for both evenings (two
+        // passes over the whole window each: seconds on a panorama).
+        let r = self.r.max(1) as usize;
+        let weight = self.depth.as_ref().filter(|d| d.sky_model.is_some()).map(|_| fill_weight(&active, w, h, (4 * r).max(8)));
         let even_sky = |img: &mut [f32], when: &str| {
             let Some(depth) = self.depth.as_ref() else { return };
-            let Some(model) = depth.sky_model.as_ref() else { return };
-            let r = self.r.max(1) as usize;
-            let weight = fill_weight(&active, w, h, (4 * r).max(8));
-            let n = model.even(img, (w, h, self.ch), &weight, |p| depth.skyness(p), (2 * (2 * r + 1)).max(8));
+            let (Some(model), Some(weight)) = (depth.sky_model.as_ref(), weight.as_ref()) else { return };
+            let n = model.even(img, (w, h, self.ch), weight, |p| depth.skyness(p), (2 * (2 * r + 1)).max(8));
             eprintln!("content-aware fill sky {when}: {n} px evened at {w}x{h} ({})", model.describe());
         };
         even_sky(&mut self.img[..], "after cutting");
@@ -1248,9 +1250,6 @@ pub(super) struct Depth {
     pub(super) sky: Option<super::sky::SkyRule>,
     /// The sky's light and colour ([`super::sky_model::SkyModel`]).
     pub(super) sky_model: Option<super::sky_model::SkyModel>,
-    /// Per pixel, `w` across: whether it looks like clear sky ([`super::sky_model::SkyModel::sky_look`]).
-    pub(super) sky_look: Vec<bool>,
-    w: usize,
 }
 
 /// The block [`Depth`] measures in, px.
@@ -1323,7 +1322,7 @@ impl Depth {
             k.0 = k.0.saturating_mul(DEPTH_BLOCK as u16);
         }
         let horizon = horizon.iter().map(|v| v.round() as i32).collect();
-        Self { least: least.max(1), per_row, horizon, to_sources, bw, sky: None, sky_model: None, sky_look: Vec::new(), w }
+        Self { least: least.max(1), per_row, horizon, to_sources, bw, sky: None, sky_model: None }
     }
 
     #[inline]
@@ -1368,18 +1367,6 @@ impl Depth {
         let band = 2 * self.least;
         let (bt, bs) = (t.1 - self.horizon_at(t.0), s.1 - self.horizon_at(s.0));
         bt.abs() <= band || (bt.signum() == bs.signum() && bs.abs() > band)
-    }
-
-    /// Whether `t` and `s` both lie in the sky and the sky has the same light at both: then `s` is
-    /// as good a source as one in `t`'s own rows. Both must lie clear of the horizon (a few patches
-    /// above it): the line found there is not exact, and ground or a ridge copied as sky came out
-    /// as dark smudges along it.
-    /// And both must look like clear sky: a cloud going on into the hole copies from about its own
-    /// rows (wisps from anywhere with its light made its body a wisp).
-    #[inline]
-    pub(super) fn same_sky(&self, t: (i32, i32), s: (i32, i32)) -> bool {
-        let looks = |p: (i32, i32)| self.sky_look.get(p.1 as usize * self.w + p.0 as usize).copied().unwrap_or(false);
-        self.sky_model.as_ref().is_some_and(|m| self.clear_sky(t) && self.clear_sky(s) && looks(t) && looks(s) && m.same_light(t, s))
     }
 
     /// How far `p` lies in the sky: 1 a few rows above where the sky is clear of the horizon

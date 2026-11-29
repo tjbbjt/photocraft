@@ -1210,3 +1210,16 @@ fn a_narrow_hole_gets_no_stamp() {
     let px: Vec<Px> = (0..w * h).map(|i| if i / w < 6 { Px::Hole } else { Px::Source }).collect();
     assert_eq!(super::clouds::stamp(&mut img, &px, (w, h, 3), |_| 200, 8, 7), 0);
 }
+
+/// A coloured bright blob (a lens flare) is not a cloud: none is stamped from it.
+#[test]
+fn a_lens_flare_is_not_stamped_as_a_cloud() {
+    let (w, h) = (420, 220);
+    let (mut img, px) = cloudy_scene(w, h);
+    for p in img.as_chunks_mut::<3>().0 {
+        if p[0] > 0.6 {
+            *p = [0.6, 0.8, 0.62];
+        }
+    }
+    assert_eq!(super::clouds::stamp(&mut img, &px, (w, h, 3), |_| 200, 8, 7), 0);
+}
