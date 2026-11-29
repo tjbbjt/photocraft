@@ -558,7 +558,7 @@ impl Solver<'_> {
             let Some(model) = depth.sky_model.as_ref() else { return };
             let r = self.r.max(1) as usize;
             let weight = fill_weight(&active, w, h, (4 * r).max(8));
-            let n = model.even(img, (w, h, self.ch), &weight, |p| depth.clear_sky(p), (2 * (2 * r + 1)).max(8));
+            let n = model.even(img, (w, h, self.ch), &weight, |p| depth.skyness(p), (2 * (2 * r + 1)).max(8));
             eprintln!("content-aware fill sky {when}: {n} px evened at {w}x{h} ({})", model.describe());
         };
         even_sky(&mut self.img[..], "before fusing");
@@ -1349,6 +1349,15 @@ impl Depth {
     pub(super) fn same_sky(&self, t: (i32, i32), s: (i32, i32)) -> bool {
         let looks = |p: (i32, i32)| self.sky_look.get(p.1 as usize * self.w + p.0 as usize).copied().unwrap_or(false);
         self.sky_model.as_ref().is_some_and(|m| self.clear_sky(t) && self.clear_sky(s) && looks(t) && looks(s) && m.same_light(t, s))
+    }
+
+    /// How far `p` lies in the sky: 1 a few rows above where the sky is clear of the horizon
+    /// ([`clear_sky`](Self::clear_sky)), falling to 0 at that line, so what is done to the clear sky
+    /// fades out before it.
+    #[inline]
+    pub(super) fn skyness(&self, p: (i32, i32)) -> f32 {
+        let clear = self.horizon_at(p.0) - 4 * self.least;
+        ((clear - p.1) as f32 / (2 * self.least) as f32).clamp(0.0, 1.0)
     }
 
     /// Whether `p` lies in the sky clear of the horizon: a few patches above it.
