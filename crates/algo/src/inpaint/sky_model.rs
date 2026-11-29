@@ -4,15 +4,25 @@
 //! a wide hole with no sky in its own rows the fill had to copy from farther rows, and those copies
 //! came out as blocks and smudges of the wrong tone.
 //!
-//! The surface is a quadratic in the picture's position, fitted to the known sky (cloud left out
-//! where it stands out from the fit) per channel. With it a hole pixel in the sky may copy any sky
+//! The surface is fitted to the known sky (cloud left out where it stands out from the fit) per
+//! channel, in strips across the picture blended into one another (a panorama's sky changes
+//! around the view, lighter toward the sun: one surface for all of it fitted none of it), each a
+//! polynomial in the position, cubic in height. Above the highest known sky of a strip the surface
+//! goes on with the slope it has there, a bounded way, so a fill reaching above the picture's sky
+//! (the top of a panorama) takes the sky's own gradient, not a guess from copies or a polynomial
+//! running away. With it a hole pixel in the sky may copy any sky
 //! the surface gives the same light (not only its own rows), and a copy taken from elsewhere is
 //! shifted by the difference the surface gives between there and here.
 
 use super::common::Px;
 
-/// Terms of the surface: 1, u, v, u², uv, v² (u and v the position scaled to about -1..1).
-const TERMS: usize = 6;
+/// Terms of a strip's surface: 1, u, v, u², uv, v², v³ (u and v the position scaled to about
+/// -1..1).
+const TERMS: usize = 7;
+/// Strips across the picture: about two per picture height, at most this many.
+const MAX_STRIPS: usize = 8;
+/// The most the surface goes on changing above a strip's highest known sky, per channel.
+const MAX_ABOVE: f64 = 0.12;
 /// Known sky pixels the fit reads at most (an even sample of them).
 const MAX_SAMPLES: usize = 200_000;
 /// Fewest known sky pixels for a fit.
@@ -30,9 +40,18 @@ const CLOUD_OFF: f32 = 0.04;
 /// The sky must lie this close to the fit, typically (mean over RGB), to have a surface at all.
 const MAX_TYPICAL: f32 = 0.025;
 
-/// The fitted surface, per channel (the first three: RGB).
-pub(super) struct SkyModel {
+/// One strip's surface, per channel (the first three: RGB), centred at `centre` px across, and
+/// the highest row of known sky it was fitted to.
+#[derive(Clone, Copy)]
+struct Strip {
     coef: [[f64; TERMS]; 3],
+    centre: f64,
+    top: f64,
+}
+
+/// The fitted surface: its strips, left to right.
+pub(super) struct SkyModel {
+    strips: Vec<Strip>,
     /// Scales from pixels to the surface's coordinates.
     sx: f64,
     sy: f64,
@@ -67,26 +86,58 @@ impl SkyModel {
         if samples.len() < MIN_SAMPLES {
             return None;
         }
-        let mut model = Self { coef: [[0.0; TERMS]; 3], sx: 2.0 / w as f64, sy: 2.0 / h as f64, samples: samples.len(), typical: 0.0 };
+        let n = ((2.0 * w as f64 / h as f64).round() as usize).clamp(1, MAX_STRIPS);
+        let spacing = w as f64 / n as f64;
+        let strips = (0..n).map(|k| Strip { coef: [[0.0; TERMS]; 3], centre: (k as f64 + 0.5) * spacing, top: 0.0 }).collect();
+        let mut model = Self { strips, sx: 2.0 / w as f64, sy: 2.0 / h as f64, samples: samples.len(), typical: 0.0 };
         let value = |x: usize, y: usize, c: usize| f64::from(img[(y * w + x) * ch + c]);
+        // Each strip from the samples within a strip's width of its centre, weighed down with the
+        // distance (the blend between strips weighs the same way). A strip with too little sky
+        // takes its neighbour's surface.
         let solve_all = |model: &mut Self, keep: &dyn Fn(usize) -> bool| -> Option<()> {
-            for c in 0..3 {
-                let mut ata = [[0.0f64; TERMS]; TERMS];
-                let mut atb = [0.0f64; TERMS];
+            let n = model.strips.len();
+            let mut solved = vec![false; n];
+            for (k, done) in solved.iter_mut().enumerate() {
+                let centre = model.strips[k].centre;
+                let reach = if n == 1 { f64::INFINITY } else { spacing };
+                let mut ata = [[[0.0f64; TERMS]; TERMS]; 3];
+                let mut atb = [[0.0f64; TERMS]; 3];
+                let (mut count, mut top) = (0usize, f64::INFINITY);
                 for (i, &(x, y)) in samples.iter().enumerate() {
-                    if !keep(i) {
+                    let d = (x as f64 + 0.5 - centre).abs();
+                    if !keep(i) || d >= reach {
                         continue;
                     }
+                    let wt = if n == 1 { 1.0 } else { 1.0 - d / reach };
                     let t = model.terms(x as f64, y as f64);
-                    let v = value(x, y, c);
-                    for ((row, rhs), ta) in ata.iter_mut().zip(atb.iter_mut()).zip(t) {
-                        *rhs += ta * v;
-                        for (cell, tb) in row.iter_mut().zip(t) {
-                            *cell += ta * tb;
+                    for c in 0..3 {
+                        let v = value(x, y, c);
+                        for ((row, rhs), ta) in ata[c].iter_mut().zip(atb[c].iter_mut()).zip(t) {
+                            *rhs += wt * ta * v;
+                            for (cell, tb) in row.iter_mut().zip(t) {
+                                *cell += wt * ta * tb;
+                            }
                         }
                     }
+                    count += 1;
+                    top = top.min(y as f64 + 0.5);
                 }
-                model.coef[c] = solve(ata, atb)?;
+                if count < MIN_SAMPLES / n.max(1) {
+                    continue;
+                }
+                let Some(coef) = (0..3).map(|c| solve(ata[c], atb[c])).collect::<Option<Vec<_>>>() else { continue };
+                model.strips[k].coef = [coef[0], coef[1], coef[2]];
+                model.strips[k].top = top;
+                *done = true;
+            }
+            // Strips without a surface of their own take the nearest one's.
+            solved.iter().position(|s| *s)?;
+            let own: Vec<usize> = (0..n).filter(|&j| solved[j]).collect();
+            for k in (0..n).filter(|&k| !solved[k]) {
+                let near = own.iter().copied().min_by_key(|&j| j.abs_diff(k)).unwrap_or(k);
+                let (coef, top) = (model.strips[near].coef, model.strips[near].top);
+                model.strips[k].coef = coef;
+                model.strips[k].top = top;
             }
             Some(())
         };
@@ -123,12 +174,38 @@ impl SkyModel {
 
     fn terms(&self, x: f64, y: f64) -> [f64; TERMS] {
         let (u, v) = (x * self.sx - 1.0, y * self.sy - 1.0);
-        [1.0, u, v, u * u, u * v, v * v]
+        [1.0, u, v, u * u, u * v, v * v, v * v * v]
+    }
+
+    /// Strip `k`'s surface at (`x`, `y`): above its highest known sky, the value there and its
+    /// slope going on, by at most [`MAX_ABOVE`].
+    fn strip_at(&self, k: usize, x: f64, y: f64, c: usize) -> f64 {
+        let strip = &self.strips[k];
+        let poly = |y: f64| -> f64 { strip.coef[c].iter().zip(self.terms(x, y)).map(|(a, b)| a * b).sum() };
+        if y >= strip.top {
+            return poly(y);
+        }
+        let step = (1.0 / self.sy).max(1.0);
+        let at_top = poly(strip.top);
+        let slope = (poly(strip.top + step) - at_top) / step;
+        at_top + (slope * (y - strip.top)).clamp(-MAX_ABOVE, MAX_ABOVE)
     }
 
     fn at_f64(&self, x: f64, y: f64, c: usize) -> f64 {
-        let t = self.terms(x, y);
-        self.coef[c].iter().zip(t).map(|(a, b)| a * b).sum()
+        let n = self.strips.len();
+        let first = self.strips[0].centre;
+        let last = self.strips[n - 1].centre;
+        if n == 1 || x <= first {
+            return self.strip_at(0, x, y, c);
+        }
+        if x >= last {
+            return self.strip_at(n - 1, x, y, c);
+        }
+        // Between two strip centres: blended linearly.
+        let spacing = (last - first) / (n - 1) as f64;
+        let k = (((x - first) / spacing) as usize).min(n - 2);
+        let t = ((x - self.strips[k].centre) / spacing).clamp(0.0, 1.0);
+        (1.0 - t) * self.strip_at(k, x, y, c) + t * self.strip_at(k + 1, x, y, c)
     }
 
     /// The surface's channel `c` at pixel `p`.
@@ -165,7 +242,7 @@ impl SkyModel {
 
     /// The fit, for the fill's log: how much sky it read and how closely the sky follows it.
     pub(super) fn describe(&self) -> String {
-        format!("{} sky samples, typical distance from the fit {:.4}", self.samples, self.typical)
+        format!("{} sky samples in {} strips, typical distance from the fit {:.4}", self.samples, self.strips.len(), self.typical)
     }
 
     /// Evens out the light of the sky filled into the hole, block by block: in each block of
@@ -389,13 +466,52 @@ mod tests {
     }
 
     #[test]
+    fn a_panoramas_sky_changing_around_the_view_is_followed_in_strips() {
+        // Lighter toward the sun on one side, darker around the other, and darker upward.
+        let (w, h) = (360, 100);
+        let sky = |x: usize, y: usize| {
+            let around = 0.12 * (x as f32 / w as f32 * 2.0 * std::f32::consts::PI).cos();
+            let up = 0.25 * y as f32 / h as f32;
+            [0.25 + around + up, 0.3 + around + up, 0.5 + around + 0.5 * up]
+        };
+        let mut img = vec![0.0f32; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                img[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&sky(x, y));
+            }
+        }
+        let model = SkyModel::fit(&img, &vec![Px::Source; w * h], w, h, 3, |_| h as i32).expect("strips follow it");
+        for (x, y) in [(10, 50), (90, 20), (180, 70), (300, 40)] {
+            assert!((model.at((x, y), 0) - sky(x as usize, y as usize)[0]).abs() < 0.02, "at {x},{y}");
+        }
+    }
+
+    #[test]
+    fn above_the_known_sky_the_surface_goes_on_with_its_gradient_a_bounded_way() {
+        // Sky known only in rows 50..100, darkening upward; the hole is the top half.
+        let (w, h) = (200, 100);
+        let mut img = vec![0.0f32; w * h * 3];
+        let px: Vec<Px> = (0..w * h).map(|i| if i / w < 50 { Px::Hole } else { Px::Source }).collect();
+        for y in 0..h {
+            for x in 0..w {
+                let v = 0.2 + 0.004 * y as f32;
+                img[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&[v, v, v + 0.2]);
+            }
+        }
+        let model = SkyModel::fit(&img, &px, w, h, 3, |_| h as i32).expect("a fit");
+        let (top, higher, highest) = (model.at((100, 50), 0), model.at((100, 35), 0), model.at((100, 0), 0));
+        assert!(higher < top && highest < higher, "it keeps darkening upward: {top} {higher} {highest}");
+        assert!(top - highest <= MAX_ABOVE as f32 + 0.01, "but only so far: {top} -> {highest}");
+    }
+
+    #[test]
     fn a_sky_the_surface_cannot_follow_has_no_surface() {
-        // Light that rises and falls several times across (a panorama's sky around the view).
+        // Light that changes every few pixels: no smooth sky.
         let (w, h) = (240, 80);
         let mut img = vec![0.0f32; w * h * 3];
         for y in 0..h {
             for x in 0..w {
-                let wave = 0.15 * (x as f32 / w as f32 * 6.0 * std::f32::consts::PI).sin();
+                let wave = if (x / 6 + y / 6) % 2 == 0 { 0.15 } else { -0.15 };
                 let p = (y * w + x) * 3;
                 img[p..p + 3].copy_from_slice(&[0.3 + wave, 0.35 + wave, 0.5 + wave]);
             }

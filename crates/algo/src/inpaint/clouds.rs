@@ -1,0 +1,271 @@
+//! Whole clouds stamped into wide stretches of filled sky, for a nearby fill at the same depth with
+//! a horizon. Built patch by patch, a fill far from any cut cloud (the sides and top of a
+//! panorama) came out as clear sky or as wisps and mush, never as clouds. Here complete clouds of
+//! the picture are copied into such stretches as wholes, each a little different from where it came
+//! from (mirrored or not, scaled for its height above the horizon and a little either way, a
+//! little lighter or darker) and never the same cloud twice side by side, so they don't read as
+//! repeats. Each goes on over the filled sky with its own soft edge, taking the sky's light where it
+//! lands, and only as many go in as the known sky has cloud at those heights.
+//!
+//! Made at a reduced size (about [`WORK_SIDE`] px across) to find the clouds and the room for them;
+//! the stamps themselves are drawn at full size from the full-size picture.
+
+use super::Px;
+use super::common::Rng;
+use super::sky::{NONE, Split, label};
+
+/// The side the clouds are found at, px across (about).
+const WORK_SIDE: usize = 1024;
+/// A cloud to copy covers at least this many cells of the reduced picture, and at most this share
+/// of its width.
+const MIN_CELLS: u32 = 6;
+const MAX_WIDTH_SHARE: f32 = 0.25;
+/// Cells of sky kept around a copied cloud (its soft edge), and between stamps.
+const MARGIN: usize = 2;
+/// Above this cloudiness a filled cell already holds cloud: no stamp goes over it.
+const FILLED_CLOUD: f32 = 0.3;
+/// Placement tries per stamp the stretch has room for.
+const TRIES: usize = 40;
+/// A cloud's scale for its height above the horizon is kept within these, then varied by up to
+/// [`SCALE_JITTER`] either way; its light by up to [`LIGHT_JITTER`].
+const SCALE_RANGE: (f32, f32) = (0.6, 1.6);
+const SCALE_JITTER: f32 = 0.15;
+const LIGHT_JITTER: f32 = 0.1;
+/// Times one cloud may be copied.
+const MAX_USES: u32 = 2;
+
+/// One stamp: the cloud's label and its source cells (end exclusive), the destination cells
+/// (origin and size), mirrored or not, its departure from its sky scaled by `light` and moved
+/// from the sky around it (`skies.0`) to the sky where it lands (`skies.1`).
+#[derive(Clone, Copy)]
+struct Stamp {
+    id: u32,
+    src: (usize, usize, usize, usize),
+    dst: (usize, usize, usize, usize),
+    mirror: bool,
+    light: f32,
+    skies: ([f32; 3], [f32; 3]),
+}
+
+/// A known cloud: its cells' bounds (reduced picture, end exclusive), its label and its height
+/// above the horizon (rows of the full picture, from its middle).
+#[derive(Clone, Copy)]
+struct Cloud {
+    bounds: (usize, usize, usize, usize),
+    id: u32,
+    height: f32,
+    uses: u32,
+}
+
+/// Stamps clouds into the filled sky of `img` (`w` × `h` by `ch` channels, RGB first; `px` its
+/// pixels, the hole's filled) above `horizon_at` (a row per column), keeping `edge` px clear of
+/// the picture. `seed` fixes the choices. Returns how many clouds went in.
+pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize), horizon_at: impl Fn(i32) -> i32, edge: usize, seed: u64) -> usize {
+    if ch < 3 || w < 4 || h < 4 || img.len() < w * h * ch || px.len() < w * h {
+        return 0;
+    }
+    let f = w.div_ceil(WORK_SIDE).max(1);
+    let (lw, lh) = (w.div_ceil(f), h.div_ceil(f));
+    let top: Vec<i32> = (0..w).map(|x| horizon_at(x as i32).clamp(0, h as i32)).collect();
+    // The reduced picture: each cell's mean colour, and whether it is all picture or all hole.
+    let mut small = vec![0.0f32; lw * lh * 3];
+    let mut known = vec![false; lw * lh];
+    let mut hole = vec![false; lw * lh];
+    for cy in 0..lh {
+        for cx in 0..lw {
+            let (mut sum, mut n, mut k, mut o) = ([0.0f32; 3], 0usize, 0usize, 0usize);
+            for y in cy * f..((cy + 1) * f).min(h) {
+                for x in cx * f..((cx + 1) * f).min(w) {
+                    let i = y * w + x;
+                    sum.iter_mut().zip(&img[i * ch..i * ch + 3]).for_each(|(a, v)| *a += v);
+                    n += 1;
+                    match px[i] {
+                        Px::Source | Px::Known => k += 1,
+                        Px::Hole => o += 1,
+                        _ => {}
+                    }
+                }
+            }
+            let c = cy * lw + cx;
+            small[c * 3..c * 3 + 3].iter_mut().zip(sum).for_each(|(a, v)| *a = v / n.max(1) as f32);
+            known[c] = k == n;
+            hole[c] = o == n;
+        }
+    }
+    // Cell `c`'s height above the horizon, in full rows (negative below it).
+    let height = |c: usize| {
+        let (cx, cy) = (c % lw, c / lw);
+        let x = (cx * f + f / 2).min(w - 1);
+        top[x] as f32 - (cy * f + f / 2) as f32
+    };
+    // Sky and cloud told apart on the known sky well clear of the horizon.
+    let clear = (2 * MARGIN * f) as f32;
+    let sky_cells: Vec<usize> = (0..lw * lh).filter(|&c| known[c] && height(c) > clear).collect();
+    let Some(split) = Split::of(&small, 3, &sky_cells) else { return 0 };
+    let cloudiness: Vec<f32> = (0..lw * lh).map(|c| split.cloudiness(&small, 3, c)).collect();
+    // The known clouds whole: inside the picture, not cut by the hole or the border.
+    let cloud_mask: Vec<bool> = (0..lw * lh).map(|c| known[c] && height(c) > clear && cloudiness[c] > 0.5).collect();
+    let (ids, sizes) = label(&cloud_mask, lw, lh, false);
+    let mut bounds = vec![(usize::MAX, usize::MAX, 0usize, 0usize); sizes.len()];
+    let mut cut = vec![false; sizes.len()];
+    for (c, &id) in ids.iter().enumerate() {
+        if id == NONE {
+            continue;
+        }
+        let (cx, cy) = (c % lw, c / lw);
+        let b = &mut bounds[id as usize];
+        *b = (b.0.min(cx), b.1.min(cy), b.2.max(cx + 1), b.3.max(cy + 1));
+        let border = cx == 0 || cy == 0 || cx + 1 == lw || cy + 1 == lh;
+        let by_hole = [(cx > 0).then(|| c - 1), (cx + 1 < lw).then(|| c + 1), (cy > 0).then(|| c - lw), (cy + 1 < lh).then(|| c + lw)]
+            .into_iter()
+            .flatten()
+            .any(|n| !known[n]);
+        if border || by_hole {
+            cut[id as usize] = true;
+        }
+    }
+    let mut clouds: Vec<Cloud> = (0..sizes.len())
+        .filter(|&k| !cut[k] && sizes[k] >= MIN_CELLS && ((bounds[k].2 - bounds[k].0) as f32) <= MAX_WIDTH_SHARE * lw as f32)
+        .map(|k| {
+            let b = bounds[k];
+            let mid = ((b.1 + b.3) / 2) * lw + (b.0 + b.2) / 2;
+            Cloud { bounds: b, id: k as u32, height: height(mid).max(1.0), uses: 0 }
+        })
+        .collect();
+    if clouds.is_empty() {
+        return 0;
+    }
+    // Where stamps may go: filled clear sky, clear of the horizon, the picture and filled cloud.
+    let near_picture = super::levels::dilate_mask(&hole.iter().map(|o| !o).collect::<Vec<_>>(), lw, lh, (edge.div_ceil(f)).max(MARGIN));
+    let filled_cloud: Vec<bool> = (0..lw * lh).map(|c| hole[c] && cloudiness[c] > FILLED_CLOUD).collect();
+    let near_cloud = super::levels::dilate_mask(&filled_cloud, lw, lh, MARGIN);
+    let mut free: Vec<bool> = (0..lw * lh).map(|c| hole[c] && !near_picture[c] && !near_cloud[c] && height(c) > clear).collect();
+    let room: Vec<usize> = (0..lw * lh).filter(|&c| free[c]).collect();
+    if room.is_empty() {
+        return 0;
+    }
+    // As much cloud as the known sky has (by share), less what the fill already has.
+    let share = cloud_mask.iter().filter(|c| **c).count() as f32 / sky_cells.len().max(1) as f32;
+    let hole_sky = (0..lw * lh).filter(|&c| hole[c] && height(c) > clear).count() as f32;
+    let mut wanted = share * hole_sky - filled_cloud.iter().filter(|c| **c).count() as f32;
+    let mean_cells = clouds.iter().map(|c| sizes[c.id as usize] as f32).sum::<f32>() / clouds.len() as f32;
+    let tries = TRIES * ((wanted / mean_cells.max(1.0)).ceil().max(0.0) as usize + 1);
+    let mut rng = Rng::new(seed ^ 0xC10D_5EED);
+    let unit = |rng: &mut Rng| (rng.next() >> 11) as f32 / (1u64 << 53) as f32;
+    let mut stamped = 0usize;
+    let mut last = NONE;
+    for _ in 0..tries {
+        if wanted <= 0.0 {
+            break;
+        }
+        let at = room[(rng.next() % room.len() as u64) as usize];
+        if !free[at] {
+            continue;
+        }
+        let here = height(at).max(1.0);
+        // A cloud from about this height (a nearer one's scale fits better), not the last one.
+        let pick = (0..clouds.len()).filter(|&k| clouds[k].uses < MAX_USES && clouds[k].id != last).min_by(|&a, &b| {
+            let off = |k: usize| (clouds[k].height / here).ln().abs() + 0.3 * unit(&mut Rng::new(seed ^ (k as u64) ^ (at as u64)));
+            off(a).total_cmp(&off(b))
+        });
+        let Some(k) = pick else { break };
+        let cloud = clouds[k];
+        let scale = (here / cloud.height).clamp(SCALE_RANGE.0, SCALE_RANGE.1) * (1.0 + SCALE_JITTER * (2.0 * unit(&mut rng) - 1.0));
+        let mirror = rng.next() & 1 == 1;
+        let light = 1.0 + LIGHT_JITTER * (2.0 * unit(&mut rng) - 1.0);
+        // The cloud with its margin, scaled, centred on `at`.
+        let (b0, b1, b2, b3) = cloud.bounds;
+        let (sx0, sy0, sx1, sy1) = (b0.saturating_sub(MARGIN), b1.saturating_sub(MARGIN), (b2 + MARGIN).min(lw), (b3 + MARGIN).min(lh));
+        let (cw, chh) = (((sx1 - sx0) as f32 * scale).round() as usize, ((sy1 - sy0) as f32 * scale).round() as usize);
+        let (ax, ay) = (at % lw, at / lw);
+        if cw < 2 || chh < 2 || ax < cw / 2 || ay < chh / 2 || ax - cw / 2 + cw > lw || ay - chh / 2 + chh > lh {
+            continue;
+        }
+        let (dx0, dy0) = (ax - cw / 2, ay - chh / 2);
+        if !(dy0..dy0 + chh).all(|y| (dx0..dx0 + cw).all(|x| free[y * lw + x])) {
+            continue;
+        }
+        // The skies around the cloud where it is and where it goes: the stamp takes the new one's light.
+        let mean_sky = |x0: usize, y0: usize, x1: usize, y1: usize, from_hole: bool| -> Option<[f32; 3]> {
+            let (mut sum, mut n) = ([0.0f32; 3], 0usize);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let c = y * lw + x;
+                    if ((from_hole && hole[c]) || (!from_hole && known[c])) && cloudiness[c] < 0.1 {
+                        sum.iter_mut().zip(&small[c * 3..c * 3 + 3]).for_each(|(a, v)| *a += v);
+                        n += 1;
+                    }
+                }
+            }
+            (n > 0).then(|| sum.map(|v| v / n as f32))
+        };
+        let (Some(from_sky), Some(to_sky)) = (mean_sky(sx0, sy0, sx1, sy1, false), mean_sky(dx0, dy0, dx0 + cw, dy0 + chh, true)) else { continue };
+        let one = Stamp { id: cloud.id, src: (sx0, sy0, sx1, sy1), dst: (dx0, dy0, cw, chh), mirror, light, skies: (from_sky, to_sky) };
+        draw(img, px, (w, h, ch), f, (&split, &ids), &one);
+        // Taken, with a margin before the next.
+        for y in dy0.saturating_sub(MARGIN)..(dy0 + chh + MARGIN).min(lh) {
+            for x in dx0.saturating_sub(MARGIN)..(dx0 + cw + MARGIN).min(lw) {
+                free[y * lw + x] = false;
+            }
+        }
+        clouds[k].uses += 1;
+        last = cloud.id;
+        wanted -= sizes[cloud.id as usize] as f32 * scale * scale;
+        stamped += 1;
+    }
+    stamped
+}
+
+/// Draws `stamp` at full size, `f` px a cell of the reduced picture whose cloud labels are `ids`.
+/// Its matte is its cloudiness (by `split`), faded out over a cell past the cloud's own cells (so
+/// a neighbouring cloud in the margin stays behind) and over the stamp's border.
+fn draw(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize), f: usize, (split, ids): (&Split, &[u32]), stamp: &Stamp) {
+    let Stamp { id, src, dst, mirror, light, skies } = *stamp;
+    let lw = w.div_ceil(f);
+    let (sx0, sy0, sx1, sy1) = (src.0 * f, src.1 * f, (src.2 * f).min(w), (src.3 * f).min(h));
+    let (dx0, dy0, dw, dh) = (dst.0 * f, dst.1 * f, (dst.2 * f).min(w - dst.0 * f), (dst.3 * f).min(h - dst.1 * f));
+    let (sw, sh) = ((sx1 - sx0) as f32, (sy1 - sy0) as f32);
+    // How much a source pixel belongs to the cloud: 1 in its cells, falling to 0 a cell out.
+    let belongs = |x: f32, y: f32| -> f32 {
+        let (cx, cy) = ((x / f as f32) as usize, (y / f as f32) as usize);
+        let mut best = 2.0f32;
+        for ny in cy.saturating_sub(1)..=(cy + 1) {
+            for nx in cx.saturating_sub(1)..=(cx + 1) {
+                if ids.get(ny * lw + nx) == Some(&id) {
+                    let ddx = (x - ((nx * f) as f32 + 0.5 * f as f32)).abs() / f as f32;
+                    let ddy = (y - ((ny * f) as f32 + 0.5 * f as f32)).abs() / f as f32;
+                    best = best.min((ddx.max(ddy) - 0.5).max(0.0));
+                }
+            }
+        }
+        (1.0 - best).clamp(0.0, 1.0)
+    };
+    let mut pixel = [0.0f32; 8];
+    for oy in 0..dh {
+        let y = dy0 + oy;
+        let v = (oy as f32 + 0.5) / dh as f32;
+        let sy = sy0 as f32 + v * sh;
+        for ox in 0..dw {
+            let x = dx0 + ox;
+            let i = y * w + x;
+            if px[i] != Px::Hole {
+                continue;
+            }
+            let u = (ox as f32 + 0.5) / dw as f32;
+            let sx = sx0 as f32 + if mirror { 1.0 - u } else { u } * sw;
+            let (qx, qy) = ((sx as usize).min(w - 1), (sy as usize).min(h - 1));
+            let q = qy * w + qx;
+            let edge = (u.min(1.0 - u).min(v.min(1.0 - v)) * 8.0).min(1.0);
+            pixel[..ch.min(8)].copy_from_slice(&img[q * ch..q * ch + ch.min(8)]);
+            let a = split.cloudiness(&pixel, ch.min(8), 0) * belongs(sx, sy) * edge;
+            if a <= 0.0 {
+                continue;
+            }
+            for c in 0..3 {
+                let cloud = skies.1[c] + (pixel[c] - skies.0[c]) * light;
+                let o = &mut img[i * ch + c];
+                *o += (cloud - *o) * a;
+            }
+        }
+    }
+}

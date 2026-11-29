@@ -721,6 +721,25 @@ fn a_same_depth_fill_copies_from_about_its_own_rows() {
     }
 }
 
+/// Near the horizon: the ground just below it may copy from more rows (from only a few it made
+/// streaks like roads), and away from it neither side copies the horizon's own line.
+#[test]
+fn the_horizons_line_stays_on_the_horizon() {
+    let (w, h, reach, least) = (64, 64, 16, 2);
+    let valid = vec![true; w * h];
+    let d = solver::Depth::new(&valid, w, h, reach, least, 0.0, &[30.0; 64]);
+    assert!(d.rows((10, 32)) > d.rows((10, 28)), "more rows just below the horizon than just above it");
+    // The band is 4 rows each way of row 30.
+    assert!(!d.off_band((10, 50), (20, 31)), "deep in the ground, not the horizon's line");
+    assert!(!d.off_band((10, 10), (20, 29)), "high in the sky, not the horizon's line");
+    assert!(!d.off_band((10, 50), (20, 10)), "nor the other side");
+    assert!(d.off_band((10, 50), (20, 45)), "the ground copies ground");
+    assert!(d.off_band((10, 31), (20, 30)), "and along the horizon, its line");
+    // Without a horizon, no band.
+    let d = solver::Depth::new(&valid, w, h, reach, least, 0.0, &[]);
+    assert!(d.off_band((10, 50), (20, 1)));
+}
+
 /// Along a tilted horizon, the same depth is the same distance from it, not the same row: a
 /// source 10 columns on, where the horizon is 5 rows lower, matches a target 5 rows higher.
 #[test]
@@ -1028,71 +1047,6 @@ fn a_lone_copy_that_disagrees_takes_its_neighbours() {
     assert!(img[2 * w..3 * w].iter().all(|v| *v == 0.5), "{:?}", &img[2 * w..3 * w]);
 }
 
-/// Fusing evens out two copies that disagree in brightness, over their whole size: a hole filled
-/// with its left half copied from a patch of the picture 6/255 brighter (a panorama's shading)
-/// than the right half's copy, beside a picture of the right half's brightness, comes out
-/// without a step at the seam or the hole's edges, and its texture (a ramp) is kept.
-#[test]
-fn fusing_evens_out_copies_of_different_brightness() {
-    let (w, h) = (100, 40);
-    // The picture: a ramp of 0.002 a column (period 10), columns 0..30 brighter by 6/255.
-    let ramp = |x: usize| 0.002 * (x % 10) as f32;
-    let mut img: Vec<f32> = (0..w * h).map(|i| ramp(i % w) + if i % w < 30 { 0.4 + 6.0 / 255.0 } else { 0.4 }).collect();
-    // The hole: columns 41..81; its left half copies from 40 px left (the bright part), its right
-    // half from 10 px right.
-    let hole: Vec<bool> = (0..w * h).map(|i| (41..81).contains(&(i % w)) && (5..35).contains(&(i / w))).collect();
-    let px: Vec<Px> = hole.iter().map(|o| if *o { Px::Hole } else { Px::Source }).collect();
-    let labels: Vec<(i32, i32)> = (0..w * h)
-        .map(|i| {
-            if !hole[i] {
-                (0, 0)
-            } else if i % w < 61 {
-                (-40, 0)
-            } else {
-                (10, 0)
-            }
-        })
-        .collect();
-    for i in (0..w * h).filter(|i| hole[*i]) {
-        let s = (i as i64 + i64::from(labels[i].0)) as usize;
-        img[i] = img[s];
-    }
-    let step = |img: &[f32], x: usize| img[20 * w + x] - img[20 * w + x - 1];
-    assert!(step(&img, 61).abs() > 0.02, "the copies differ by {}", step(&img, 61));
-    super::seams::fuse(&mut img, &px, (w, h, 1), &hole, &labels);
-    // Every step is the ramp's own again: at the seam, at both edges, inside a copy.
-    for x in [41, 52, 61, 81] {
-        assert!((step(&img, x) - 0.002).abs() < 0.004, "a step of {} at column {x}", step(&img, x));
-    }
-}
-
-/// Fusing leaves a big difference where two copies meet mostly as it is (a cloud's edge against
-/// sky): it doesn't lift or sink a whole copy to hide it.
-#[test]
-fn fusing_keeps_most_of_a_big_step_between_copies() {
-    let (w, h) = (90, 40);
-    let mut img: Vec<f32> = (0..w * h).map(|i| if i % w < 30 { 0.9 } else { 0.3 }).collect();
-    let hole: Vec<bool> = (0..w * h).map(|i| (40..80).contains(&(i % w)) && (5..35).contains(&(i / w))).collect();
-    let px: Vec<Px> = hole.iter().map(|o| if *o { Px::Hole } else { Px::Source }).collect();
-    let labels: Vec<(i32, i32)> = (0..w * h)
-        .map(|i| {
-            if !hole[i] {
-                (0, 0)
-            } else if i % w < 60 {
-                (-40, 0)
-            } else {
-                (10, 0)
-            }
-        })
-        .collect();
-    for i in (0..w * h).filter(|i| hole[*i]) {
-        img[i] = img[(i as i64 + i64::from(labels[i].0)) as usize];
-    }
-    super::seams::fuse(&mut img, &px, (w, h, 1), &hole, &labels);
-    let step = img[20 * w + 60] - img[20 * w + 59];
-    assert!(step < -0.4, "the bright copy's edge keeps most of its 0.6 step: {step}");
-}
-
 /// Relighting (before a fill) evens out a darker edge beside the hole: sky at 0.6 that darkens to 0.5 in the
 /// 15 px next to the hole (a panorama's stitched edge) is brought most of the way back up next
 /// to the hole, less farther out, and not at all past the band; a textured edge keeps its own.
@@ -1196,4 +1150,63 @@ fn a_cut_cloud_goes_on_as_a_body_not_a_point() {
     assert!(k.allows((42, 20), cloud_src, w), "as cloud");
     assert!(!k.allows((120, 10), cloud_src, w), "over sky, no cloud");
     assert!(k.allows((60, 8), sky_src, w), "beside the rounded top, sky may go");
+}
+
+/// A sky with a few clouds low down (known) and a wide hole across its top.
+fn cloudy_scene(w: usize, h: usize) -> (Vec<f32>, Vec<Px>) {
+    let mut img = vec![0.0f32; w * h * 3];
+    let blobs: [(f32, f32, f32); 5] = [(40.0, 170.0, 14.0), (120.0, 160.0, 18.0), (210.0, 175.0, 12.0), (300.0, 165.0, 16.0), (360.0, 150.0, 10.0)];
+    for y in 0..h {
+        for x in 0..w {
+            let (fx, fy) = (x as f32, y as f32);
+            let sky = [0.2 + 0.1 * fy / h as f32, 0.28 + 0.1 * fy / h as f32, 0.5];
+            let c = blobs
+                .iter()
+                .map(|&(cx, cy, r)| (1.0 - ((fx - cx).powi(2) / (1.6 * r).powi(2) + (fy - cy).powi(2) / r.powi(2)).sqrt()).clamp(0.0, 1.0))
+                .fold(0.0f32, f32::max);
+            let a = (c * 3.0).min(1.0);
+            let p = (y * w + x) * 3;
+            for k in 0..3 {
+                img[p + k] = sky[k] + (0.88 - sky[k]) * a;
+            }
+        }
+    }
+    let px: Vec<Px> = (0..w * h).map(|i| if i / w < 110 { Px::Hole } else { Px::Source }).collect();
+    // The hole starts as clear sky (as a fill without clouds left it).
+    for i in 0..w * h {
+        if px[i] == Px::Hole {
+            let y = (i / w) as f32;
+            img[i * 3..i * 3 + 3].copy_from_slice(&[0.2 + 0.1 * y / h as f32, 0.28 + 0.1 * y / h as f32, 0.5]);
+        }
+    }
+    (img, px)
+}
+/// Whole clouds go into a wide stretch of filled sky, kept off the picture, and change with the
+/// seed; a narrow hole has no room for one.
+#[test]
+fn clouds_go_into_a_wide_filled_sky_and_nowhere_else() {
+    let (w, h) = (420, 220);
+    let (mut img, px) = cloudy_scene(w, h);
+    let before = img.clone();
+    let n = super::clouds::stamp(&mut img, &px, (w, h, 3), |_| 200, 8, 7);
+    assert!(n >= 2, "{n} clouds");
+    let bright = (0..w * h).filter(|&i| px[i] == Px::Hole && img[i * 3] > 0.6).count();
+    assert!(bright > 200, "cloud in the hole: {bright} px");
+    assert!((0..w * h).filter(|&i| px[i] != Px::Hole).all(|i| img[i * 3..i * 3 + 3] == before[i * 3..i * 3 + 3]), "the picture stays");
+    // Kept off the picture's edge.
+    assert!((0..w).all(|x| (102..110).all(|y| (img[(y * w + x) * 3] - before[(y * w + x) * 3]).abs() < 1e-6)), "clear of the picture");
+    // The same seed, the same clouds; another, others.
+    let mut again = before.clone();
+    super::clouds::stamp(&mut again, &px, (w, h, 3), |_| 200, 8, 7);
+    assert!(again == img);
+    let mut other = before.clone();
+    super::clouds::stamp(&mut other, &px, (w, h, 3), |_| 200, 8, 8);
+    assert!(other != img);
+}
+#[test]
+fn a_narrow_hole_gets_no_stamp() {
+    let (w, h) = (420, 220);
+    let (mut img, _) = cloudy_scene(w, h);
+    let px: Vec<Px> = (0..w * h).map(|i| if i / w < 6 { Px::Hole } else { Px::Source }).collect();
+    assert_eq!(super::clouds::stamp(&mut img, &px, (w, h, 3), |_| 200, 8, 7), 0);
 }

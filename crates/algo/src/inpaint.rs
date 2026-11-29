@@ -52,6 +52,7 @@ mod proximity_integral;
 use proximity_integral::HoleIntegral;
 
 mod cells;
+mod clouds;
 mod common;
 mod horizon;
 mod levels;
@@ -102,8 +103,8 @@ fn seam_feather(r: usize, w: usize, h: usize) -> usize {
     let relative = ((w as f32).hypot(h as f32) / 1500.0).round() as usize;
     FEATHER.get_or_init(|| std::env::var("PHOTOCRAFT_CAF_FEATHER").ok().and_then(|v| v.parse().ok())).unwrap_or(relative.min(FEATHER_MAX).max(2 * r))
 }
-/// The widest [`seam_feather`]: its cost grows with the square, and [`seams::fuse`] already evens
-/// out tone at any size.
+/// The widest [`seam_feather`]: its cost grows with the square, and [`seams::relight`] evens out
+/// tone at any size.
 const FEATHER_MAX: usize = 8;
 
 /// How far into the hole a cut fill is brought to the picture it meets ([`seams::meet_picture`]):
@@ -135,13 +136,6 @@ impl StageTimes {
         let parts: Vec<String> = self.parts.iter().map(|(s, t)| format!("{s} {t:.1} s")).collect();
         eprintln!("content-aware fill stages at {w}x{h}: {}", parts.join(", "));
     }
-}
-
-/// Whether a cut fill is fused with its neighbours and the picture ([`seams::fuse`]): on unless
-/// `PHOTOCRAFT_CAF_FUSE=off`, to compare on the quality test.
-fn fuse_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PHOTOCRAFT_CAF_FUSE").map_or(true, |v| v != "off"))
 }
 
 /// What [`seams::relight`] takes: the lighting radius and the band of picture it evens out, both a
@@ -621,6 +615,8 @@ fn complete_cow<'a>(
         // A stamped fill's seams, at full size: moved off the patch grid to where the copies agree.
         if li == 0 && solver.stamp && seams_on() {
             solver.cut_seams(&nnf, &relit);
+            // And whole clouds where the filled sky is wide and has none.
+            solver.stamp_clouds(p.seed);
         }
         // A vote that saw the cancellation stopped part-way: never hand its pixels on.
         ctl.check()?;

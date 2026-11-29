@@ -98,11 +98,11 @@ impl SkyRule {
 const SKY: u8 = 1;
 const CLOUD: u8 = 2;
 /// No run or cloud (a pixel outside them).
-const NONE: u32 = u32::MAX;
+pub(super) const NONE: u32 = u32::MAX;
 
 /// Sky and cloud told apart in one picture: brightness and colour strength, each scaled by its
 /// spread over the known sky, split in two (k-means, k = 2).
-struct Split {
+pub(super) struct Split {
     mean: (f32, f32),
     sd: (f32, f32),
     /// The sky's mean, then the cloud's.
@@ -127,9 +127,20 @@ impl Split {
         dist2(p, self.cloud) < dist2(p, self.sky)
     }
 
+    /// How much pixel `i` is cloud, 0 (the sky's mean or bluer) to 1 (the cloud's or more), going
+    /// smoothly from a quarter to three quarters of the way from one to the other: a cloud's soft
+    /// matte, which the sky's own noise leaves at 0.
+    pub(super) fn cloudiness(&self, img: &[f32], ch: usize, i: usize) -> f32 {
+        let p = self.z(img, ch, i);
+        let (ax, ay) = (self.cloud.0 - self.sky.0, self.cloud.1 - self.sky.1);
+        let along = ((p.0 - self.sky.0) * ax + (p.1 - self.sky.1) * ay) / (ax * ax + ay * ay).max(1e-6);
+        let t = ((along - 0.25) / 0.5).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
     /// The split of the known sky pixels `sky_px`; `None` without a clear one ([`SPLIT`]), with
     /// too few pixels, or with cloud over too much or too little of the sky.
-    fn of(img: &[f32], ch: usize, sky_px: &[usize]) -> Option<Self> {
+    pub(super) fn of(img: &[f32], ch: usize, sky_px: &[usize]) -> Option<Self> {
         if sky_px.len() < MIN_SKY_PX {
             return None;
         }
@@ -209,7 +220,7 @@ fn cloudy_edge(edge: &[bool], cloud: &[bool], w: usize, h: usize, k: usize) -> V
 
 /// Labels the connected parts of `set` (`w` × `h`; 8-connected, else 4): each pixel's label
 /// ([`NONE`] outside), and each label's size.
-fn label(set: &[bool], w: usize, h: usize, eight: bool) -> (Vec<u32>, Vec<u32>) {
+pub(super) fn label(set: &[bool], w: usize, h: usize, eight: bool) -> (Vec<u32>, Vec<u32>) {
     let mut id_of = vec![NONE; w * h];
     let mut sizes: Vec<u32> = Vec::new();
     let mut stack = Vec::new();
