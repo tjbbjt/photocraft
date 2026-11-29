@@ -66,8 +66,11 @@ pub(crate) fn plan(bounds: PixelRect, visible: PixelRect, zoom: f64, proxy_block
         // The largest power of two at or below it.
         scale = 1 << (31 - per_screen_pixel.leading_zeros());
     }
+    // A margin of a quarter of the view each way, for a short pan: half each way made the
+    // refinement four times the view's size, and a large raw's took long enough at 100% that it
+    // seemed never to come.
     let pad = |r: PixelRect| {
-        let (dx, dy) = ((r.width() / 2) as i32, (r.height() / 2) as i32);
+        let (dx, dy) = ((r.width() / 4) as i32, (r.height() / 4) as i32);
         PixelRect::new(r.x0.saturating_sub(dx), r.y0.saturating_sub(dy), r.x1.saturating_add(dx), r.y1.saturating_add(dy)).intersect(&bounds)
     };
     let cost = |r: PixelRect, s: u32| (u64::from(r.width()) * u64::from(r.height())) / (u64::from(s) * u64::from(s));
@@ -238,6 +241,7 @@ impl DetailPreview {
             if stopped() {
                 return;
             }
+            let started = std::time::Instant::now();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if place.scale == 1 {
                     develop(&source, raw_curve.as_deref().map(Vec::as_slice), place.region, &params, &inputs, &coverage)
@@ -253,7 +257,12 @@ impl DetailPreview {
             }))
             .map(|surface| (ticket, surface))
             .map_err(|_| "RAW Develop detail preview failed; the proxy remains available".into());
-            if !stopped() {
+            let (w, h) = (place.region.width().div_ceil(place.scale), place.region.height().div_ceil(place.scale));
+            let ms = started.elapsed().as_millis();
+            if stopped() {
+                log::info!("RAW Develop: refinement {w}x{h} at 1/{} stopped after {ms} ms (a newer one replaced it)", place.scale);
+            } else {
+                log::info!("RAW Develop: refinement {w}x{h} at 1/{} in {ms} ms", place.scale);
                 let _ = tx.send(result);
                 ctx.request_repaint_of(viewport);
                 ctx.request_repaint();
