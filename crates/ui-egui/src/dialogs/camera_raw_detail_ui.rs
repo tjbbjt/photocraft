@@ -301,11 +301,32 @@ impl DetailPreview {
     /// larger than 16 MP), and the caller then reads the proxy. Only the asked part is converted,
     /// never the whole image.
     pub(crate) fn read(&self, region: RasterRect, factor: u32, display: &photocraft_engine::display_color::CanvasDisplay, out: &mut ColorImage) -> bool {
+        self.paint(region, factor, display, out, true)
+    }
+
+    /// Writes the refined develop over `out` (read for `region` at `factor` from the proxy) where
+    /// the refinement covers part of `region`, leaving the rest as it is. The canvas reads in tiles
+    /// larger than the view: a tile only partly refined showed all of it from the proxy, so a view
+    /// at 100% stayed pixelated. `false` when nothing refined lies in it.
+    pub(crate) fn overlay(&self, region: RasterRect, factor: u32, display: &photocraft_engine::display_color::CanvasDisplay, out: &mut ColorImage) -> bool {
+        self.paint(region, factor, display, out, false)
+    }
+
+    /// [`read`](Self::read) (`whole`: all of `region` or nothing, the rest cleared) or
+    /// [`overlay`](Self::overlay) (the refined part only).
+    fn paint(&self, region: RasterRect, factor: u32, display: &photocraft_engine::display_color::CanvasDisplay, out: &mut ColorImage, whole: bool) -> bool {
         let Some((_, surface)) = self.result.as_ref().filter(|_| self.ready) else { return false };
         let place = self.result_place;
-        let want = PixelRect::new(region.x0, region.y0, region.x1, region.y1).intersect(&self.area);
-        if !want.is_empty() && !place.region.contains_rect(&want) {
-            return false;
+        let mut want = PixelRect::new(region.x0, region.y0, region.x1, region.y1).intersect(&self.area);
+        if whole {
+            if !want.is_empty() && !place.region.contains_rect(&want) {
+                return false;
+            }
+        } else {
+            want = want.intersect(&place.region);
+            if want.is_empty() {
+                return false;
+            }
         }
         let s = i64::from(place.scale.max(1));
         // Where the refinement's pixels are: a full-resolution one lies at the document's own
@@ -325,7 +346,9 @@ impl DetailPreview {
         if u64::from(src_rect.width()) * u64::from(src_rect.height()) > 16_777_216 {
             return false;
         }
-        out.pixels.fill(Color32::TRANSPARENT);
+        if whole {
+            out.pixels.fill(Color32::TRANSPARENT);
+        }
         if want.is_empty() {
             return true;
         }
@@ -836,6 +859,31 @@ mod tests {
         assert_eq!((revision, mask.size), (3, [4, 2]));
         assert_eq!(mask.at(0, 0).highlights, craft::imaging::scopes::ChannelMask::RGB);
         assert!(mask.at(1, 0).highlights.is_empty());
+    }
+
+    #[test]
+    fn a_tile_only_partly_refined_shows_the_refined_part_over_the_proxy() {
+        let area = PixelRect::new(0, 0, 8, 2);
+        let mut source = Surface::new(PixelFormat::RGBA8);
+        source.write_region(area, &[1.0f32; 64]);
+        let mut doc = photocraft_doc::Document::new("test", photocraft_geom::Size::new(8, 2), photocraft_doc::ColorMode::Rgb, photocraft_doc::SampleType::U8);
+        doc.icc_profile = Some(craft::cms::Builtin::Srgb.profile().to_bytes());
+        let display = photocraft_engine::color_cmds::ColorState::default().canvas_display(&doc).unwrap();
+        let mut preview = DetailPreview::new(source.clone(), area, Coverage::None);
+        preview.result = Some((1, source));
+        preview.ready = true;
+        // Refined: columns 2..6 only; the tile asked for is the whole row pair.
+        preview.result_place = Place { region: PixelRect::new(2, 0, 6, 2), scale: 1 };
+        let mut out = ColorImage::new([8, 2], vec![Color32::RED; 16]);
+        assert!(!preview.read(RasterRect::new(0, 0, 8, 2), 1, &display, &mut out), "not all of it is refined");
+        // The proxy (red here) stays outside the refined part, which shows over it.
+        assert!(preview.overlay(RasterRect::new(0, 0, 8, 2), 1, &display, &mut out));
+        assert_eq!(out.pixels[1], Color32::RED);
+        assert_eq!(out.pixels[2], Color32::WHITE);
+        assert_eq!(out.pixels[5], Color32::WHITE);
+        assert_eq!(out.pixels[6], Color32::RED);
+        let mut away = ColorImage::new([2, 2], vec![Color32::RED; 4]);
+        assert!(!preview.overlay(RasterRect::new(6, 0, 8, 2), 1, &display, &mut away), "nothing refined there");
     }
 
     #[test]

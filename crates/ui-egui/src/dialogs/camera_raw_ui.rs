@@ -138,10 +138,13 @@ impl RasterSource for AfterRaster {
     }
 
     fn read(&self, region: PixelRect, factor: u32, out: &mut ColorImage) {
-        if self.detail().read(region, factor, &self.display, out) {
+        let detail = self.detail();
+        if detail.read(region, factor, &self.display, out) {
             return;
         }
+        // The proxy, with the refined part of the region over it.
         RasterSource::read(&*self.picture, region, factor, out);
+        detail.overlay(region, factor, &self.display, out);
     }
 }
 
