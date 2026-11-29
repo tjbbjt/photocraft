@@ -22,8 +22,8 @@ const MIN_CELLS: u32 = 6;
 const MAX_WIDTH_SHARE: f32 = 0.25;
 /// Cells of sky kept around a copied cloud (its soft edge), and between stamps.
 const MARGIN: usize = 2;
-/// Above this cloudiness a filled cell already holds cloud: no stamp goes over it.
-const FILLED_CLOUD: f32 = 0.3;
+/// Cells kept between the picture and a stamp.
+const AWAY: usize = 4 * MARGIN;
 /// Placement tries per stamp the stretch has room for.
 const TRIES: usize = 40;
 /// A cloud's scale for its height above the horizon is kept within these, then varied by up to
@@ -135,19 +135,19 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
     if clouds.is_empty() {
         return 0;
     }
-    // Where stamps may go: filled clear sky, clear of the horizon, the picture and filled cloud.
-    let near_picture = super::levels::dilate_mask(&hole.iter().map(|o| !o).collect::<Vec<_>>(), lw, lh, (edge.div_ceil(f)).max(MARGIN));
-    let filled_cloud: Vec<bool> = (0..lw * lh).map(|c| hole[c] && cloudiness[c] > FILLED_CLOUD).collect();
-    let near_cloud = super::levels::dilate_mask(&filled_cloud, lw, lh, MARGIN);
-    let mut free: Vec<bool> = (0..lw * lh).map(|c| hole[c] && !near_picture[c] && !near_cloud[c] && height(c) > clear).collect();
+    // Where stamps may go: filled sky clear of the horizon and well away from the picture (near
+    // it, cut clouds go on and the fill follows the picture). What the fill put there is drawn
+    // over: it was often cloud-like mush, and leaving room only where the fill was clear sky
+    // left none.
+    let near_picture = super::levels::dilate_mask(&hole.iter().map(|o| !o).collect::<Vec<_>>(), lw, lh, (edge.div_ceil(f)).max(AWAY));
+    let mut free: Vec<bool> = (0..lw * lh).map(|c| hole[c] && !near_picture[c] && height(c) > clear).collect();
     let room: Vec<usize> = (0..lw * lh).filter(|&c| free[c]).collect();
     if room.is_empty() {
         return 0;
     }
-    // As much cloud as the known sky has (by share), less what the fill already has.
+    // As much cloud as the known sky has, by share of the room.
     let share = cloud_mask.iter().filter(|c| **c).count() as f32 / sky_cells.len().max(1) as f32;
-    let hole_sky = (0..lw * lh).filter(|&c| hole[c] && height(c) > clear).count() as f32;
-    let mut wanted = share * hole_sky - filled_cloud.iter().filter(|c| **c).count() as f32;
+    let mut wanted = share * room.len() as f32;
     let mean_cells = clouds.iter().map(|c| sizes[c.id as usize] as f32).sum::<f32>() / clouds.len() as f32;
     let tries = TRIES * ((wanted / mean_cells.max(1.0)).ceil().max(0.0) as usize + 1);
     let mut rng = Rng::new(seed ^ 0xC10D_5EED);

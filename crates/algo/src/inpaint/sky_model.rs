@@ -83,6 +83,16 @@ impl SkyModel {
                 }
             }
         }
+        // Sky only: what is clearly cloud (told from it as the sky rule does) left out before
+        // fitting; haze and the sky's own range stay in. With much cloud, the fit leaned toward
+        // it and its typical distance stayed above the bar.
+        let at: Vec<usize> = samples.iter().map(|&(x, y)| y * w + x).collect();
+        if let Some(split) = super::sky::Split::of(img, ch, &at) {
+            let clear: Vec<(usize, usize)> = samples.iter().zip(&at).filter(|&(_, &i)| split.cloudiness(img, ch, i) < 0.5).map(|(s, _)| *s).collect();
+            if clear.len() >= MIN_SAMPLES {
+                samples = clear;
+            }
+        }
         if samples.len() < MIN_SAMPLES {
             return None;
         }
@@ -506,14 +516,17 @@ mod tests {
 
     #[test]
     fn a_sky_the_surface_cannot_follow_has_no_surface() {
-        // Light that changes every few pixels: no smooth sky.
+        // Clear sky whose light changes every few pixels (a few bright clouds in it, which the fit
+        // leaves out): no smooth sky.
         let (w, h) = (240, 80);
         let mut img = vec![0.0f32; w * h * 3];
         for y in 0..h {
             for x in 0..w {
-                let wave = if (x / 6 + y / 6) % 2 == 0 { 0.15 } else { -0.15 };
+                let cloud = (x % 60 < 24) && (y % 40 < 16);
+                let wave = if (x / 6 + y / 6) % 2 == 0 { 0.05 } else { -0.05 };
                 let p = (y * w + x) * 3;
-                img[p..p + 3].copy_from_slice(&[0.3 + wave, 0.35 + wave, 0.5 + wave]);
+                let v = if cloud { [0.9, 0.9, 0.92] } else { [0.2 + wave, 0.27 + wave, 0.5 + wave] };
+                img[p..p + 3].copy_from_slice(&v);
             }
         }
         assert!(SkyModel::fit(&img, &vec![Px::Source; w * h], w, h, 3, |_| h as i32).is_none());
