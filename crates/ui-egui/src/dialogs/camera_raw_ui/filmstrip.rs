@@ -132,8 +132,6 @@ pub(super) fn open_held(app: &mut PhotocraftApp, ctx: &egui::Context, i: usize) 
     // The raws beside it next, nearest first, in the background.
     let near = [i + 1, i.wrapping_sub(1), i + 2, i.wrapping_sub(2)];
     super::open::decode_ahead(near.iter().filter_map(|&j| app.raw_shelf.get(j)).filter_map(|h| h.raw.path.clone()).collect());
-    let beside: Vec<_> = near.iter().filter_map(|&j| app.raw_shelf.get(j)).map(|h| h.raw.document).collect();
-    super::convert::proxies_ahead(app, &beside);
     shown
 }
 

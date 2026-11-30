@@ -1,5 +1,5 @@
 use photocraft_engine::color_cmds::ColorExt;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use craft::behavior::PixelSize;
 use craft::imaging::ui::raw_develop::{RawDevelopOpen, RawDevelopSource, RawDevelopWorkspace, RawFilmItem, RawTarget};
@@ -113,84 +113,6 @@ pub(super) fn box_proxy(surf: &photocraft_raster::Surface, area: Rect, w: usize,
     (proxy, pw, ph, k)
 }
 
-/// A raw's proxy ([`box_proxy`]): its pixels, its size and the side of the blocks averaged.
-pub(super) type Proxy = Arc<(Vec<[f32; 4]>, usize, usize, usize)>;
-/// A proxy's document, the generation of the pixels it was made from, and the area.
-type ProxyKey = (u64, u64, (i32, i32, i32, i32));
-/// The memory the raws' proxies may keep (about 40 raws' at the proxy's largest).
-const PROXIES_MEMORY: usize = 384 << 20;
-/// The raws in the filmstrip whose proxies are made as they arrive; past it, only those beside the
-/// raw shown are.
-pub(super) const PROXIES_AHEAD: usize = 24;
-
-/// The raws' proxies kept, the least recently shown going first: going back to a raw, or to one
-/// made ahead ([`proxies_ahead`]), skips averaging its whole picture again.
-fn proxies() -> std::sync::MutexGuard<'static, craft::preview_cache::Lru<ProxyKey, Proxy>> {
-    static PROXIES: OnceLock<Mutex<craft::preview_cache::Lru<ProxyKey, Proxy>>> = OnceLock::new();
-    PROXIES.get_or_init(|| Mutex::new(craft::preview_cache::Lru::new(PROXIES_MEMORY))).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn proxy_key(doc: photocraft_doc::DocId, surf: &photocraft_raster::Surface, area: Rect) -> ProxyKey {
-    (doc.0, surf.generation(), (area.x0, area.y0, area.x1, area.y1))
-}
-
-/// Keeps `proxy` under `key`.
-fn keep_proxy(key: ProxyKey, proxy: Proxy) {
-    let cost = proxy.0.len() * std::mem::size_of::<[f32; 4]>() + 64;
-    proxies().insert(key, proxy, cost);
-}
-
-/// The proxy of document `doc`'s `surf` over `area` (`w`×`h`): the one kept for these pixels,
-/// else made now and kept.
-pub(super) fn proxy_of(doc: photocraft_doc::DocId, surf: &photocraft_raster::Surface, area: Rect, w: usize, h: usize) -> Proxy {
-    let key = proxy_key(doc, surf, area);
-    if let Some(kept) = proxies().get(&key) {
-        return kept.clone();
-    }
-    let made: Proxy = Arc::new(box_proxy(surf, area, w, h));
-    keep_proxy(key, made.clone());
-    made
-}
-
-/// Makes the proxies of the raws `docs` not kept yet, one after another on a background thread,
-/// so showing one of them doesn't wait for its picture to be averaged.
-pub(super) fn proxies_ahead(app: &PhotocraftApp, docs: &[photocraft_doc::DocId]) {
-    let mut jobs = Vec::new();
-    for &doc in docs {
-        let Some(st) = app.session.documents().iter().find(|st| st.doc.id == doc) else { continue };
-        let Some(surf) = st.doc.layers.iter().find_map(|l| l.surface()) else { continue };
-        let Ok((area, w, h)) = preview_area(st.doc.bounds(), surf) else { continue };
-        let key = proxy_key(doc, surf, area);
-        if !proxies().contains(&key) {
-            jobs.push((key, surf.clone(), area, w, h));
-        }
-    }
-    if jobs.is_empty() {
-        return;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = std::thread::Builder::new().name("raw-proxies-ahead".into()).spawn(move || {
-        for (key, surf, area, w, h) in jobs {
-            if proxies().contains(&key) {
-                continue;
-            }
-            let started = std::time::Instant::now();
-            keep_proxy(key, Arc::new(box_proxy(&surf, area, w, h)));
-            log::debug!("RAW Develop: proxy of document {} made ahead in {} ms", key.0, started.elapsed().as_millis());
-        }
-    });
-    #[cfg(target_arch = "wasm32")]
-    drop(jobs);
-}
-
-/// Whether document `doc`'s proxy is kept, for its pixels as they are.
-#[cfg(test)]
-pub(super) fn proxy_kept(app: &PhotocraftApp, doc: photocraft_doc::DocId) -> bool {
-    let Some(st) = app.session.documents().iter().find(|st| st.doc.id == doc) else { return false };
-    let Some(surf) = st.doc.layers.iter().find_map(|l| l.surface()) else { return false };
-    preview_area(st.doc.bounds(), surf).is_ok_and(|(area, _, _)| proxies().contains(&proxy_key(doc, surf, area)))
-}
-
 /// A raw being opened: what the open-time dialog starts from.
 pub(super) struct RawStart {
     pub(super) raw: RawOpen,
@@ -273,13 +195,7 @@ fn open_session(
     // The engine derives the same value for the command (`lens_cmds::camera_raw_cmd`).
     let encoding_gamma = photocraft_engine::lens_cmds::encoding_gamma(&st.doc);
     let (area, w, h) = preview_area(canvas, &surf)?;
-    // A raw's proxy is kept for going back to it; a filter's layer is averaged each time.
-    let (proxy, pw, ph, k) = if raw.is_some() {
-        let kept = proxy_of(st.doc.id, &surf, area, w, h);
-        (kept.0.clone(), kept.1, kept.2, kept.3)
-    } else {
-        box_proxy(&surf, area, w, h)
-    };
+    let (proxy, pw, ph, k) = box_proxy(&surf, area, w, h);
     // Coverage at the centre of each proxy block.
     let sample = |value: &dyn Fn(i32, i32) -> f32| {
         (0..ph)

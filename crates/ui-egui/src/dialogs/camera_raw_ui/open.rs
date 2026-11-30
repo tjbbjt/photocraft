@@ -88,12 +88,6 @@ pub fn queue_open_dialog(
     if let Some(path) = path {
         super::coming::landed(app, path, document);
     }
-    // Its proxy now, in the background, so showing it later doesn't wait for it: while the set is
-    // small enough for the proxies kept to hold every one (a larger set's are made ahead beside the
-    // raw shown).
-    if app.raw_shelf.len() <= super::convert::PROXIES_AHEAD {
-        super::convert::proxies_ahead(app, &[document]);
-    }
     Ok(())
 }
 
