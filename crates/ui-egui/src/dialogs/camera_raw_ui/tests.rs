@@ -692,6 +692,24 @@ fn several_raws_share_the_dialog_and_keep_their_own_settings() {
     assert_eq!(app.session.documents().len(), 1);
 }
 
+/// The proxies of the raws in the filmstrip are made ahead in the background, so showing one
+/// doesn't wait for its whole picture to be averaged.
+#[test]
+fn the_filmstrip_raws_proxies_are_made_ahead() {
+    let (mut app, dng) = raw_app();
+    let ctx = app.ctx().clone();
+    app.open_bytes("one.dng", &dng).unwrap();
+    app.open_bytes("two.dng", &dng).unwrap();
+    let ids: Vec<_> = app.raw_shelf.iter().map(|h| h.raw.document).collect();
+    filmstrip::open_held(&mut app, &ctx, 0).unwrap();
+    assert!(convert::proxy_kept(&app, ids[0]), "the raw shown keeps its proxy");
+    let started = std::time::Instant::now();
+    while !convert::proxy_kept(&app, ids[1]) && started.elapsed() < std::time::Duration::from_secs(20) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(convert::proxy_kept(&app, ids[1]), "the raw beside it has its proxy before it is shown");
+}
+
 /// Open with several raws picked in the filmstrip opens each, every one with its own settings; the
 /// raw not picked closes.
 #[test]
