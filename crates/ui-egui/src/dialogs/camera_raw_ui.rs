@@ -591,6 +591,7 @@ pub(crate) fn take_with(app: &mut PhotocraftApp, ctx: &egui::Context) -> Option<
             app.ui.status_error = true;
         }
         filmstrip::sync_pictures(app, ctx);
+        coming::sync_stand_in(app, ctx);
         filmstrip::show_with_curve(app);
     }
     if let Some(result) = hosted_mut(app).and_then(Hosted::take_ok) {

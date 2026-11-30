@@ -16,6 +16,9 @@ const RAW_EXTENSIONS: &[&str] = &["dng", "cr2", "cr3", "nef", "nrw", "arw", "pef
 
 /// Long side of a tile's embedded preview, in pixels (the filmstrip's thumbnail size).
 const PREVIEW_SIDE: u32 = 240;
+/// Long side of the embedded preview that stands in on the canvas for a picked raw still being
+/// developed.
+const STAND_IN_SIDE: u32 = 2048;
 
 /// A filmstrip tile for a raw of the set.
 pub struct RawTile {
@@ -47,6 +50,17 @@ pub struct RawComing {
     pub(super) wanted: Option<String>,
     /// Raws of a set whose dialog has closed, by path.
     after: Vec<(String, AfterDialog)>,
+    /// The camera's preview of the wanted raw, standing in on the canvas until it is developed.
+    stand_in: Option<StandIn>,
+}
+
+/// The embedded preview of a raw picked before it was developed, read on a worker, then shown.
+pub(super) struct StandIn {
+    path: String,
+    name: String,
+    picture: Arc<Mutex<Option<egui::ColorImage>>>,
+    /// Its texture, once handed to the workspace: kept while the workspace may draw it.
+    tex: Option<egui::TextureHandle>,
 }
 
 /// Whether the open-time Camera Raw dialog is up, or about to be (a raw of the set is waiting
@@ -161,6 +175,7 @@ pub(super) fn finish_coming(app: &mut PhotocraftApp, open: &[String]) {
 fn forget_tiles(app: &mut PhotocraftApp) {
     app.raw_coming.tiles.clear();
     app.raw_coming.wanted = None;
+    app.raw_coming.stand_in = None;
     // The decodes the set's opens kept for the dialog (up to a quarter of the memory) go with it.
     photocraft_io::raw::drop_kept_decodes();
 }
@@ -213,10 +228,57 @@ pub(super) fn want(app: &mut PhotocraftApp, i: usize) -> Result<(), String> {
         return Err(crate::i18n::fmt(tl!("{name} can't be shown here: it didn't open as a raw"), &[("name", &name)]));
     }
     crate::jobs_ui::hurry_open(app, &path);
+    // The camera's own preview shows meanwhile, larger than its tile's.
+    let picture = Arc::new(Mutex::new(None));
+    read_stand_in(path.clone(), Arc::clone(&picture));
+    app.raw_coming.stand_in = Some(StandIn { path: path.clone(), name: name.clone(), picture, tex: None });
     app.raw_coming.wanted = Some(path);
     app.ui.status = crate::i18n::fmt(tl!("Developing {name}…"), &[("name", &name)]);
     app.ui.status_error = false;
     Ok(())
+}
+
+/// Reads the embedded preview of the raw at `path` for the canvas into `into`, off the UI thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_stand_in(path: String, into: Arc<Mutex<Option<egui::ColorImage>>>) {
+    let _ = std::thread::Builder::new().name("raw stand-in".into()).spawn(move || {
+        let Ok(bytes) = std::fs::read(&path) else { return };
+        let Some((w, h, rgba)) = photocraft_io::raw::tile_preview(&bytes, STAND_IN_SIDE) else { return };
+        let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+        if let Ok(mut slot) = into.lock() {
+            *slot = Some(img);
+        }
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn read_stand_in(_path: String, _into: Arc<Mutex<Option<egui::ColorImage>>>) {}
+
+/// Shows the wanted raw's camera preview in the workspace once it has been read, and puts it away
+/// when nothing is wanted any more (the raw was shown, or its open ended without it).
+pub(super) fn sync_stand_in(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let wanted = app.raw_coming.wanted.clone();
+    let Some(stand_in) = app.raw_coming.stand_in.as_mut() else { return };
+    if wanted.as_deref() != Some(stand_in.path.as_str()) {
+        app.raw_coming.stand_in = None;
+        if wanted.is_none()
+            && let Some(hosted) = app.framework.dialogs.get_mut::<super::Hosted>()
+        {
+            hosted.workspace_mut().set_stand_in(None);
+        }
+        return;
+    }
+    if stand_in.tex.is_some() {
+        return;
+    }
+    let Some(img) = stand_in.picture.lock().ok().and_then(|mut slot| slot.take()) else { return };
+    let tex = ctx.load_texture(format!("camera-raw-stand-in-{}", stand_in.path), img, egui::TextureOptions::LINEAR);
+    let label = crate::i18n::fmt(tl!("Camera preview of {name}"), &[("name", &stand_in.name)]);
+    let picture = egui::load::SizedTexture::from_handle(&tex);
+    stand_in.tex = Some(tex);
+    if let Some(hosted) = app.framework.dialogs.get_mut::<super::Hosted>() {
+        hosted.workspace_mut().set_stand_in(Some(craft::imaging::ui::raw_develop::RawStandIn::new(picture, label)));
+    }
 }
 
 /// The filmstrip place of the wanted raw, once it has been developed (and forgets the wish).
