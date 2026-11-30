@@ -1,6 +1,6 @@
 //! The open-time dialog's filmstrip: raws opened together wait side by side in one Camera Raw
 //! dialog, as in Photoshop's. Each keeps its own settings and demosaic choice when another is
-//! shown, Open develops every one and Cancel closes every one. The framework's `RawFilmstrip`
+//! shown, Open develops the raws picked in the filmstrip and Cancel closes every one. The framework's `RawFilmstrip`
 //! draws the tiles; this module holds the raws and their thumbnails.
 
 use super::coming::TileRef;
@@ -237,27 +237,59 @@ pub(super) fn first_settings(app: &PhotocraftApp, raw: &RawOpen) -> (CameraRaw, 
     (p, None)
 }
 
-/// Open with raws in the filmstrip: the shown one opens as the dialog has it, as a pick of one
-/// raw opens that one; the others are left as Done leaves them (their settings saved to their
-/// sidecars, and closed), and the raws still on their way stop. The shown raw's reply. When it
-/// fails, the dialog and every raw stay; when its background develop fails later, it comes back to
-/// the filmstrip with its settings.
-pub(super) fn open_shown(app: &mut PhotocraftApp, params: &CameraRaw, raw: &RawOpen, original: &CameraRaw) -> Result<Value, String> {
+/// Open with raws in the filmstrip: the raws picked in it open (`picked`, its tile indices, ⌘/Ctrl
+/// and Shift clicks), the shown one as the dialog has it and every other with its own settings;
+/// a plain click picks one raw, so Open then opens just that one. The raws not picked are left as
+/// Done leaves them (their settings saved to their sidecars, and closed). Of the raws still on
+/// their way, the picked ones open with their defaults when they land and the others stop. One
+/// reply for one raw, `{"opened": [...]}` for several. When the shown raw fails, the dialog and
+/// every raw stay; when a background develop fails later, that raw comes back to the filmstrip
+/// with its settings.
+pub(super) fn open_picked(app: &mut PhotocraftApp, params: &CameraRaw, raw: &RawOpen, original: &CameraRaw, picked: &[usize]) -> Result<Value, String> {
     use super::sidecar::Stored;
-    let mut others: Vec<(RawOpen, CameraRaw)> = Vec::new();
+    let order = super::coming::tile_order(app);
+    let picked_docs: Vec<photocraft_doc::DocId> = picked
+        .iter()
+        .filter_map(|&at| match order.get(at) {
+            Some(TileRef::Ready(s)) => app.raw_shelf.get(*s).map(|h| h.raw.document),
+            _ => None,
+        })
+        .collect();
+    let picked_coming: Vec<String> = picked
+        .iter()
+        .filter_map(|&at| match order.get(at) {
+            Some(TileRef::Coming(i)) => app.raw_coming.tiles.get(*i).map(|t| t.path.clone()),
+            _ => None,
+        })
+        .collect();
+    // Each held raw but the shown one, with the settings it opens or is saved with, and whether it opens.
+    let mut others: Vec<(RawOpen, CameraRaw, Option<CameraRaw>, bool)> = Vec::new();
     for held in app.raw_shelf.iter().filter(|h| h.raw.document != raw.document) {
-        let p = match &held.kept {
-            Some((p, _)) => p.clone(),
-            None => first_settings(app, &held.raw).0,
+        let (p, loaded) = match &held.kept {
+            Some((p, original)) => (p.clone(), Some(original.clone())),
+            None => first_settings(app, &held.raw),
         };
-        others.push((held.raw.clone(), p));
+        others.push((held.raw.clone(), p, loaded, picked_docs.contains(&held.raw.document)));
     }
-    let mut opened = commit_open_raw(app, params, raw, Some(original))?;
-    return_on_failure(app, &opened, original);
+    let first = commit_open_raw(app, params, raw, Some(original))?;
+    return_on_failure(app, &first, original);
+    let mut opened = vec![(raw.document, first)];
     app.raw_shelf.clear();
-    super::coming::stop_the_rest(app);
+    super::coming::finish_coming(app, &picked_coming);
+    let mut failed = Vec::new();
     let mut unsaved = Vec::new();
-    for (other, p) in &others {
+    for (other, p, loaded, opens) in &others {
+        if *opens {
+            match commit_open_raw(app, p, other, loaded.as_ref()) {
+                Ok(v) => {
+                    return_on_failure(app, &v, loaded.as_ref().unwrap_or(&CameraRaw::default()));
+                    opened.push((other.document, v));
+                }
+                // It stays open as developed with the defaults, its settings in its sidecar.
+                Err(e) => failed.push(format!("{}: {e}", other.name)),
+            }
+            continue;
+        }
         if super::sidecar::store_sidecar(app, other, p) == Stored::Failed {
             // Its settings would be lost: it stays open, as Done keeps a raw whose sidecar failed.
             unsaved.push(other.name.clone());
@@ -270,13 +302,23 @@ pub(super) fn open_shown(app: &mut PhotocraftApp, params: &CameraRaw, raw: &RawO
     if !unsaved.is_empty() {
         crate::notices::error(app, crate::i18n::fmt(tl!("Settings could not be saved for {files}; they stay open"), &[("files", &unsaved.join(", "))]));
     }
-    // The tab index the reply gives moved as the others closed.
+    if !failed.is_empty() {
+        crate::notices::error(app, failed.join("; "));
+    }
+    // The tab indices the replies give moved as the others closed.
+    for (document, reply) in &mut opened {
+        if let Some(index) = super::open::document_index(app, *document) {
+            reply["document"] = json!(index);
+        }
+    }
     if let Some(index) = super::open::document_index(app, raw.document) {
-        opened["document"] = json!(index);
         app.session.set_active(index);
     }
     app.sync_views();
-    Ok(opened)
+    if opened.len() == 1 && picked_coming.is_empty() {
+        return Ok(opened.remove(0).1);
+    }
+    Ok(json!({"opened": opened.into_iter().map(|(_, reply)| reply).collect::<Vec<_>>(), "coming": picked_coming.len()}))
 }
 
 /// Done: saves each raw's settings to its sidecar, as Camera Raw's Done does, and opens none of

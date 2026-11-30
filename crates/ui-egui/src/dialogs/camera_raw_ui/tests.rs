@@ -692,6 +692,32 @@ fn several_raws_share_the_dialog_and_keep_their_own_settings() {
     assert_eq!(app.session.documents().len(), 1);
 }
 
+/// Open with several raws picked in the filmstrip opens each, every one with its own settings; the
+/// raw not picked closes.
+#[test]
+fn open_opens_every_raw_picked_in_the_filmstrip() {
+    let (mut app, dng) = raw_app();
+    let ctx = app.ctx().clone();
+    app.open_bytes("one.dng", &dng).unwrap();
+    app.open_bytes("two.dng", &dng).unwrap();
+    app.open_bytes("three.dng", &dng).unwrap();
+    let ids: Vec<_> = app.raw_shelf.iter().map(|h| h.raw.document).collect();
+    filmstrip::open_held(&mut app, &ctx, 0).unwrap();
+    filmstrip::show_raw(&mut app, &ctx, 2).unwrap();
+    menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"exposure": 1.0}}})).unwrap().unwrap();
+    filmstrip::show_raw(&mut app, &ctx, 0).unwrap();
+    menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"picked": [0, 2]}}})).unwrap().unwrap();
+    let r = menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"commit": true}})).unwrap().unwrap();
+    let opened = r["opened"].as_array().unwrap_or_else(|| panic!("several raws' reply: {r}"));
+    assert_eq!(opened.len(), 2, "both picked raws open: {r}");
+    assert!(app.raw_shelf.is_empty() && app.raw.is_none());
+    let left: Vec<_> = app.session.documents().iter().map(|st| st.doc.id).collect();
+    assert!(left.contains(&ids[0]) && left.contains(&ids[2]), "the picked raws stay open");
+    assert!(!left.contains(&ids[1]), "the raw not picked closes");
+    let places: Vec<_> = opened.iter().filter_map(|v| v["document"].as_u64()).collect();
+    assert!(places.iter().all(|&i| (i as usize) < left.len()), "each reply names its place once the other closed: {r}");
+}
+
 /// A shown raw whose Open fails keeps the dialog on it with its settings, and every raw stays in
 /// the filmstrip.
 #[test]

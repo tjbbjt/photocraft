@@ -2,7 +2,8 @@
 //! open-time dialog's filmstrip has a tile for every raw of the set from the start, showing the
 //! camera's embedded preview until the raw itself is developed. Picking a tile that isn't
 //! developed yet moves its open to the front of the queue, and the dialog shows it when it lands.
-//! Open opens the raws still on their way with their defaults; Cancel and Done stop them.
+//! Open opens the picked raws still on their way with their defaults and stops the rest; Cancel
+//! and Done stop them all.
 
 use super::PhotocraftApp;
 use super::open::Target;
@@ -32,7 +33,9 @@ pub struct RawTile {
 /// What happens to a raw of the set that lands after the dialog closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AfterDialog {
-    /// Cancel, Done or Open (which opens the shown raw only): it closes again.
+    /// Open, with its tile picked: it opens developed with its defaults (sidecar, Auto), without the dialog.
+    OpenPlain,
+    /// Cancel, Done, or Open without its tile picked: it closes again.
     Close,
 }
 
@@ -136,11 +139,19 @@ fn still_coming(app: &PhotocraftApp) -> Vec<String> {
     app.raw_coming.tiles.iter().filter(|t| t.document.is_none() && !t.gone).map(|t| t.path.clone()).collect()
 }
 
-/// The dialog closed with Cancel, Done or Open: the raws still on their way stop (an open that
-/// ends anyway closes again).
+/// The dialog closed with Cancel or Done: the raws still on their way stop (an open that ends
+/// anyway closes again).
 pub(super) fn stop_the_rest(app: &mut PhotocraftApp) {
+    finish_coming(app, &[]);
+}
+
+/// The dialog closed with Open: of the raws still on their way, those at `open` (picked in the
+/// filmstrip) open with their defaults when they land, and the others stop.
+pub(super) fn finish_coming(app: &mut PhotocraftApp, open: &[String]) {
     for path in still_coming(app) {
-        if !crate::jobs_ui::cancel_open(app, &path) {
+        if open.contains(&path) {
+            app.raw_coming.after.push((path, AfterDialog::OpenPlain));
+        } else if !crate::jobs_ui::cancel_open(app, &path) {
             app.raw_coming.after.push((path, AfterDialog::Close));
         }
     }
