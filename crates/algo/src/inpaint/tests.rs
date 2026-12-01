@@ -1236,3 +1236,56 @@ fn a_pale_green_flare_is_not_stamped_as_a_cloud() {
     }
     assert!(super::clouds::stamp(&mut img, &px, (w, h, 3), |_| 200, 8, 7).is_empty());
 }
+
+/// A panorama's margin beside a cut cloud, filled a little lighter than the picture's sky: the
+/// margin takes the picture's tone at the edge and the cut cloud goes on past it; farther out,
+/// the fill and the picture stay as they were.
+#[test]
+fn a_margin_takes_the_pictures_tone_and_its_cut_cloud_goes_on() {
+    let (w, h, edge) = (300usize, 160usize, 150usize);
+    let sky = |y: usize| [0.2 + 0.1 * y as f32 / h as f32, 0.28 + 0.1 * y as f32 / h as f32, 0.5];
+    let blob = |x: usize, y: usize, (cx, cy, r): (f32, f32, f32)| {
+        (1.0 - ((x as f32 - cx).powi(2) / (1.6 * r).powi(2) + (y as f32 - cy).powi(2) / r.powi(2)).sqrt()).clamp(0.0, 1.0)
+    };
+    let px: Vec<Px> = (0..w * h).map(|i| if i % w < edge { Px::Hole } else { Px::Source }).collect();
+    let mut img = vec![0.0f32; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let base = sky(y);
+            let c = if x < edge {
+                base.map(|v| v + 0.06)
+            } else {
+                let a = (blob(x, y, (edge as f32, 50.0, 18.0)).max(blob(x, y, (240.0, 90.0, 14.0))) * 3.0).min(1.0);
+                [0, 1, 2].map(|k| base[k] + (0.88 - base[k]) * a)
+            };
+            img[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&c);
+        }
+    }
+    let before = img.clone();
+    let changed = super::sky_edges::finish(&mut img, &px, (w, h, 3), &vec![150; w], 2);
+    assert!(changed > 0);
+    let at = |v: &[f32], x: usize, y: usize| v[(y * w + x) * 3];
+    let step = |v: &[f32]| (at(v, edge - 2, 120) - at(v, edge + 3, 120)).abs();
+    assert!(step(&img) < step(&before) / 2.0, "the step of light at the edge: {} then {}", step(&before), step(&img));
+    assert!(at(&img, edge - 6, 50) > at(&before, edge - 6, 50) + 0.1, "the cut cloud goes on past the edge");
+    assert!((at(&img, 5, 120) - at(&before, 5, 120)).abs() < 1e-4, "far out, the fill stays");
+    assert!((edge..w).all(|x| (0..h).all(|y| at(&img, x, y) == at(&before, x, y))), "the picture stays");
+}
+
+/// A lens flare in the known sky is never copied into the hole; clear sky still is.
+#[test]
+fn a_lens_flare_is_never_a_source() {
+    let (w, h) = (420, 220);
+    let (mut img, px) = cloudy_scene(w, h);
+    for y in 184..197 {
+        for x in 294..307 {
+            if (x as f32 - 300.0).hypot(y as f32 - 190.0) <= 6.0 {
+                img[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&[0.55, 0.62, 0.55]);
+            }
+        }
+    }
+    let rule = super::sky::SkyRule::new(&img, &px, w, h, 3, |_| 200, 2).expect("a sky with a clear split");
+    let target = (10, 5);
+    assert!(!rule.allows(target, (300, 190), w), "the flare is not copied");
+    assert!(rule.allows(target, (400, 128), w), "clear sky is");
+}

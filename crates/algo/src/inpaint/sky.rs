@@ -37,6 +37,8 @@ pub(super) struct SkyRule {
     cloud_only: Vec<bool>,
     /// The known cloud.
     cloud: Vec<bool>,
+    /// Lens flares in the known sky (and a patch around them): never copied.
+    flare: Vec<bool>,
 }
 
 impl SkyRule {
@@ -79,7 +81,8 @@ impl SkyRule {
         let by_sky = super::levels::dilate_mask(&sky_only, w, h, r + 1);
         let sky_only: Vec<bool> = sky_only.iter().zip(&by_cloud).map(|(s, c)| *s && !*c).collect();
         let cloud_only: Vec<bool> = cloud_call.iter().zip(&by_sky).map(|(c, s)| *c && !*s).collect();
-        Some(Self { sky_only, near_cloud, cloud_only, cloud })
+        let flare = super::levels::dilate_mask(&flares(img, ch, &cloud, &sky_px, w, h), w, h, r + 1);
+        Some(Self { sky_only, near_cloud, cloud_only, cloud, flare })
     }
 
     /// Whether target `t` may copy source `s` (`w` across).
@@ -87,11 +90,47 @@ impl SkyRule {
     pub(super) fn allows(&self, t: (i32, i32), s: (i32, i32), w: usize) -> bool {
         let at = |p: (i32, i32)| p.1 as usize * w + p.0 as usize;
         let (t, s) = (at(t), at(s));
+        if self.flare.get(s).copied().unwrap_or(false) {
+            return false;
+        }
         if self.cloud_only.get(t).copied().unwrap_or(false) {
             return self.cloud.get(s).copied().unwrap_or(false);
         }
         !(self.sky_only.get(t).copied().unwrap_or(false) && self.near_cloud.get(s).copied().unwrap_or(false))
     }
+}
+
+/// A flare is at most 1/this of the known sky; a larger tinted patch is left to the sky's own
+/// colours (a sunset's clouds).
+const FLARE_SHARE: usize = 200;
+
+/// The known cloud pixels (`cloud`, of `img`'s `w` × `h`, `ch` channels) that are lens flares: small
+/// bright patches whose colour no grey over the clear sky gives (green over a blue sky, most
+/// often). Measured against the clear sky's mean (of `sky_px`), so only a clear tint counts.
+fn flares(img: &[f32], ch: usize, cloud: &[bool], sky_px: &[usize], w: usize, h: usize) -> Vec<bool> {
+    let (mut sum, mut n) = ([0.0f32; 3], 0usize);
+    for &i in sky_px.iter().filter(|&&i| !cloud[i]) {
+        sum.iter_mut().zip(&img[i * ch..i * ch + 3]).for_each(|(a, v)| *a += v);
+        n += 1;
+    }
+    if n == 0 {
+        return vec![false; w * h];
+    }
+    let sky = sum.map(|v| v / n as f32);
+    let (ids, sizes) = label(cloud, w, h, false);
+    let mut colour = vec![[0.0f32; 4]; sizes.len()];
+    for (i, &id) in ids.iter().enumerate().filter(|(_, id)| **id != NONE) {
+        let m = &mut colour[id as usize];
+        m.iter_mut().zip(&img[i * ch..i * ch + 3]).for_each(|(a, v)| *a += v);
+        m[3] += 1.0;
+    }
+    let largest = (sky_px.len() / FLARE_SHARE).max(1);
+    let flare: Vec<bool> = colour
+        .iter()
+        .zip(&sizes)
+        .map(|(m, &size)| size as usize <= largest && super::clouds::tinted([m[0] / m[3], m[1] / m[3], m[2] / m[3]], sky) > 2.0 * super::clouds::MAX_TINT)
+        .collect();
+    ids.iter().map(|&id| id != NONE && flare[id as usize]).collect()
 }
 
 /// A hole pixel's call: copy only sky, or only cloud.

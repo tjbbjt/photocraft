@@ -59,6 +59,7 @@ mod horizon;
 mod levels;
 mod seams;
 mod sky;
+mod sky_edges;
 mod sky_model;
 mod solver;
 mod sources;
@@ -443,6 +444,8 @@ fn complete_cow<'a>(
     let mut prev: Option<Coarser> = None;
     let total_px: usize = levels.iter().map(|l| l.w * l.h).sum();
     let mut done_px = 0usize;
+    // A stamped sky fill's horizon at full size, a row per column: its edges are met once the picture's edge is back.
+    let mut sky_top: Option<Vec<i32>> = None;
     let ri = r as i32;
     // The horizon, found once on the whole picture when not given: each level measures from it.
     let found = if p.nearby && p.same_depth && p.horizon.is_none() { solver::horizon_line(&levels[0].img, &levels[0].px, w, h, ch) } else { None };
@@ -615,6 +618,7 @@ fn complete_cow<'a>(
             solver.cut_seams(&nnf, &relit);
             // And whole clouds where the filled sky is wide and has none.
             solver.stamp_clouds(p.seed);
+            sky_top = solver.depth.as_ref().filter(|d| d.has_horizon()).map(|d| (0..lw as i32).map(|x| d.horizon_at(x)).collect());
         }
         // A vote that saw the cancellation stopped part-way: never hand its pixels on.
         ctl.check()?;
@@ -633,6 +637,12 @@ fn complete_cow<'a>(
         .map(|c| {
             let mut v = c.img;
             put_back(&mut v);
+            // With the picture's own edge back: cut clouds go on past it and the sky takes its tone.
+            if let Some(top) = &sky_top {
+                let (_, band, _) = relight_params(r, w, h);
+                let changed = sky_edges::finish(&mut v, px, (w, h, ch), top, (band / 16).max(r));
+                eprintln!("content-aware fill sky: {changed} px met to the picture's edge at {w}x{h}");
+            }
             v
         })
         .ok_or(Cow::Owned(Vec::new())))

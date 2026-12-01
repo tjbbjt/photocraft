@@ -34,7 +34,10 @@ const LIGHT_JITTER: f32 = 0.1;
 /// A cloud's mean colour is this close to grey (spread of its channels over its brightest).
 const MAX_CHROMA: f32 = 0.12;
 /// How far a cloud's colour may stray from its sky mixed toward a grey (see [`tinted`]).
-const MAX_TINT: f32 = 0.15;
+pub(super) const MAX_TINT: f32 = 0.15;
+/// How much flatter a cloud gets for its height above the horizon (see [`flatten`]).
+const FLATTEN_POWER: f32 = 0.35;
+const FLATTEN_RANGE: (f32, f32) = (0.75, 1.2);
 /// Times one cloud may be copied.
 const MAX_USES: u32 = 2;
 
@@ -222,7 +225,10 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
         // The cloud with its margin, scaled, centred on `at`.
         let (b0, b1, b2, b3) = cloud.bounds;
         let (sx0, sy0, sx1, sy1) = (b0.saturating_sub(MARGIN), b1.saturating_sub(MARGIN), (b2 + MARGIN).min(lw), (b3 + MARGIN).min(lh));
-        let (cw, chh) = (((sx1 - sx0) as f32 * scale).round() as usize, ((sy1 - sy0) as f32 * scale).round() as usize);
+        // Lower in the sky a cloud is farther off and seen more edge-on: flatter for its width
+        // (and taller moved higher).
+        let tall = scale * flatten(here / cloud.height);
+        let (cw, chh) = (((sx1 - sx0) as f32 * scale).round() as usize, ((sy1 - sy0) as f32 * tall).round() as usize);
         let (ax, ay) = (at % lw, at / lw);
         if cw < 2 || chh < 2 || ax < cw / 2 || ay < chh / 2 || ax - cw / 2 + cw > lw || ay - chh / 2 + chh > lh {
             continue;
@@ -262,10 +268,16 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
     stamped
 }
 
+/// A cloud's height scaled on top of its size when it moves to `ratio` times its height above the
+/// horizon: lower is flatter, higher taller, within [`FLATTEN_RANGE`].
+fn flatten(ratio: f32) -> f32 {
+    ratio.max(1e-3).powf(FLATTEN_POWER).clamp(FLATTEN_RANGE.0, FLATTEN_RANGE.1)
+}
+
 /// How far `mean` is from `sky` mixed toward some grey, over how far it moved from the sky: 0 for
 /// a cloud's grey over its sky; a green flare over a blue sky comes out high. A green-led colour
 /// (green above red and blue) counts as tinted, since no cloud over a blue sky is one.
-fn tinted(mean: [f32; 3], sky: [f32; 3]) -> f32 {
+pub(super) fn tinted(mean: [f32; 3], sky: [f32; 3]) -> f32 {
     let d = [mean[0] - sky[0], mean[1] - sky[1], mean[2] - sky[2]];
     let size = d.iter().fold(0.0f32, |a, v| a.max(v.abs()));
     if size < 0.02 {
