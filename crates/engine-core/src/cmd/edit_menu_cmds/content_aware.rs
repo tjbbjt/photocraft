@@ -469,6 +469,13 @@ pub fn content_aware_plan_with(doc: &Document, id: LayerId, p: &Value, cmd: &str
         Ok::<(), EngineError>(())
     })?;
     drop((ecover, ehole));
+    // A nearby fill (Classic + Depth, Stamp) takes in the transparent edge's fringe beside the
+    // fill area: a stitched panorama's edge fades out over a few pixels, which the selection of
+    // its transparent area leaves out and which showed as a line along the filled edge.
+    if opts.nearby && fmt.alpha {
+        stop()?;
+        photocraft_algo::inpaint::take_fringe(&mut hole, &mut cover, &img, (w, h, n), CAF_FRINGE);
+    }
     // The sampling option's area: Auto keeps what looks like the surroundings within the window,
     // Rectangular the whole window, Custom the given area (or nothing, for the brush to add to).
     let mut base = vec![false; w * h];

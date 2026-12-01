@@ -1313,3 +1313,30 @@ fn a_cloud_cut_by_a_margin_goes_on_past_the_edge() {
     assert!(at(&img, edge - 6, 110) > at(&before, edge - 6, 110) + 0.1, "the cut cloud goes on past the edge");
     assert!((edge..w).all(|x| (0..h).all(|y| at(&img, x, y) == at(&before, x, y))), "the picture stays");
 }
+
+/// A transparent edge's fringe beside the fill area (its alpha fading out over a few px) is taken
+/// into the fill; the opaque picture is not, nor a soft pixel away from the fill area.
+#[test]
+fn a_transparent_edges_fringe_is_taken_into_the_fill() {
+    let (w, h, ch) = (60usize, 20usize, 4usize);
+    let mut img = vec![0.5f32; w * h * ch];
+    let mut hole = vec![false; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            img[(y * w + x) * ch + 3] = if x < 20 {
+                0.0
+            } else if x < 24 {
+                (x - 19) as f32 / 5.0
+            } else {
+                1.0
+            };
+            hole[y * w + x] = x < 20;
+        }
+    }
+    img[(10 * w + 50) * ch + 3] = 0.5;
+    let mut cover: Vec<f32> = hole.iter().map(|h| if *h { 1.0 } else { 0.0 }).collect();
+    assert!(super::take_fringe(&mut hole, &mut cover, &img, (w, h, ch), 2) > 0);
+    assert!((20..24).all(|x| hole[5 * w + x] && cover[5 * w + x] == 1.0), "the fringe is filled");
+    assert!(!hole[5 * w + 40], "the opaque picture is not");
+    assert!(!hole[10 * w + 50], "a soft pixel away from the fill area is not");
+}

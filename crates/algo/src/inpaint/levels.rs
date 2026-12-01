@@ -136,6 +136,46 @@ const PAR_PIXELS: usize = 1 << 16;
 /// An alpha below this is not solid ([`drop_fringe`]).
 const ALPHA_SOLID: f32 = 0.999;
 
+/// Takes the fringe of a transparent edge next to the fill area into it: the pixels that are not
+/// quite opaque and reach the `hole` through others like them (a stitched panorama's edge fading
+/// out beside the transparent area selected to fill), and those within `fringe` px of them. Left
+/// out, the fringe stayed beside the fill as a light or dark line along the edge. Their coverage
+/// in `cover` becomes whole. None is taken when the soft pixels so reached are more than half the
+/// fill area (not a fringe). The alpha is the last of `ch` channels. Returns how many were taken.
+pub fn take_fringe(hole: &mut [bool], cover: &mut [f32], img: &[f32], (w, h, ch): (usize, usize, usize), fringe: usize) -> usize {
+    if ch == 0 || hole.len() < w * h || cover.len() < w * h || img.len() < w * h * ch {
+        return 0;
+    }
+    let soft = |i: usize| img[i * ch + ch - 1] < ALPHA_SOLID;
+    let mut reached = vec![false; w * h];
+    let mut queue: std::collections::VecDeque<usize> = (0..w * h).filter(|&i| hole[i]).collect();
+    while let Some(i) = queue.pop_front() {
+        let (x, y) = (i % w, i / w);
+        for n in [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)].into_iter().flatten() {
+            if !hole[n] && !reached[n] && soft(n) {
+                reached[n] = true;
+                queue.push_back(n);
+            }
+        }
+    }
+    // A fringe is a thin band beside the fill area; a layer soft all over (a lowered opacity)
+    // has none to take.
+    let (count, holes) = (reached.iter().filter(|r| **r).count(), hole.iter().filter(|h| **h).count());
+    if count == 0 || count > holes / 2 {
+        return 0;
+    }
+    let take = dilate_mask(&reached, w, h, fringe);
+    let mut taken = 0;
+    for ((hl, c), t) in hole.iter_mut().zip(cover.iter_mut()).zip(&take) {
+        if *t && !*hl {
+            *hl = true;
+            *c = 1.0;
+            taken += 1;
+        }
+    }
+    taken
+}
+
 /// Takes the fringe of a transparent edge out of `source`: pixels that are not quite opaque,
 /// and those within `fringe` px of one. A stitched panorama's edge fades out over a few pixels
 /// whose colours are left over from the stitch (barely seen, at their alpha), and copied

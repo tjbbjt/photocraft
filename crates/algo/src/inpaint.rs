@@ -79,7 +79,7 @@ pub(crate) use common::Rng;
 pub use common::{Adapt, Px};
 use common::{Level, SOURCE_MOMENTS_MAX};
 pub use horizon::{Hint, find as find_horizon};
-pub use levels::{dilate_mask, drop_fringe, seamless_levels};
+pub use levels::{dilate_mask, drop_fringe, seamless_levels, take_fringe};
 pub(crate) use solver::fit;
 #[cfg(test)]
 use solver::least_sum;
@@ -642,6 +642,9 @@ fn complete_cow<'a>(
                 let (_, band, _) = relight_params(r, w, h);
                 let changed = sky_edges::finish(&mut v, px, (w, h, ch), top, (band / 16).max(r));
                 eprintln!("content-aware fill sky: {changed} px met to the picture's edge at {w}x{h}");
+                // The finished fill too, the picture's edge back: a line here and not in the
+                // first picture came after the stamps.
+                debug::write(&v, px, (w, h, ch), |x| top.get(x.max(0) as usize).copied().unwrap_or(0), &[], &[], "final-");
             }
             v
         })

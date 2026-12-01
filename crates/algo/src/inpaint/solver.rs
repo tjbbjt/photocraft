@@ -597,7 +597,7 @@ impl Solver<'_> {
         let stamps = super::clouds::stamp(&mut self.img[..], self.px, (w, h, ch), |x| depth.horizon_at(x), edge, seed);
         eprintln!("content-aware fill sky: {} clouds stamped at {w}x{h}", stamps.len());
         let edges = depth.sky_model.as_ref().map(|m| m.strip_edges()).unwrap_or_default();
-        super::debug::write(&self.img[..], self.px, (w, h, ch), |x| depth.horizon_at(x), &edges, &stamps);
+        super::debug::write(&self.img[..], self.px, (w, h, ch), |x| depth.horizon_at(x), &edges, &stamps, "");
     }
 
     /// One PatchMatch pass over all target rows, in bands of the grid's rows: each band is

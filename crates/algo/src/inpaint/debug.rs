@@ -3,7 +3,9 @@
 //! scratch folder (else in the temporary folder), at most [`SIDE`] px across, marked with where
 //! the hole meets the picture (yellow), the horizon (green), where one strip of the sky's surface
 //! hands over to the next (magenta, in the sky), and each stamped cloud's place (red). Its path is
-//! printed to the log. Nothing is written without the variable.
+//! printed to the log. A second picture (`caf-debug-final-…`) is the finished fill with the
+//! picture's own edge put back and the edge's tone met, marked with the hole's edge and the horizon:
+//! a flaw in it and not in the first came after the stamps. Nothing is written without the variable.
 
 use super::Px;
 use std::io::Write as _;
@@ -94,9 +96,9 @@ impl Sheet {
     }
 
     /// Written as a PPM beside the scratch folder (else in the temporary folder); the path logged.
-    fn save(&self, (w, h): (usize, usize)) {
+    fn save(&self, (w, h): (usize, usize), stage: &str) {
         let dir = photocraft_raster::spill::stats().dir.and_then(|d| d.parent().map(std::path::Path::to_path_buf)).unwrap_or_else(std::env::temp_dir);
-        let path = dir.join(format!("caf-debug-{w}x{h}.ppm"));
+        let path = dir.join(format!("caf-debug-{stage}{w}x{h}.ppm"));
         let written = std::fs::File::create(&path).and_then(|mut file| {
             write!(file, "P6\n{} {}\n255\n", self.ow, self.oh)?;
             file.write_all(&self.out)
@@ -109,7 +111,15 @@ impl Sheet {
 }
 
 /// Writes the picture of the fill `img` (`w` × `h`, `ch` channels, RGB first) with its marks.
-pub(super) fn write(img: &[f32], px: &[Px], (w, h, ch): (usize, usize, usize), horizon_at: impl Fn(i32) -> i32, edges: &[f64], stamps: &[[usize; 4]]) {
+pub(super) fn write(
+    img: &[f32],
+    px: &[Px],
+    (w, h, ch): (usize, usize, usize),
+    horizon_at: impl Fn(i32) -> i32,
+    edges: &[f64],
+    stamps: &[[usize; 4]],
+    stage: &str,
+) {
     if !on() || ch < 3 || w == 0 || h == 0 || img.len() < w * h * ch || px.len() < w * h {
         return;
     }
@@ -117,5 +127,5 @@ pub(super) fn write(img: &[f32], px: &[Px], (w, h, ch): (usize, usize, usize), h
     sheet.edge(px, w, h);
     sheet.lines((w, h), &horizon_at, edges);
     sheet.stamps((w, h), stamps);
-    sheet.save((w, h));
+    sheet.save((w, h), stage);
 }
