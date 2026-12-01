@@ -14,6 +14,12 @@ use std::sync::{Arc, Mutex};
 /// they are decoded. The open itself still decides by the file's bytes.
 const RAW_EXTENSIONS: &[&str] = &["dng", "cr2", "cr3", "nef", "nrw", "arw", "pef", "orf", "rw2", "raf"];
 
+/// Raws of the set developed ahead of the one shown, while the dialog is up: the next picks show
+/// without waiting, and nothing else takes the machine from the raw being looked at.
+const OPEN_AHEAD: usize = 2;
+/// Raws of a set developed at once (other files open more at a time).
+pub(crate) const SET_OPENS_AT_ONCE: usize = 2;
+
 /// Long side of a tile's embedded preview, in pixels (the filmstrip's thumbnail size).
 const PREVIEW_SIDE: u32 = 240;
 /// Long side of the embedded preview that stands in on the canvas for a picked raw still being
@@ -72,6 +78,28 @@ pub(crate) fn holds_prompts(app: &PhotocraftApp) -> bool {
     app.raw.as_ref().is_some_and(|s| s.target == Target::OpenRaw)
         || !app.raw_shelf.is_empty()
         || app.raw_coming.tiles.iter().any(|t| t.document.is_none() && !t.gone)
+}
+
+/// Whether the open of the file at `path` may start now. While the set's dialog is up, a raw of
+/// the set still waiting opens only when it is the one picked or lies from one tile before the
+/// raw shown to [`OPEN_AHEAD`] after it. As in Camera Raw, a raw nobody looks at is developed only
+/// when Open asks for it ([`finish_coming`]), and the opens no longer take the machine from the
+/// raw being looked at (twenty large raws developing at once made every switch wait).
+pub(crate) fn may_open_now(app: &PhotocraftApp, path: &str) -> bool {
+    let Some(session) = app.raw.as_ref().filter(|s| s.target == Target::OpenRaw) else { return true };
+    let Some(at) = app.raw_coming.tiles.iter().position(|t| t.path == path && t.document.is_none() && !t.gone) else { return true };
+    let wanted = app.raw_coming.wanted.as_deref();
+    if wanted == Some(path) {
+        return true;
+    }
+    let shown_doc = session.raw_open.as_ref().map(|r| r.document);
+    let order = tile_order(app);
+    let shown = order.iter().position(|t| match *t {
+        TileRef::Ready(s) => shown_doc.is_some() && app.raw_shelf.get(s).map(|h| h.raw.document) == shown_doc,
+        TileRef::Coming(i) => wanted.is_some_and(|w| app.raw_coming.tiles.get(i).is_some_and(|t| t.path == w)),
+    });
+    let (Some(shown), Some(place)) = (shown, order.iter().position(|t| *t == TileRef::Coming(at))) else { return true };
+    place + 1 >= shown && place <= shown + OPEN_AHEAD
 }
 
 /// Is `path` named like a raw file?

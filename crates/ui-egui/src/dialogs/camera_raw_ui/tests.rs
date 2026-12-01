@@ -1541,7 +1541,19 @@ fn a_set_of_raws_has_every_tile_at_once_and_a_picked_one_is_developed_next() {
     assert!(app.ui.status.contains("set-7.dng"), "{}", app.ui.status);
     assert!(frames_until(&mut app, |a| a.raw_coming.wanted.is_none()), "the picked raw lands");
     assert_eq!(describe(&app)["openingRaw"]["name"], "set-7.dng", "and is shown");
-    assert!(frames_until(&mut app, settled));
+    // Raws far from the one shown are not developed while the dialog is up (Open develops them
+    // if they are picked), and a set opens a few at a time.
+    for _ in 0..20 {
+        frame(&mut app);
+    }
+    let waiting: Vec<String> = app.jobs.waiting_opens.iter().filter_map(|w| w.path.clone()).collect();
+    assert!(!waiting.is_empty(), "raws far from the one shown wait");
+    assert!(app.jobs.opens.len() <= crate::camera_raw_ui::SET_OPENS_AT_ONCE, "{} opening at once", app.jobs.opens.len());
+    // A raw next to it shown, its turn comes.
+    let far = waiting[0].clone();
+    let place = coming::tile_order(&app).iter().position(|t| matches!(t, coming::TileRef::Coming(i) if app.raw_coming.tiles[*i].path == far)).unwrap();
+    filmstrip::show_raw(&mut app, &ctx, (place + 1).min(7)).unwrap();
+    assert!(frames_until(&mut app, |a| !a.jobs.waiting_opens.iter().any(|w| w.path.as_deref() == Some(far.as_str()))), "a raw next to the one shown opens");
     assert_eq!(coming::tile_order(&app).len(), 8);
     menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"cancel": true}})).unwrap().unwrap();
     assert!(app.raw.is_none() && app.raw_shelf.is_empty() && app.raw_coming.tiles.is_empty());
