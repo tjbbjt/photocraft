@@ -423,7 +423,7 @@ impl Pyramid {
         curve: Option<&[[f32; 2]]>,
         inputs: &DevelopInputs,
     ) -> Option<(PixelRect, Vec<f32>, bool)> {
-        if let Some((texels, data)) = key.and_then(|key| self.from_cache(tile, key, true)) {
+        if let Some((texels, data)) = key.and_then(|key| self.read_cached(tile, key, true)) {
             return Some((texels, data, true));
         }
         let developed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.develop_tile(tile, params, curve, inputs)));
@@ -507,12 +507,12 @@ impl Pyramid {
 
     /// `tile` from the preview cache's memory, when it holds it for the current settings.
     fn cached(&self, tile: TileAt, state: &State) -> Option<(PixelRect, Vec<f32>)> {
-        self.from_cache(tile, self.cache_key(tile, state)?, false)
+        self.read_cached(tile, self.cache_key(tile, state)?, false)
     }
 
     /// `tile`, kept under `key`, from the preview cache: its texels (level coordinates) and samples
     /// in the source's format. In memory only, or `from_disk` too.
-    fn from_cache(&self, tile: TileAt, key: Hash128, from_disk: bool) -> Option<(PixelRect, Vec<f32>)> {
+    fn read_cached(&self, tile: TileAt, key: Hash128, from_disk: bool) -> Option<(PixelRect, Vec<f32>)> {
         let cache = self.cache.as_ref()?;
         let img = if from_disk { cache.get(key)? } else { cache.get_memory(key)? };
         let (level, _, _) = tile;
