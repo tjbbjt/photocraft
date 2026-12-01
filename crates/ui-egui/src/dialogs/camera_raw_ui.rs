@@ -590,6 +590,11 @@ pub(crate) fn take_with(app: &mut PhotocraftApp, ctx: &egui::Context) -> Option<
             app.ui.status = e;
             app.ui.status_error = true;
         }
+        // A raw picked while its proxy was being made shows once it is.
+        if let Err(e) = filmstrip::show_waiting(app, ctx) {
+            app.ui.status = e;
+            app.ui.status_error = true;
+        }
         filmstrip::sync_pictures(app, ctx);
         coming::sync_stand_in(app, ctx);
         filmstrip::show_with_curve(app);

@@ -166,12 +166,28 @@ pub(super) fn show_raw(app: &mut PhotocraftApp, ctx: &egui::Context, to: usize) 
     let current = session.raw_open.as_ref().map(|r| r.document);
     let to = match super::coming::tile_order(app).get(to).copied() {
         Some(TileRef::Ready(s)) => s,
-        Some(TileRef::Coming(i)) => return super::coming::want(app, i),
+        Some(TileRef::Coming(i)) => {
+            app.raw_coming.waiting = None;
+            return super::coming::want(app, i);
+        }
         None => return Ok(()),
     };
-    // Picking a developed raw drops an earlier wish for one that wasn't.
+    // Picking a developed raw drops an earlier wish for one that wasn't, or for one whose proxy
+    // was still being made.
     app.raw_coming.wanted = None;
+    app.raw_coming.waiting = None;
     if app.raw_shelf.get(to).is_none_or(|h| Some(h.raw.document) == current) {
+        return Ok(());
+    }
+    if let Some(held) = app.raw_shelf.get(to)
+        && let Some(index) = super::open::document_index(app, held.raw.document)
+        && !super::convert::proxy_ready(app, index)
+    {
+        // Its proxy is still being made (seconds for a large raw): its camera preview stands in
+        // and the raw shows once the proxy is made (`show_waiting`), instead of the window
+        // waiting for it.
+        let (document, name, path) = (held.raw.document, held.raw.name.clone(), held.raw.path.clone());
+        super::coming::wait_for(app, document, &name, path.as_deref());
         return Ok(());
     }
     keep_settings(app);
@@ -191,6 +207,26 @@ pub(super) fn show_raw(app: &mut PhotocraftApp, ctx: &egui::Context, to: usize) 
         app.session.set_active(i);
     }
     shown
+}
+
+/// Shows the raw picked while its proxy was still being made ([`super::coming::wait_for`]), once
+/// the proxy is made; until then asks for another look in a tenth of a second.
+pub(super) fn show_waiting(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String> {
+    let Some(document) = app.raw_coming.waiting else { return Ok(()) };
+    let shelf = app.raw_shelf.iter().position(|h| h.raw.document == document);
+    let (Some(s), Some(index)) = (shelf, super::open::document_index(app, document)) else {
+        app.raw_coming.waiting = None;
+        return Ok(());
+    };
+    if !super::convert::proxy_ready(app, index) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        return Ok(());
+    }
+    let Some(at) = super::coming::tile_order(app).iter().position(|t| matches!(t, TileRef::Ready(x) if *x == s)) else {
+        app.raw_coming.waiting = None;
+        return Ok(());
+    };
+    show_raw(app, ctx, at)
 }
 
 /// Stores the workspace's settings (and demosaic choice) on its filmstrip raw, and refreshes the

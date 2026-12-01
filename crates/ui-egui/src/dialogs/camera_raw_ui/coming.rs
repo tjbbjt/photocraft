@@ -52,6 +52,9 @@ pub struct RawComing {
     after: Vec<(String, AfterDialog)>,
     /// The camera's preview of the wanted raw, standing in on the canvas until it is developed.
     stand_in: Option<StandIn>,
+    /// A developed raw picked while its proxy was still being made: shown once it is
+    /// (`filmstrip::show_waiting`), its camera preview standing in meanwhile.
+    pub(super) waiting: Option<DocId>,
 }
 
 /// The embedded preview of a raw picked before it was developed, read on a worker, then shown.
@@ -293,6 +296,19 @@ pub(super) fn want(app: &mut PhotocraftApp, i: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// The developed raw of `document` (named `name`, from the file at `path`) shows once its proxy
+/// is made: its camera preview stands in meanwhile, so the window doesn't wait for the proxy.
+pub(super) fn wait_for(app: &mut PhotocraftApp, document: DocId, name: &str, path: Option<&str>) {
+    app.raw_coming.waiting = Some(document);
+    app.raw_coming.stand_in = path.map(|path| {
+        let picture = Arc::new(Mutex::new(None));
+        read_stand_in(path.to_string(), Arc::clone(&picture));
+        StandIn { path: path.to_string(), name: name.to_string(), picture, tex: None }
+    });
+    app.ui.status = crate::i18n::fmt(tl!("Preparing {name}…"), &[("name", name)]);
+    app.ui.status_error = false;
+}
+
 /// Reads the embedded preview of the raw at `path` for the canvas into `into`, off the UI thread.
 #[cfg(not(target_arch = "wasm32"))]
 fn read_stand_in(path: String, into: Arc<Mutex<Option<egui::ColorImage>>>) {
@@ -312,7 +328,8 @@ fn read_stand_in(_path: String, _into: Arc<Mutex<Option<egui::ColorImage>>>) {}
 /// Shows the wanted raw's camera preview in the workspace once it has been read, and puts it away
 /// when nothing is wanted any more (the raw was shown, or its open ended without it).
 pub(super) fn sync_stand_in(app: &mut PhotocraftApp, ctx: &egui::Context) {
-    let wanted = app.raw_coming.wanted.clone();
+    let waiting = app.raw_coming.waiting.and_then(|d| app.raw_shelf.iter().find(|h| h.raw.document == d)).and_then(|h| h.raw.path.clone());
+    let wanted = app.raw_coming.wanted.clone().or(waiting);
     let Some(stand_in) = app.raw_coming.stand_in.as_mut() else { return };
     if wanted.as_deref() != Some(stand_in.path.as_str()) {
         app.raw_coming.stand_in = None;
