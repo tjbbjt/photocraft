@@ -35,6 +35,51 @@ type DetailResult = Result<(u64, Surface), String>;
 /// memory whatever the raw's size.
 const DETAIL_BUDGET: u64 = 16_000_000;
 
+/// A refinement made this session: the source's pixel state, the settings, whether the raw's tone
+/// curve was in, and where it lies. Showing a raw again (a filmstrip switch back) takes its
+/// refinement from here instead of developing it again (half a second to seconds each time).
+#[derive(Clone, PartialEq)]
+struct MadeKey {
+    source: u64,
+    params: CameraRaw,
+    curve: bool,
+    place: Place,
+}
+
+/// The refinements kept, newest last, with their size in bytes.
+static MADE: std::sync::Mutex<Vec<(MadeKey, Surface, u64)>> = std::sync::Mutex::new(Vec::new());
+/// The memory the kept refinements may take.
+const MADE_BUDGET: u64 = 1 << 30;
+
+fn made() -> std::sync::MutexGuard<'static, Vec<(MadeKey, Surface, u64)>> {
+    MADE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The kept refinement for `key`, moved to the newest place.
+fn made_refinement(key: &MadeKey) -> Option<Surface> {
+    let mut made = made();
+    let at = made.iter().position(|(k, _, _)| k == key)?;
+    let entry = made.remove(at);
+    let surface = entry.1.clone();
+    made.push(entry);
+    Some(surface)
+}
+
+/// Keeps `surface` as the refinement for `key`; the oldest go first past [`MADE_BUDGET`].
+fn keep_refinement(key: MadeKey, surface: &Surface) {
+    let (w, h) = (key.place.region.width().div_ceil(key.place.scale), key.place.region.height().div_ceil(key.place.scale));
+    let bytes = u64::from(w) * u64::from(h) * surface.channels() as u64 * 4;
+    if bytes > MADE_BUDGET {
+        return;
+    }
+    let mut made = made();
+    made.retain(|(k, _, _)| *k != key);
+    made.push((key, surface.clone(), bytes));
+    while made.iter().map(|(_, _, b)| b).sum::<u64>() > MADE_BUDGET {
+        made.remove(0);
+    }
+}
+
 /// Where a refinement lies: the document pixels it covers and its reduction (each of its pixels
 /// averages `scale` by `scale` document pixels).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +196,12 @@ impl DetailPreview {
         }
     }
 
+    /// The key of a refinement of `params` at `place`; `None` when it covers a selection or mask
+    /// (those are not kept).
+    fn made_key(&self, params: &CameraRaw, place: Place) -> Option<MadeKey> {
+        matches!(self.coverage, Coverage::None).then(|| MadeKey { source: self.source.generation(), params: params.clone(), curve: self.raw_curve.is_some(), place })
+    }
+
     pub(crate) fn pending(&self) -> bool {
         self.pending.is_some()
     }
@@ -175,6 +226,9 @@ impl DetailPreview {
         self.pending_cancel = None;
         match result {
             Ok((r, surface)) if r == ticket => {
+                if let Some(key) = self.settings.clone().and_then(|(_, params)| self.made_key(&params, self.pending_place)) {
+                    keep_refinement(key, &surface);
+                }
                 self.result = Some((r, surface));
                 self.result_place = self.pending_place;
                 self.mask = None;
@@ -223,6 +277,15 @@ impl DetailPreview {
         self.pending = None;
         self.ticket = self.ticket.wrapping_add(1);
         let ticket = self.ticket;
+        // Made before (the raw shown again): shown at once, nothing developed.
+        if let Some(surface) = self.made_key(params, place).as_ref().and_then(made_refinement) {
+            self.result = Some((ticket, surface));
+            self.result_place = place;
+            self.mask = None;
+            self.ready = true;
+            self.generation = self.generation.wrapping_add(1);
+            return;
+        }
         let source = self.source.clone();
         let raw_curve = self.raw_curve.clone();
         let coverage = self.coverage.clone();
@@ -827,6 +890,30 @@ mod tests {
         let generation = preview.generation;
         preview.request(&ctx, 1, &exposure_only(2.0), &inputs(), RasterRect::new(2, 2, 10, 10), 1.0);
         assert!(!preview.pending() && preview.generation == generation);
+    }
+
+    /// A raw shown again (a new preview of the same pixels and settings) shows the refinement made
+    /// before at once, developing nothing; other settings still develop.
+    #[test]
+    fn a_raw_shown_again_takes_its_refinement_from_the_ones_made() {
+        let source = Surface::with_default(PixelFormat::RGBA8, &[0.3, 0.5, 0.7, 1.0]);
+        let ctx = Context::default();
+        let view = RasterRect::new(0, 0, 16, 16);
+        let mut first = DetailPreview::new(source.clone(), PixelRect::new(0, 0, 64, 64), Coverage::None);
+        first.request(&ctx, 1, &exposure_only(0.7), &inputs(), view, 1.0);
+        for _ in 0..500 {
+            first.poll_latest();
+            if first.ready {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(first.ready);
+        let mut again = DetailPreview::new(source.clone(), PixelRect::new(0, 0, 64, 64), Coverage::None);
+        again.request(&ctx, 1, &exposure_only(0.7), &inputs(), view, 1.0);
+        assert!(again.ready && !again.pending(), "shown at once from the refinement made before");
+        again.request(&ctx, 1, &exposure_only(1.4), &inputs(), view, 1.0);
+        assert!(again.pending(), "other settings develop");
     }
 
     #[test]
