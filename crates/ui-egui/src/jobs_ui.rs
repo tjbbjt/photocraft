@@ -191,7 +191,7 @@ pub struct JobsUi {
 /// A background open held until a job ends: [`start_open`]'s arguments.
 pub(crate) struct WaitingOpen {
     name: String,
-    path: Option<String>,
+    pub(crate) path: Option<String>,
     source: OpenSource,
     slot: Option<usize>,
     order: Option<OpenOrder>,
