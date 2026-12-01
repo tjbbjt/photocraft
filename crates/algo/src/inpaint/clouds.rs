@@ -33,6 +33,8 @@ const SCALE_JITTER: f32 = 0.15;
 const LIGHT_JITTER: f32 = 0.1;
 /// A cloud's mean colour is this close to grey (spread of its channels over its brightest).
 const MAX_CHROMA: f32 = 0.12;
+/// How far a cloud's colour may stray from its sky mixed toward a grey (see [`tinted`]).
+const MAX_TINT: f32 = 0.15;
 /// Times one cloud may be copied.
 const MAX_USES: u32 = 2;
 
@@ -145,8 +147,32 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
         let (r, g, b) = (m[0] / n, m[1] / n, m[2] / n);
         (r.max(g).max(b) - r.min(g).min(b)) <= MAX_CHROMA * r.max(g).max(b).max(1e-3)
     };
+    // A cloud lies over its sky as a grey would: its colour is the sky's mixed toward one grey. A
+    // pale flare can pass for grey by its mean, but it adds a tint (most often green) that no
+    // such mix gives.
+    let mixed = |k: usize| {
+        let m = colour[k];
+        let n = m[3].max(1.0);
+        let mean = [m[0] / n, m[1] / n, m[2] / n];
+        let b = bounds[k];
+        let (mut sky, mut s) = ([0.0f32; 3], 0usize);
+        for cy in b.1.saturating_sub(MARGIN)..(b.3 + MARGIN).min(lh) {
+            for cx in b.0.saturating_sub(MARGIN)..(b.2 + MARGIN).min(lw) {
+                let c = cy * lw + cx;
+                if known[c] && cloudiness[c] < 0.1 {
+                    sky.iter_mut().zip(&small[c * 3..c * 3 + 3]).for_each(|(a, v)| *a += v);
+                    s += 1;
+                }
+            }
+        }
+        if s == 0 {
+            return true;
+        }
+        let sky = sky.map(|v| v / s as f32);
+        tinted(mean, sky) <= MAX_TINT
+    };
     let mut clouds: Vec<Cloud> = (0..sizes.len())
-        .filter(|&k| !cut[k] && sizes[k] >= MIN_CELLS && ((bounds[k].2 - bounds[k].0) as f32) <= MAX_WIDTH_SHARE * lw as f32 && grey(k))
+        .filter(|&k| !cut[k] && sizes[k] >= MIN_CELLS && ((bounds[k].2 - bounds[k].0) as f32) <= MAX_WIDTH_SHARE * lw as f32 && grey(k) && mixed(k))
         .map(|k| {
             let b = bounds[k];
             let mid = ((b.1 + b.3) / 2) * lw + (b.0 + b.2) / 2;
@@ -234,6 +260,26 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
         stamped.push([dx0 * f, dy0 * f, ((dx0 + cw) * f).min(w), ((dy0 + chh) * f).min(h)]);
     }
     stamped
+}
+
+/// How far `mean` is from `sky` mixed toward some grey, over how far it moved from the sky: 0 for
+/// a cloud's grey over its sky; a green flare over a blue sky comes out high. A green-led colour
+/// (green above red and blue) counts as tinted, since no cloud over a blue sky is one.
+fn tinted(mean: [f32; 3], sky: [f32; 3]) -> f32 {
+    let d = [mean[0] - sky[0], mean[1] - sky[1], mean[2] - sky[2]];
+    let size = d.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+    if size < 0.02 {
+        return 0.0;
+    }
+    if mean[1] > mean[0] + 0.01 && mean[1] > mean[2] + 0.01 && sky[1] <= sky[2] {
+        return 1.0;
+    }
+    // mean = sky + a·(grey − sky), so d + a·sky is the same in every channel (a·grey).
+    let spread = |a: f32| {
+        let v = [d[0] + a * sky[0], d[1] + a * sky[1], d[2] + a * sky[2]];
+        v.iter().fold(f32::MIN, |m, x| m.max(*x)) - v.iter().fold(f32::MAX, |m, x| m.min(*x))
+    };
+    (0..=20).map(|i| spread(i as f32 / 20.0)).fold(f32::MAX, f32::min) / size
 }
 
 /// Draws `stamp` at full size, `f` px a cell of the reduced picture whose cloud labels are `ids`.

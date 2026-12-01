@@ -1223,3 +1223,16 @@ fn a_lens_flare_is_not_stamped_as_a_cloud() {
     }
     assert!(super::clouds::stamp(&mut img, &px, (w, h, 3), |_| 200, 8, 7).is_empty());
 }
+
+/// A pale flare, near grey by its mean but tinted green over a blue sky, is not a cloud either.
+#[test]
+fn a_pale_green_flare_is_not_stamped_as_a_cloud() {
+    let (w, h) = (420, 220);
+    let (mut img, px) = cloudy_scene(w, h);
+    for p in img.as_chunks_mut::<3>().0 {
+        if p[0] > 0.6 {
+            *p = [0.55, 0.62, 0.55];
+        }
+    }
+    assert!(super::clouds::stamp(&mut img, &px, (w, h, 3), |_| 200, 8, 7).is_empty());
+}
