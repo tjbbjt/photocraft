@@ -10,8 +10,8 @@
 //! A tile is developed with a margin of [`HALO`] texels of the picture around it, cut off after, so
 //! the neighbourhood filters (Clarity, Texture, sharpening) see across its edges.
 //!
-//! RAW Develop is an intermediary step, so a raw's tiles and cache last until the raw is opened
-//! into PhotoCraft ([`forget_raw`]); until then the pyramids of every open raw shown are kept (their
+//! A raw's tiles last in memory until the raw is opened into PhotoCraft ([`forget_raw`]), its
+//! cache files past that; until then the pyramids of every open raw shown are kept (their
 //! levels spill to the scratch disk, so the scratch disk's settings bound them, not a count), and
 //! a closed document's goes from memory only. The smaller levels (a quarter of the raw's size and
 //! less, [`SAVED_FROM`]) are also saved to the preview cache beside the scratch folder, a folder
@@ -403,7 +403,7 @@ impl Pyramid {
             state.note(now, rect);
             drop(state);
             if let (Some(key), Some(cache)) = (key, &self.cache) {
-                cache.put_deferred(key, Arc::new(to_rgba8(texels, &data)));
+                cache.put_deferred(key, Arc::new(to_rgba8(texels, &data, self.float())));
             }
             log::debug!("RAW Develop: tile {tile:?} {} in {} ms", if from_cache { "from the cache" } else { "developed" }, started.elapsed().as_millis());
             if let Some((ctx, viewport)) = wake {
@@ -483,12 +483,12 @@ impl Level {
 impl Pyramid {
     /// The preview cache's key for `tile` under the current settings: none for a level finer than
     /// [`SAVED_FROM`], a raw not from a file, a coverage (a selection or mask is not named), or a
-    /// float document (its samples are not kept in the cache's 8 bits).
+    /// (A float document's tiles are kept too, gamma-encoded: [`to_rgba8`].)
     fn cache_key(&self, (level, col, row): TileAt, state: &State) -> Option<Hash128> {
         let file = self.file.as_ref()?;
         self.cache.as_ref()?;
         let (settings, curve) = state.settings.as_ref()?;
-        if level < SAVED_FROM || !matches!(self.coverage, Coverage::None) || self.source.format().sample == photocraft_color::SampleType::F32 {
+        if level < SAVED_FROM || !matches!(self.coverage, Coverage::None) {
             return None;
         }
         let settings = serde_json::to_string(settings).ok()?;
@@ -503,6 +503,12 @@ impl Pyramid {
             a.y1
         );
         Some(Hasher128::new().str(&what).finish())
+    }
+
+    /// Whether the source is a float document (a merged HDR or panorama DNG): its samples are
+    /// linear light.
+    fn float(&self) -> bool {
+        self.source.format().sample == photocraft_color::SampleType::F32
     }
 
     /// `tile` from the preview cache's memory, when it holds it for the current settings.
@@ -520,16 +526,23 @@ impl Pyramid {
         let (ax, ay) = (self.area.x0, self.area.y0);
         let doc = self.tile_rect(tile);
         let texels = PixelRect::new((doc.x0 - ax) / s, (doc.y0 - ay) / s, (doc.x1 - ax + s - 1) / s, (doc.y1 - ay + s - 1) / s);
-        from_rgba8(&img, texels, self.source.format().channels())
+        from_rgba8(&img, texels, self.source.format().channels(), self.float())
     }
 }
 
+/// The gamma a float document's linear samples are kept at in the cache's 8 bits: kept straight,
+/// its dark skies came back in bands.
+const FLOAT_GAMMA: f32 = 2.2;
+
 /// A tile's samples (`texels`, 1 to 4 channels a texel, 0 to 1) as the cache keeps them: RGBA,
-/// 8 bits, opaque.
-fn to_rgba8(texels: PixelRect, data: &[f32]) -> Rgba8 {
+/// 8 bits, opaque; a float document's (`float`, linear light) gamma-encoded.
+fn to_rgba8(texels: PixelRect, data: &[f32], float: bool) -> Rgba8 {
     let (w, h) = (texels.width() as usize, texels.height() as usize);
     let channels = (data.len() / (w * h).max(1)).clamp(1, 4);
-    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let byte = |v: f32| {
+        let v = v.clamp(0.0, 1.0);
+        ((if float { v.powf(1.0 / FLOAT_GAMMA) } else { v }) * 255.0).round() as u8
+    };
     let pixels = data
         .chunks_exact(channels)
         .map(|p| match p {
@@ -541,13 +554,16 @@ fn to_rgba8(texels: PixelRect, data: &[f32]) -> Rgba8 {
     Rgba8 { width: w, height: h, data: pixels }
 }
 
-/// The samples of a cached tile of `texels` with `channels` a texel: none when the picture is not
-/// that size.
-fn from_rgba8(img: &Rgba8, texels: PixelRect, channels: usize) -> Option<(PixelRect, Vec<f32>)> {
+/// The samples of a cached tile of `texels` with `channels` a texel (a float document's decoded
+/// from its gamma): none when the picture is not that size.
+fn from_rgba8(img: &Rgba8, texels: PixelRect, channels: usize, float: bool) -> Option<(PixelRect, Vec<f32>)> {
     if img.width != texels.width() as usize || img.height != texels.height() as usize || !(1..=4).contains(&channels) {
         return None;
     }
-    let value = |b: u8| f32::from(b) / 255.0;
+    let value = |b: u8| {
+        let v = f32::from(b) / 255.0;
+        if float { v.powf(FLOAT_GAMMA) } else { v }
+    };
     let mut data = Vec::with_capacity(img.data.len() * channels);
     for p in &img.data {
         match channels {
@@ -581,21 +597,15 @@ fn cache_of(path: &str) -> Option<Arc<PreviewCache>> {
     Some(cache)
 }
 
-/// Drops RAW Develop's tiles of document `doc` and the preview cache of the raw file at `path`:
-/// the raw was opened into PhotoCraft (or removed from RAW Develop).
+/// Drops RAW Develop's tiles of document `doc` from memory, and the preview cache of the raw file
+/// at `path` from memory: the raw was opened into PhotoCraft (or removed from RAW Develop). Its
+/// cache files stay (with their queued writes), so the raw opened into RAW Develop again, in this
+/// session or a later one, shows from them; [`cache_cap`] bounds them. (They went with the open
+/// before, and a set opened and reopened developed every raw again.)
 pub(crate) fn forget_raw(doc: photocraft_doc::DocId, path: Option<&str>) {
     PYRAMIDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(d, _)| *d != doc);
     let Some(path) = path else { return };
-    let mut caches = CACHES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(at) = caches.iter().position(|(p, _)| p == path) {
-        // Its writes still queued are dropped with it.
-        caches.remove(at).1.retire();
-    }
-    drop(caches);
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(dir) = cache_dir() {
-        let _ = std::fs::remove_dir_all(dir.join(format!("{:016x}", fnv(path.as_bytes()))));
-    }
+    CACHES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(p, _)| p != path);
 }
 
 /// The raw file at `path` as it is on disk: its path, length and when it was last changed.
@@ -754,6 +764,26 @@ mod tests {
         pyramid.file = Some("raw.dng|1|2".into());
         pyramid.cache = Some(Arc::new(PreviewCache::with_disk(CACHE_MEMORY, dir, 1 << 30)));
         Arc::new(pyramid)
+    }
+
+    /// A float raw's dark tile comes back from the cache's 8 bits with more of its shades than
+    /// kept straight (its darkest tenth had some 25 steps, and a dark sky came back in bands).
+    #[test]
+    fn a_float_raws_dark_tile_keeps_its_shades_in_the_cache() {
+        let texels = PixelRect::new(0, 0, 64, 1);
+        let data: Vec<f32> = (0..64)
+            .flat_map(|i| {
+                let v = i as f32 / 640.0;
+                [v, v, v, 1.0]
+            })
+            .collect();
+        let shades = |float: bool| {
+            let (_, back) = from_rgba8(&to_rgba8(texels, &data, float), texels, 4, float).unwrap();
+            let mut levels: Vec<u32> = back.chunks(4).map(|p| (p[0] * 1e6) as u32).collect();
+            levels.dedup();
+            levels.len()
+        };
+        assert!(shades(true) > shades(false), "{} shades gamma-encoded, {} straight", shades(true), shades(false));
     }
 
     /// The raw shown again in a later session (a new pyramid, a new cache over the same folder),
