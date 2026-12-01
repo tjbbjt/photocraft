@@ -199,7 +199,12 @@ impl DetailPreview {
     /// The key of a refinement of `params` at `place`; `None` when it covers a selection or mask
     /// (those are not kept).
     fn made_key(&self, params: &CameraRaw, place: Place) -> Option<MadeKey> {
-        matches!(self.coverage, Coverage::None).then(|| MadeKey { source: self.source.generation(), params: params.clone(), curve: self.raw_curve.is_some(), place })
+        matches!(self.coverage, Coverage::None).then(|| MadeKey {
+            source: self.source.generation(),
+            params: params.clone(),
+            curve: self.raw_curve.is_some(),
+            place,
+        })
     }
 
     pub(crate) fn pending(&self) -> bool {
