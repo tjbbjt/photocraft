@@ -180,6 +180,11 @@ impl SkyModel {
         Some(model)
     }
 
+    /// Where one strip's surface hands over to the next, px across (between their centres).
+    pub(super) fn strip_edges(&self) -> Vec<f64> {
+        self.strips.windows(2).map(|p| 0.5 * (p[0].centre + p[1].centre)).collect()
+    }
+
     fn terms(&self, x: f64, y: f64) -> [f64; TERMS] {
         let (u, v) = (x * self.sx - 1.0, y * self.sy - 1.0);
         [1.0, u, v, u * u, u * v, v * v, v * v * v]

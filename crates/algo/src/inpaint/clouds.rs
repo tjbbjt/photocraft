@@ -16,9 +16,9 @@ use super::sky::{NONE, Split, label};
 
 /// The side the clouds are found at, px across (about).
 const WORK_SIDE: usize = 1024;
-/// A cloud to copy covers at least this many cells of the reduced picture, and at most this share
-/// of its width.
-const MIN_CELLS: u32 = 6;
+/// A cloud to copy covers at least this many cells of the reduced picture (fewer read as scraps or
+/// birds), and at most this share of its width.
+const MIN_CELLS: u32 = 24;
 const MAX_WIDTH_SHARE: f32 = 0.25;
 /// Cells of sky kept around a copied cloud (its soft edge), and between stamps.
 const MARGIN: usize = 2;
@@ -61,10 +61,11 @@ struct Cloud {
 
 /// Stamps clouds into the filled sky of `img` (`w` × `h` by `ch` channels, RGB first; `px` its
 /// pixels, the hole's filled) above `horizon_at` (a row per column), keeping `edge` px clear of
-/// the picture. `seed` fixes the choices. Returns how many clouds went in.
-pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize), horizon_at: impl Fn(i32) -> i32, edge: usize, seed: u64) -> usize {
+/// the picture. `seed` fixes the choices. Returns where the clouds went in (px, end exclusive).
+pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize), horizon_at: impl Fn(i32) -> i32, edge: usize, seed: u64) -> Vec<[usize; 4]> {
+    let mut stamped = Vec::new();
     if ch < 3 || w < 4 || h < 4 || img.len() < w * h * ch || px.len() < w * h {
-        return 0;
+        return stamped;
     }
     let f = w.div_ceil(WORK_SIDE).max(1);
     let (lw, lh) = (w.div_ceil(f), h.div_ceil(f));
@@ -103,7 +104,7 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
     // Sky and cloud told apart on the known sky well clear of the horizon.
     let clear = (2 * MARGIN * f) as f32;
     let sky_cells: Vec<usize> = (0..lw * lh).filter(|&c| known[c] && height(c) > clear).collect();
-    let Some(split) = Split::of(&small, 3, &sky_cells) else { return 0 };
+    let Some(split) = Split::of(&small, 3, &sky_cells) else { return stamped };
     let cloudiness: Vec<f32> = (0..lw * lh).map(|c| split.cloudiness(&small, 3, c)).collect();
     // The known clouds whole: inside the picture, not cut by the hole or the border.
     let cloud_mask: Vec<bool> = (0..lw * lh).map(|c| known[c] && height(c) > clear && cloudiness[c] > 0.5).collect();
@@ -153,7 +154,7 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
         })
         .collect();
     if clouds.is_empty() {
-        return 0;
+        return stamped;
     }
     // Where stamps may go: filled sky clear of the horizon and well away from the picture (near
     // it, cut clouds go on and the fill follows the picture). What the fill put there is drawn
@@ -163,7 +164,7 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
     let mut free: Vec<bool> = (0..lw * lh).map(|c| hole[c] && !near_picture[c] && height(c) > clear).collect();
     let room: Vec<usize> = (0..lw * lh).filter(|&c| free[c]).collect();
     if room.is_empty() {
-        return 0;
+        return stamped;
     }
     // As much cloud as the known sky has, by share of the room.
     let share = cloud_mask.iter().filter(|c| **c).count() as f32 / sky_cells.len().max(1) as f32;
@@ -172,7 +173,6 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
     let tries = TRIES * ((wanted / mean_cells.max(1.0)).ceil().max(0.0) as usize + 1);
     let mut rng = Rng::new(seed ^ 0xC10D_5EED);
     let unit = |rng: &mut Rng| (rng.next() >> 11) as f32 / (1u64 << 53) as f32;
-    let mut stamped = 0usize;
     let mut last = NONE;
     for _ in 0..tries {
         if wanted <= 0.0 {
@@ -231,7 +231,7 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
         clouds[k].uses += 1;
         last = cloud.id;
         wanted -= sizes[cloud.id as usize] as f32 * scale * scale;
-        stamped += 1;
+        stamped.push([dx0 * f, dy0 * f, ((dx0 + cw) * f).min(w), ((dy0 + chh) * f).min(h)]);
     }
     stamped
 }

@@ -54,6 +54,7 @@ use proximity_integral::HoleIntegral;
 mod cells;
 mod clouds;
 mod common;
+mod debug;
 mod horizon;
 mod levels;
 mod seams;

@@ -1188,7 +1188,7 @@ fn clouds_go_into_a_wide_filled_sky_and_nowhere_else() {
     let (w, h) = (420, 220);
     let (mut img, px) = cloudy_scene(w, h);
     let before = img.clone();
-    let n = super::clouds::stamp(&mut img, &px, (w, h, 3), |_| 200, 8, 7);
+    let n = super::clouds::stamp(&mut img, &px, (w, h, 3), |_| 200, 8, 7).len();
     assert!(n >= 2, "{n} clouds");
     let bright = (0..w * h).filter(|&i| px[i] == Px::Hole && img[i * 3] > 0.6).count();
     assert!(bright > 200, "cloud in the hole: {bright} px");
@@ -1208,7 +1208,7 @@ fn a_narrow_hole_gets_no_stamp() {
     let (w, h) = (420, 220);
     let (mut img, _) = cloudy_scene(w, h);
     let px: Vec<Px> = (0..w * h).map(|i| if i / w < 6 { Px::Hole } else { Px::Source }).collect();
-    assert_eq!(super::clouds::stamp(&mut img, &px, (w, h, 3), |_| 200, 8, 7), 0);
+    assert!(super::clouds::stamp(&mut img, &px, (w, h, 3), |_| 200, 8, 7).is_empty());
 }
 
 /// A coloured bright blob (a lens flare) is not a cloud: none is stamped from it.
@@ -1221,5 +1221,5 @@ fn a_lens_flare_is_not_stamped_as_a_cloud() {
             *p = [0.6, 0.8, 0.62];
         }
     }
-    assert_eq!(super::clouds::stamp(&mut img, &px, (w, h, 3), |_| 200, 8, 7), 0);
+    assert!(super::clouds::stamp(&mut img, &px, (w, h, 3), |_| 200, 8, 7).is_empty());
 }
