@@ -27,7 +27,12 @@ pub struct HeldRaw {
 
 impl HeldRaw {
     pub(super) fn new(app: &PhotocraftApp, raw: RawOpen) -> Self {
-        let thumb = super::open::document_index(app, raw.document).and_then(|i| thumbnail(app, i));
+        let index = super::open::document_index(app, raw.document);
+        // Its proxy is made now, in the background, so showing it later is quick.
+        if let Some(i) = index {
+            super::convert::prefetch_document_proxy(app, i);
+        }
+        let thumb = index.and_then(|i| thumbnail(app, i));
         HeldRaw { raw, kept: None, thumb, tex: None }
     }
 }
