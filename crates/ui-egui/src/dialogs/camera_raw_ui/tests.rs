@@ -711,11 +711,12 @@ fn open_opens_every_raw_picked_in_the_filmstrip() {
     let opened = r["opened"].as_array().unwrap_or_else(|| panic!("several raws' reply: {r}"));
     assert_eq!(opened.len(), 2, "both picked raws open: {r}");
     assert!(app.raw_shelf.is_empty() && app.raw.is_none());
-    let left: Vec<_> = app.session.documents().iter().map(|st| st.doc.id).collect();
-    assert!(left.contains(&ids[0]) && left.contains(&ids[2]), "the picked raws stay open");
-    assert!(!left.contains(&ids[1]), "the raw not picked closes");
+    // An opened raw is developed again into its tab (the document may be a new one), so the
+    // raws are counted: the two picked stay open, the one not picked closes.
+    assert_eq!(app.session.documents().len(), 2, "the picked raws stay open and the other closes");
+    assert!(!app.session.documents().iter().any(|st| st.doc.id == ids[1]), "the raw not picked closes");
     let places: Vec<_> = opened.iter().filter_map(|v| v["document"].as_u64()).collect();
-    assert!(places.iter().all(|&i| (i as usize) < left.len()), "each reply names its place once the other closed: {r}");
+    assert!(places.len() == 2 && places.iter().all(|&i| i < 2) && places[0] != places[1], "each reply names its own place once the other closed: {r}");
 }
 
 /// A shown raw whose Open fails keeps the dialog on it with its settings, and every raw stays in
@@ -1551,17 +1552,23 @@ fn a_set_of_raws_has_every_tile_at_once_and_a_picked_one_is_developed_next() {
 /// land; Cancel stops them, and one that lands anyway closes again.
 #[test]
 fn raws_still_developing_when_the_dialog_closes_follow_its_open_or_cancel() {
-    for (ui, kept) in [(json!({"commit": true}), 8), (json!({"cancel": true}), 0)] {
+    // Open with every tile picked opens them all, those still on their way as they land; Open
+    // with the shown raw alone picked (a plain click's pick) opens that one and stops the rest;
+    // Cancel stops and closes them all.
+    for (pick, ui, kept) in [(true, json!({"commit": true}), 8), (false, json!({"commit": true}), 1), (false, json!({"cancel": true}), 0)] {
         let (mut app, dng) = raw_app();
         let ctx = app.ctx().clone();
         open_a_set_of_raws(&mut app, &dng);
         assert!(frames_until(&mut app, |a| a.raw.is_some()));
         assert!(!settled(&app), "some raws are still on their way");
+        if pick {
+            menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"picked": "all"}}})).unwrap().unwrap();
+        }
         menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": ui})).unwrap().unwrap();
         assert!(frames_until(&mut app, |a| settled(a) && a.raw_redevelop.is_empty()));
         frame(&mut app);
         assert!(app.raw.is_none(), "{ui}: the dialog does not come back for them");
-        assert_eq!(app.session.documents().len(), kept, "{ui}");
+        assert_eq!(app.session.documents().len(), kept, "{ui}, every tile picked: {pick}");
         assert!(app.raw_shelf.is_empty() && app.raw_coming.tiles.is_empty());
     }
 }
