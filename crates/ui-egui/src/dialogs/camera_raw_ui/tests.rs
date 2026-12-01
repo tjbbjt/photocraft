@@ -719,6 +719,31 @@ fn open_opens_every_raw_picked_in_the_filmstrip() {
     assert!(places.len() == 2 && places.iter().all(|&i| i < 2) && places[0] != places[1], "each reply names its own place once the other closed: {r}");
 }
 
+/// Sync gives the other picked raws the shown raw's settings: each shows with them, and a raw not
+/// picked keeps its own.
+#[test]
+fn sync_gives_the_picked_raws_the_shown_ones_settings() {
+    let (mut app, dng) = raw_app();
+    let ctx = app.ctx().clone();
+    app.open_bytes("one.dng", &dng).unwrap();
+    app.open_bytes("two.dng", &dng).unwrap();
+    app.open_bytes("three.dng", &dng).unwrap();
+    filmstrip::open_held(&mut app, &ctx, 0).unwrap();
+    filmstrip::show_raw(&mut app, &ctx, 2).unwrap();
+    menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"contrast": 30}}})).unwrap().unwrap();
+    filmstrip::show_raw(&mut app, &ctx, 0).unwrap();
+    menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"exposure": 1.0}}})).unwrap().unwrap();
+    menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"picked": [0, 1]}}})).unwrap().unwrap();
+    menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"syncSettings": true}}})).unwrap().unwrap();
+    // The workspace reports the sync on its next pass.
+    frame(&mut app);
+    frame(&mut app);
+    filmstrip::show_raw(&mut app, &ctx, 1).unwrap();
+    assert_eq!(shown(&app).exposure, 1.0, "the picked raw shows with the synced settings");
+    filmstrip::show_raw(&mut app, &ctx, 2).unwrap();
+    assert_eq!((shown(&app).exposure, shown(&app).contrast), (0.0, 30.0), "the raw not picked keeps its own");
+}
+
 /// A shown raw whose Open fails keeps the dialog on it with its settings, and every raw stays in
 /// the filmstrip.
 #[test]

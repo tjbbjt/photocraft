@@ -2,11 +2,12 @@
 //! open-time dialog's filmstrip has a tile for every raw of the set from the start, showing the
 //! camera's embedded preview until the raw itself is developed. Picking a tile that isn't
 //! developed yet moves its open to the front of the queue, and the dialog shows it when it lands.
-//! Open opens the picked raws still on their way with their defaults and stops the rest; Cancel
-//! and Done stop them all.
+//! Open opens the picked raws still on their way with the settings synced to them (or their
+//! defaults) and stops the rest; Cancel and Done stop them all, Done keeping synced settings in
+//! their sidecars.
 
-use super::PhotocraftApp;
 use super::open::Target;
+use super::{CameraRaw, PhotocraftApp};
 use photocraft_doc::DocId;
 use std::sync::{Arc, Mutex};
 
@@ -37,6 +38,8 @@ pub struct RawTile {
     /// The embedded preview, filled in by a worker thread.
     preview: Arc<Mutex<Option<egui::ColorImage>>>,
     pub(super) tex: Option<egui::TextureHandle>,
+    /// Settings synced to it from the shown raw before it was developed: it takes them when it lands.
+    pub(super) synced: Option<CameraRaw>,
 }
 
 /// What happens to a raw of the set that lands after the dialog closed.
@@ -56,6 +59,8 @@ pub struct RawComing {
     pub(super) wanted: Option<String>,
     /// Raws of a set whose dialog has closed, by path.
     after: Vec<(String, AfterDialog)>,
+    /// Raws of a set opened by Open after their dialog closed, with the settings synced to them, by path.
+    synced_after: Vec<(String, CameraRaw)>,
     /// The camera's preview of the wanted raw, standing in on the canvas until it is developed.
     stand_in: Option<StandIn>,
     /// A developed raw picked while its proxy was still being made: shown once it is
@@ -114,6 +119,7 @@ pub(crate) fn is_raw_name(path: &str) -> bool {
 pub(crate) fn expect_raw(app: &mut PhotocraftApp, name: &str, path: &str) {
     // Opened again: whatever the last dialog decided for this file no longer applies.
     app.raw_coming.after.retain(|(p, _)| p != path);
+    app.raw_coming.synced_after.retain(|(p, _)| p != path);
     if !app.background_jobs || !app.session.prefs().raw_defaults.open_in_camera_raw || !is_raw_name(path) {
         return;
     }
@@ -130,7 +136,7 @@ pub(crate) fn expect_raw(app: &mut PhotocraftApp, name: &str, path: &str) {
     }
     let preview = Arc::new(Mutex::new(None));
     read_preview(path.to_string(), Arc::clone(&preview));
-    coming.tiles.push(RawTile { name: name.to_string(), path: path.to_string(), document: None, gone: false, preview, tex: None });
+    coming.tiles.push(RawTile { name: name.to_string(), path: path.to_string(), document: None, gone: false, preview, tex: None, synced: None });
 }
 
 /// Reads the embedded preview of the raw at `path` into `into`, off the UI thread.
@@ -224,6 +230,7 @@ pub(crate) fn open_ended(app: &mut PhotocraftApp, path: &str) {
     }
     // An open stopped after its dialog closed has nothing left to close.
     app.raw_coming.after.retain(|(p, _)| p != path);
+    app.raw_coming.synced_after.retain(|(p, _)| p != path);
 }
 
 /// What to do with the raw of `path` that just opened, when its set's dialog has already closed
@@ -232,6 +239,24 @@ pub(crate) fn after_dialog(app: &mut PhotocraftApp, path: Option<&str>) -> Optio
     let path = path?;
     let at = app.raw_coming.after.iter().position(|(p, _)| p == path)?;
     Some(app.raw_coming.after.remove(at).1)
+}
+
+/// The settings synced to the raw of `path` that landed after its dialog closed with Open
+/// (consumed).
+pub(super) fn take_synced(app: &mut PhotocraftApp, path: Option<&str>) -> Option<CameraRaw> {
+    let path = path?;
+    let at = app.raw_coming.synced_after.iter().position(|(p, _)| p == path)?;
+    Some(app.raw_coming.synced_after.remove(at).1)
+}
+
+/// The settings synced to the tile of `path`, a raw still being developed.
+pub(super) fn synced_to(app: &PhotocraftApp, path: &str) -> Option<CameraRaw> {
+    app.raw_coming.tiles.iter().find(|t| t.path == path && t.document.is_none()).and_then(|t| t.synced.clone())
+}
+
+/// The raws still being developed that have settings synced to them: their paths and settings.
+pub(super) fn synced_coming(app: &PhotocraftApp) -> Vec<(String, CameraRaw)> {
+    app.raw_coming.tiles.iter().filter(|t| t.document.is_none() && !t.gone).filter_map(|t| Some((t.path.clone(), t.synced.clone()?))).collect()
 }
 
 /// The paths of the tiles whose raws are still being developed.
@@ -246,10 +271,14 @@ pub(super) fn stop_the_rest(app: &mut PhotocraftApp) {
 }
 
 /// The dialog closed with Open: of the raws still on their way, those at `open` (picked in the
-/// filmstrip) open with their defaults when they land, and the others stop.
+/// filmstrip) open when they land, with the settings synced to them or else their defaults, and
+/// the others stop.
 pub(super) fn finish_coming(app: &mut PhotocraftApp, open: &[String]) {
     for path in still_coming(app) {
         if open.contains(&path) {
+            if let Some(synced) = synced_to(app, &path) {
+                app.raw_coming.synced_after.push((path.clone(), synced));
+            }
             app.raw_coming.after.push((path, AfterDialog::OpenPlain));
         } else if !crate::jobs_ui::cancel_open(app, &path) {
             app.raw_coming.after.push((path, AfterDialog::Close));

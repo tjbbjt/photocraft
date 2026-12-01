@@ -83,7 +83,11 @@ pub fn queue_open_dialog(
         // Read now: a filmstrip raw that is never shown still opens with its sidecar's crop.
         crop: path.and_then(read_sidecar).and_then(|(_, report, _)| report.crop),
     };
-    let held = super::filmstrip::HeldRaw::new(app, raw);
+    let mut held = super::filmstrip::HeldRaw::new(app, raw);
+    // Settings synced to its tile while it was being developed are its settings now.
+    if let Some(synced) = path.and_then(|p| super::coming::synced_to(app, p)) {
+        held.kept = Some((synced, super::filmstrip::started_from(&held.raw)));
+    }
     // Its thumbnail as developed, for the next time this file is opened.
     if let (Some(img), Some(path)) = (&held.thumb, &held.raw.path) {
         super::coming::remember_thumb(path, img);
@@ -589,9 +593,12 @@ fn finish_open_raw(
 }
 
 /// A raw that opened without the dialog (Camera Raw Defaults › Open in Camera Raw off): its
-/// sidecar's settings develop it as the dialog's Open would, and the Camera Raw Defaults apply.
+/// sidecar's settings develop it as the dialog's Open would, and the Camera Raw Defaults apply;
+/// a raw opened by its set's dialog after it closed takes the settings synced to it there first.
 /// `warnings` are the import's; only a developed raw qualifies.
 pub fn opened_without_dialog(app: &mut PhotocraftApp, index: usize, name: &str, path: Option<&str>, warnings: &[String]) {
+    // Settings synced to it in its set's dialog, before it landed (taken even when it can't use them).
+    let synced = super::coming::take_synced(app, path);
     if !warnings.iter().any(|w| w.contains(photocraft_io::raw::DEVELOPED_NOTE)) {
         return;
     }
@@ -612,7 +619,10 @@ pub fn opened_without_dialog(app: &mut PhotocraftApp, index: usize, name: &str, 
         raw.crop = report.crop;
         loaded
     });
-    if let Some(loaded) = &sidecar {
+    // Synced settings come before its sidecar's.
+    if let Some(synced) = synced {
+        params = synced;
+    } else if let Some(loaded) = &sidecar {
         params = loaded.clone();
     } else if app.session.prefs().raw_defaults.apply_auto_tone
         && let Some(px) = app.session.active().and_then(|st| st.doc.layer(st.active_layer?)).and_then(|l| l.surface()).map(|s| sample_pixels(s, 512))

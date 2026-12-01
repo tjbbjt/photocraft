@@ -289,11 +289,49 @@ pub(super) fn first_settings(app: &PhotocraftApp, raw: &RawOpen) -> (CameraRaw, 
     (p, None)
 }
 
+/// The settings a raw started from, for one given settings without being shown: its sidecar's, else
+/// the defaults (Auto isn't worked out for it, as that means reading its whole picture).
+pub(super) fn started_from(raw: &RawOpen) -> CameraRaw {
+    raw.path.as_deref().and_then(read_sidecar).map(|(loaded, _, _)| loaded).unwrap_or_default()
+}
+
+/// Sync: the filmstrip raws at `to` (tile indices; the shown one is never among them) take
+/// `settings`, as if each had been shown and set so. A developed raw keeps them as its settings; one
+/// still being developed takes them when it lands. Returns how many raws took them.
+pub(super) fn sync_settings(app: &mut PhotocraftApp, to: &[usize], settings: &CameraRaw) -> usize {
+    let order = super::coming::tile_order(app);
+    let shown = app.raw.as_ref().and_then(|s| s.raw_open.as_ref()).map(|r| r.document);
+    let mut synced = 0;
+    for &at in to {
+        match order.get(at) {
+            Some(TileRef::Ready(s)) => {
+                let Some(held) = app.raw_shelf.get_mut(*s).filter(|h| Some(h.raw.document) != shown) else { continue };
+                let original = match held.kept.take() {
+                    Some((_, original)) => original,
+                    None => started_from(&held.raw),
+                };
+                held.kept = Some((settings.clone(), original));
+                // Its thumbnail shows its old settings until it is shown again.
+                synced += 1;
+            }
+            Some(TileRef::Coming(t)) => {
+                if let Some(tile) = app.raw_coming.tiles.get_mut(*t) {
+                    tile.synced = Some(settings.clone());
+                    synced += 1;
+                }
+            }
+            None => {}
+        }
+    }
+    synced
+}
+
 /// Open with raws in the filmstrip: the raws picked in it open (`picked`, its tile indices, ⌘/Ctrl
 /// and Shift clicks), the shown one as the dialog has it and every other with its own settings;
 /// a plain click picks one raw, so Open then opens just that one. The raws not picked are left as
 /// Done leaves them (their settings saved to their sidecars, and closed). Of the raws still on
-/// their way, the picked ones open with their defaults when they land and the others stop. One
+/// their way, the picked ones open when they land, with the settings synced to them or else their
+/// defaults, and the others stop (settings synced to them saved to their sidecars). One
 /// reply for one raw, `{"opened": [...]}` for several. When the shown raw fails, the dialog and
 /// every raw stay; when a background develop fails later, that raw comes back to the filmstrip
 /// with its settings.
@@ -327,9 +365,18 @@ pub(super) fn open_picked(app: &mut PhotocraftApp, params: &CameraRaw, raw: &Raw
     return_on_failure(app, &first, original);
     let mut opened = vec![(raw.document, first)];
     app.raw_shelf.clear();
-    super::coming::finish_coming(app, &picked_coming);
     let mut failed = Vec::new();
     let mut unsaved = Vec::new();
+    // A raw still on its way that isn't opened keeps the settings synced to it, as Done keeps them;
+    // when its sidecar can't be written it opens with them instead, so they aren't lost.
+    let mut opens_coming = picked_coming.clone();
+    for (path, p) in super::coming::synced_coming(app).into_iter().filter(|(path, _)| !picked_coming.contains(path)) {
+        if super::sidecar::store_synced(app, &path, &p) == Stored::Failed {
+            unsaved.push(crate::file_open::display_name(&path));
+            opens_coming.push(path);
+        }
+    }
+    super::coming::finish_coming(app, &opens_coming);
     for (other, p, loaded, opens) in &others {
         if *opens {
             match commit_open_raw(app, p, other, loaded.as_ref()) {
@@ -367,10 +414,10 @@ pub(super) fn open_picked(app: &mut PhotocraftApp, params: &CameraRaw, raw: &Raw
         app.session.set_active(index);
     }
     app.sync_views();
-    if opened.len() == 1 && picked_coming.is_empty() {
+    if opened.len() == 1 && opens_coming.is_empty() {
         return Ok(opened.remove(0).1);
     }
-    Ok(json!({"opened": opened.into_iter().map(|(_, reply)| reply).collect::<Vec<_>>(), "coming": picked_coming.len()}))
+    Ok(json!({"opened": opened.into_iter().map(|(_, reply)| reply).collect::<Vec<_>>(), "coming": opens_coming.len()}))
 }
 
 /// Done: saves each raw's settings to its sidecar, as Camera Raw's Done does, and opens none of
@@ -386,7 +433,11 @@ pub(super) fn done(app: &mut PhotocraftApp, settings: &CameraRaw) -> Value {
         };
         raws.push((held.raw.clone(), p));
     }
-    let stored: Vec<Stored> = raws.iter().map(|(raw, p)| super::sidecar::store_sidecar(app, raw, p)).collect();
+    let mut stored: Vec<Stored> = raws.iter().map(|(raw, p)| super::sidecar::store_sidecar(app, raw, p)).collect();
+    // The raws still on their way that settings were synced to keep them in their sidecars.
+    for (path, p) in super::coming::synced_coming(app) {
+        stored.push(super::sidecar::store_synced(app, &path, &p));
+    }
     let saved: Vec<&String> = stored.iter().filter_map(|s| if let Stored::Written(name) = s { Some(name) } else { None }).collect();
     // A failed write (already in a notice) keeps the dialog and every raw open, so no edit is lost.
     if stored.contains(&Stored::Failed) {

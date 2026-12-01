@@ -574,6 +574,12 @@ pub(crate) fn take_with(app: &mut PhotocraftApp, ctx: &egui::Context) -> Option<
             RawDevelopEvent::Show(index) => filmstrip::show_raw(app, ctx, index).map(|()| Value::Null),
             RawDevelopEvent::SaveSettings => sidecar::save_settings(app),
             RawDevelopEvent::LoadSettings => sidecar::load_settings(app),
+            RawDevelopEvent::Sync { to, settings } => {
+                let synced = filmstrip::sync_settings(app, &to, &settings);
+                app.ui.status = crate::i18n::fmt(tl!("Synced settings to {count} raws"), &[("count", &synced.to_string())]);
+                app.ui.status_error = false;
+                Ok(Value::Null)
+            }
             // The develop is keyed by the settings, so an edit needs no answer here.
             _ => continue,
         };

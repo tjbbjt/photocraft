@@ -74,11 +74,22 @@ pub(super) enum Stored {
 /// Writes `params` to `raw`'s sidecar under [`write_sidecar`]'s rules, whatever the preference
 /// (Done asks for it).
 pub(super) fn store_sidecar(app: &mut PhotocraftApp, raw: &RawOpen, params: &CameraRaw) -> Stored {
+    store_sidecar_at(app, &raw.name, raw.path.as_deref(), raw.crop, params)
+}
+
+/// [`store_sidecar`] for the raw at `path` that hasn't been developed yet (settings synced to it
+/// before it landed): the crop its sidecar holds stays.
+pub(super) fn store_synced(app: &mut PhotocraftApp, path: &str, params: &CameraRaw) -> Stored {
+    let crop = read_sidecar(path).and_then(|(_, report, _)| report.crop);
+    store_sidecar_at(app, &crate::file_open::display_name(path), Some(path), crop, params)
+}
+
+fn store_sidecar_at(app: &mut PhotocraftApp, name: &str, path: Option<&str>, crop: Option<photocraft_io::camera_raw_xmp::Crop>, params: &CameraRaw) -> Stored {
     if app.automation_input || app.session.authorize.is_some() {
-        log::info!("{}: sidecar not written for an automation request", raw.name);
+        log::info!("{name}: sidecar not written for an automation request");
         return Stored::Skipped;
     }
-    let Some(path) = raw.path.as_deref().filter(|p| !is_dng(p)) else { return Stored::Skipped };
+    let Some(path) = path.filter(|p| !is_dng(p)) else { return Stored::Skipped };
     let sidecar = sidecar_path(path);
     let name = crate::file_open::display_name(&sidecar);
     match existing_sidecar_is_ours(&sidecar) {
@@ -91,7 +102,7 @@ pub(super) fn store_sidecar(app: &mut PhotocraftApp, raw: &RawOpen, params: &Cam
         _ => {}
     }
     // The crop it opened with stays in the file, though the dialog has no control for it.
-    let bytes = photocraft_io::camera_raw_xmp::save_with_crop(params, raw.crop).into_bytes();
+    let bytes = photocraft_io::camera_raw_xmp::save_with_crop(params, crop).into_bytes();
     let Some(write) = app.services.write.as_mut() else { return Stored::Skipped };
     if let Err(e) = write(&sidecar, &bytes) {
         crate::notices::error(app, crate::i18n::fmt(tl!("Could not write {name}: {error}"), &[("name", &name), ("error", &e)]));
