@@ -84,6 +84,10 @@ pub fn queue_open_dialog(
         crop: path.and_then(read_sidecar).and_then(|(_, report, _)| report.crop),
     };
     let held = super::filmstrip::HeldRaw::new(app, raw);
+    // Its thumbnail as developed, for the next time this file is opened.
+    if let (Some(img), Some(path)) = (&held.thumb, &held.raw.path) {
+        super::coming::remember_thumb(path, img);
+    }
     app.raw_shelf.push(held);
     if let Some(path) = path {
         super::coming::landed(app, path, document);

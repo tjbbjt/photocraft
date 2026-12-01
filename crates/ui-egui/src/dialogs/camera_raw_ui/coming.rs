@@ -106,13 +106,68 @@ pub(crate) fn expect_raw(app: &mut PhotocraftApp, name: &str, path: &str) {
 #[cfg(not(target_arch = "wasm32"))]
 fn read_preview(path: String, into: Arc<Mutex<Option<egui::ColorImage>>>) {
     let _ = std::thread::Builder::new().name("raw tile preview".into()).spawn(move || {
-        let Ok(bytes) = std::fs::read(&path) else { return };
-        let Some((w, h, rgba)) = photocraft_io::raw::tile_preview(&bytes, PREVIEW_SIDE) else { return };
-        let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-        if let Ok(mut slot) = into.lock() {
+        // The thumbnail the filmstrip showed for this file last time, as developed; else the
+        // camera's own preview inside it.
+        let img = cached_thumb(&path).or_else(|| {
+            let bytes = std::fs::read(&path).ok()?;
+            let (w, h, rgba) = photocraft_io::raw::tile_preview(&bytes, PREVIEW_SIDE)?;
+            Some(egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba))
+        });
+        if let (Some(img), Ok(mut slot)) = (img, into.lock()) {
             *slot = Some(img);
         }
     });
+}
+
+/// Filmstrip thumbnails of developed raws, kept between sessions in a folder beside the scratch
+/// folder (the shared preview cache's files, bounded): opening the same raws again shows each tile
+/// as it was developed at once, not the camera's preview until it is developed again. None
+/// without a scratch disk.
+#[cfg(not(target_arch = "wasm32"))]
+fn thumb_cache() -> Option<&'static craft::preview_cache::disk::DiskCache> {
+    static CACHE: std::sync::OnceLock<Option<craft::preview_cache::disk::DiskCache>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let dir = photocraft_raster::spill::stats().dir?.parent()?.join("raw-thumbs");
+            Some(craft::preview_cache::disk::DiskCache::new(&dir, 256 << 20))
+        })
+        .as_ref()
+}
+
+/// A thumbnail's key: the raw file at `path` as it is on disk (its length and when it changed), so
+/// a changed file is not shown with an old picture.
+#[cfg(not(target_arch = "wasm32"))]
+fn thumb_key(path: &str) -> Option<craft::preview_cache::Hash128> {
+    let meta = std::fs::metadata(path).ok()?;
+    let changed = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some(craft::preview_cache::Hasher128::new().str(&format!("raw thumb|{path}|{}|{changed}", meta.len())).finish())
+}
+
+/// The thumbnail kept for the raw at `path`.
+#[cfg(not(target_arch = "wasm32"))]
+fn cached_thumb(path: &str) -> Option<egui::ColorImage> {
+    let img = thumb_cache()?.get(thumb_key(path)?)?;
+    let bytes: Vec<u8> = img.data.iter().flatten().copied().collect();
+    Some(egui::ColorImage::from_rgba_unmultiplied([img.width, img.height], &bytes))
+}
+
+/// Keeps `img`, the filmstrip's thumbnail of the developed raw at `path`, for the next time it is
+/// opened: written off the UI thread.
+pub(super) fn remember_thumb(path: &str, img: &egui::ColorImage) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let [width, height] = img.size;
+        let data = img.pixels.iter().map(|c| [c.r(), c.g(), c.b(), 255]).collect();
+        let picture = craft::preview_cache::Rgba8 { width, height, data };
+        let path = path.to_string();
+        let _ = std::thread::Builder::new().name("raw thumb keep".into()).spawn(move || {
+            if let (Some(cache), Some(key)) = (thumb_cache(), thumb_key(&path)) {
+                cache.put(key, &picture);
+            }
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (path, img);
 }
 
 #[cfg(target_arch = "wasm32")]
