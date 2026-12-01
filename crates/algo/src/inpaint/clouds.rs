@@ -40,6 +40,14 @@ const FLATTEN_POWER: f32 = 0.35;
 const FLATTEN_RANGE: (f32, f32) = (0.75, 1.2);
 /// Times one cloud may be copied.
 const MAX_USES: u32 = 2;
+/// A cloud the picture's edge cuts along a margin goes on past it as a whole cloud of the picture
+/// laid over the cut ([`caps`]): one about [`CAP_COVER`] times the cut's length along the edge,
+/// its middle [`CAP_INTO`] of its depth into the margin, scaled within [`CAP_SCALE`]; for a cut of
+/// at least [`MIN_CAP_CELLS`] cells.
+const CAP_COVER: f32 = 1.2;
+const CAP_INTO: f32 = 0.3;
+const CAP_SCALE: (f32, f32) = (0.3, 3.0);
+const MIN_CAP_CELLS: usize = 3;
 
 /// One stamp: the cloud's label and its source cells (end exclusive), the destination cells
 /// (origin and size), mirrored or not, its departure from its sky scaled by `light` and moved
@@ -62,6 +70,78 @@ struct Cloud {
     id: u32,
     height: f32,
     uses: u32,
+    /// Its mean brightness (a cut cloud goes on as one about as bright).
+    lum: f32,
+}
+
+/// The reduced picture the clouds are found on: `f` px a cell, `lw` × `lh` cells of mean colour
+/// `small`, all picture (`known`) or all hole (`hole`), how much each is cloud, and the horizon
+/// (a full row per full column) of the `w` × `h` picture of `ch` channels.
+struct Cells<'a> {
+    f: usize,
+    lw: usize,
+    lh: usize,
+    small: &'a [f32],
+    known: &'a [bool],
+    hole: &'a [bool],
+    cloudiness: &'a [f32],
+    top: &'a [i32],
+    dims: (usize, usize, usize),
+}
+
+impl Cells<'_> {
+    /// Cell `c`'s height above the horizon, in full rows (negative below it).
+    fn height(&self, c: usize) -> f32 {
+        let (cx, cy) = (c % self.lw, c / self.lw);
+        let x = (cx * self.f + self.f / 2).min(self.dims.0 - 1);
+        self.top[x] as f32 - (cy * self.f + self.f / 2) as f32
+    }
+
+    /// The mean colour of the clear sky in cells `x0..x1` × `y0..y1`, of the hole's or the picture's.
+    fn mean_sky(&self, (x0, y0, x1, y1): (usize, usize, usize, usize), from_hole: bool) -> Option<[f32; 3]> {
+        let (mut sum, mut n) = ([0.0f32; 3], 0usize);
+        for y in y0..y1.min(self.lh) {
+            for x in x0..x1.min(self.lw) {
+                let c = y * self.lw + x;
+                if (if from_hole { self.hole[c] } else { self.known[c] }) && self.cloudiness[c] < 0.1 {
+                    sum.iter_mut().zip(&self.small[c * 3..c * 3 + 3]).for_each(|(a, v)| *a += v);
+                    n += 1;
+                }
+            }
+        }
+        (n > 0).then(|| sum.map(|v| v / n as f32))
+    }
+
+    /// Where cloud `id` (cells within `b`) is cut by a margin: the way into the margin (one of
+    /// the four), and the cells along the cut (end exclusive). `None` when it isn't cut by the
+    /// hole, or the hole that way is inside the picture (the fill finishes a cloud there).
+    fn cut_side(&self, ids: &[u32], id: u32, b: (usize, usize, usize, usize)) -> Option<((i32, i32), (usize, usize, usize, usize))> {
+        const WAYS: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+        let (lw, lh) = (self.lw as i32, self.lh as i32);
+        let off = |c: usize, (dx, dy): (i32, i32)| -> Option<usize> {
+            let (x, y) = ((c % self.lw) as i32 + dx, (c / self.lw) as i32 + dy);
+            (x >= 0 && y >= 0 && x < lw && y < lh).then(|| (y * lw + x) as usize)
+        };
+        let cells: Vec<usize> = (b.1..b.3).flat_map(|y| (b.0..b.2).map(move |x| y * self.lw + x)).filter(|&c| ids[c] == id).collect();
+        let cut_by = |way| cells.iter().filter(|&&c| off(c, way).is_some_and(|n| !self.known[n])).count();
+        let way = WAYS.into_iter().max_by_key(|&w| cut_by(w)).filter(|&w| cut_by(w) > 0)?;
+        let mut seg = (usize::MAX, usize::MAX, 0usize, 0usize);
+        for &c in cells.iter().filter(|&&c| off(c, way).is_some_and(|n| !self.known[n])) {
+            let (x, y) = (c % self.lw, c / self.lw);
+            seg = (seg.0.min(x), seg.1.min(y), seg.2.max(x + 1), seg.3.max(y + 1));
+        }
+        // Out from the cut's middle: the hole runs to the border (a margin), or meets the picture again.
+        let mut at = ((seg.1 + seg.3) / 2) * self.lw + (seg.0 + seg.2) / 2;
+        let mut in_hole = false;
+        while let Some(n) = off(at, way) {
+            if self.known[n] && in_hole {
+                return None;
+            }
+            in_hole |= !self.known[n];
+            at = n;
+        }
+        in_hole.then_some((way, seg))
+    }
 }
 
 /// Stamps clouds into the filled sky of `img` (`w` × `h` by `ch` channels, RGB first; `px` its
@@ -150,6 +230,10 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
         let (r, g, b) = (m[0] / n, m[1] / n, m[2] / n);
         (r.max(g).max(b) - r.min(g).min(b)) <= MAX_CHROMA * r.max(g).max(b).max(1e-3)
     };
+    let lum = |k: usize| {
+        let m = colour[k];
+        (m[0] + m[1] + m[2]) / (3.0 * m[3].max(1.0))
+    };
     // A cloud lies over its sky as a grey would: its colour is the sky's mixed toward one grey. A
     // pale flare can pass for grey by its mean, but it adds a tint (most often green) that no
     // such mix gives.
@@ -179,18 +263,28 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
         .map(|k| {
             let b = bounds[k];
             let mid = ((b.1 + b.3) / 2) * lw + (b.0 + b.2) / 2;
-            Cloud { bounds: b, id: k as u32, height: height(mid).max(1.0), uses: 0 }
+            Cloud { bounds: b, id: k as u32, height: height(mid).max(1.0), uses: 0, lum: lum(k) }
         })
         .collect();
     if clouds.is_empty() {
         return stamped;
     }
+    let mut rng = Rng::new(seed ^ 0xC10D_5EED);
+    let cells = Cells { f, lw, lh, small: &small, known: &known, hole: &hole, cloudiness: &cloudiness, top: &top, dims: (w, h, ch) };
+    // Clouds the picture's edge cuts along a margin go on past it first.
+    let cut_clouds: Vec<(u32, (usize, usize, usize, usize), f32)> =
+        (0..sizes.len()).filter(|&k| cut[k] && sizes[k] >= MIN_CELLS && grey(k) && mixed(k)).map(|k| (k as u32, bounds[k], lum(k))).collect();
+    let capped = caps(img, px, &cells, (&split, &ids), &cut_clouds, &mut clouds, &mut rng);
     // Where stamps may go: filled sky clear of the horizon and well away from the picture (near
     // it, cut clouds go on and the fill follows the picture). What the fill put there is drawn
     // over: it was often cloud-like mush, and leaving room only where the fill was clear sky
     // left none.
     let near_picture = super::levels::dilate_mask(&hole.iter().map(|o| !o).collect::<Vec<_>>(), lw, lh, (edge.div_ceil(f)).max(AWAY));
     let mut free: Vec<bool> = (0..lw * lh).map(|c| hole[c] && !near_picture[c] && height(c) > clear).collect();
+    for &(dx0, dy0, cw, chh) in &capped {
+        take(&mut free, (dx0, dy0, cw, chh), lw, lh);
+        stamped.push([dx0 * f, dy0 * f, ((dx0 + cw) * f).min(w), ((dy0 + chh) * f).min(h)]);
+    }
     let room: Vec<usize> = (0..lw * lh).filter(|&c| free[c]).collect();
     if room.is_empty() {
         return stamped;
@@ -200,7 +294,6 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
     let mut wanted = share * room.len() as f32;
     let mean_cells = clouds.iter().map(|c| sizes[c.id as usize] as f32).sum::<f32>() / clouds.len() as f32;
     let tries = TRIES * ((wanted / mean_cells.max(1.0)).ceil().max(0.0) as usize + 1);
-    let mut rng = Rng::new(seed ^ 0xC10D_5EED);
     let unit = |rng: &mut Rng| (rng.next() >> 11) as f32 / (1u64 << 53) as f32;
     let mut last = NONE;
     for _ in 0..tries {
@@ -254,18 +347,72 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
         let (Some(from_sky), Some(to_sky)) = (mean_sky(sx0, sy0, sx1, sy1, false), mean_sky(dx0, dy0, dx0 + cw, dy0 + chh, true)) else { continue };
         let one = Stamp { id: cloud.id, src: (sx0, sy0, sx1, sy1), dst: (dx0, dy0, cw, chh), mirror, light, skies: (from_sky, to_sky) };
         draw(img, px, (w, h, ch), f, (&split, &ids), &one);
-        // Taken, with a margin before the next.
-        for y in dy0.saturating_sub(MARGIN)..(dy0 + chh + MARGIN).min(lh) {
-            for x in dx0.saturating_sub(MARGIN)..(dx0 + cw + MARGIN).min(lw) {
-                free[y * lw + x] = false;
-            }
-        }
+        take(&mut free, (dx0, dy0, cw, chh), lw, lh);
         clouds[k].uses += 1;
         last = cloud.id;
         wanted -= sizes[cloud.id as usize] as f32 * scale * scale;
         stamped.push([dx0 * f, dy0 * f, ((dx0 + cw) * f).min(w), ((dy0 + chh) * f).min(h)]);
     }
     stamped
+}
+
+/// Marks cells `dx0..dx0 + cw` × `dy0..dy0 + chh` taken in `free` (`lw` × `lh`), with a margin
+/// before the next stamp.
+fn take(free: &mut [bool], (dx0, dy0, cw, chh): (usize, usize, usize, usize), lw: usize, lh: usize) {
+    for y in dy0.saturating_sub(MARGIN)..(dy0 + chh + MARGIN).min(lh) {
+        for x in dx0.saturating_sub(MARGIN)..(dx0 + cw + MARGIN).min(lw) {
+            free[y * lw + x] = false;
+        }
+    }
+}
+
+/// Lays a whole cloud of the picture (from `library`) over each cloud of `cut` (label, cells, mean
+/// brightness) that the picture's edge cuts along a margin, so it goes on past the edge with an
+/// outline of its own (a mirror image of the cut cloud read as one). The cloud is one about as
+/// high and as bright, sized to the cut and set mostly in the margin; only hole pixels are drawn.
+/// Returns where each went (cells: origin and size).
+fn caps(
+    img: &mut [f32],
+    px: &[Px],
+    cells: &Cells,
+    (split, ids): (&Split, &[u32]),
+    cut: &[(u32, (usize, usize, usize, usize), f32)],
+    library: &mut [Cloud],
+    rng: &mut Rng,
+) -> Vec<(usize, usize, usize, usize)> {
+    let (lw, lh) = (cells.lw, cells.lh);
+    let mut placed = Vec::new();
+    for &(id, b, lum) in cut {
+        let Some((way, seg)) = cells.cut_side(ids, id, b) else { continue };
+        let along = if way.0 != 0 { seg.3 - seg.1 } else { seg.2 - seg.0 };
+        if along < MIN_CAP_CELLS {
+            continue;
+        }
+        let (mx, my) = ((seg.0 + seg.2) / 2, (seg.1 + seg.3) / 2);
+        let here = cells.height(my * lw + mx).max(1.0);
+        let fit = |c: &Cloud| (c.height / here).ln().abs() + 4.0 * (c.lum - lum).abs();
+        let Some(k) = (0..library.len()).filter(|&k| library[k].uses <= MAX_USES).min_by(|&a, &b| fit(&library[a]).total_cmp(&fit(&library[b]))) else { break };
+        let cloud = library[k];
+        let (b0, b1, b2, b3) = cloud.bounds;
+        let src = (b0.saturating_sub(MARGIN), b1.saturating_sub(MARGIN), (b2 + MARGIN).min(lw), (b3 + MARGIN).min(lh));
+        let extent = (if way.0 != 0 { b3 - b1 } else { b2 - b0 }).max(1);
+        let scale = (along as f32 * CAP_COVER / extent as f32).clamp(CAP_SCALE.0, CAP_SCALE.1);
+        let (cw, chh) = (((src.2 - src.0) as f32 * scale).round() as usize, ((src.3 - src.1) as f32 * scale).round() as usize);
+        if cw < 2 || chh < 2 || cw > lw || chh > lh {
+            continue;
+        }
+        // The cut's middle moved into the margin by part of the cloud's depth that way.
+        let depth = (if way.0 != 0 { cw } else { chh }) as f32;
+        let (cx, cy) = (mx as f32 + way.0 as f32 * CAP_INTO * depth, my as f32 + way.1 as f32 * CAP_INTO * depth);
+        let dx0 = (cx - cw as f32 / 2.0).round().clamp(0.0, (lw - cw) as f32) as usize;
+        let dy0 = (cy - chh as f32 / 2.0).round().clamp(0.0, (lh - chh) as f32) as usize;
+        let (Some(from_sky), Some(to_sky)) = (cells.mean_sky(src, false), cells.mean_sky((dx0, dy0, dx0 + cw, dy0 + chh), true)) else { continue };
+        let one = Stamp { id: cloud.id, src, dst: (dx0, dy0, cw, chh), mirror: rng.next() & 1 == 1, light: 1.0, skies: (from_sky, to_sky) };
+        draw(img, px, cells.dims, cells.f, (split, ids), &one);
+        library[k].uses += 1;
+        placed.push((dx0, dy0, cw, chh));
+    }
+    placed
 }
 
 /// A cloud's height scaled on top of its size when it moves to `ratio` times its height above the

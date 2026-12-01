@@ -1237,11 +1237,10 @@ fn a_pale_green_flare_is_not_stamped_as_a_cloud() {
     assert!(super::clouds::stamp(&mut img, &px, (w, h, 3), |_| 200, 8, 7).is_empty());
 }
 
-/// A panorama's margin beside a cut cloud, filled a little lighter than the picture's sky: the
-/// margin takes the picture's tone at the edge and the cut cloud goes on past it; farther out,
-/// the fill and the picture stay as they were.
+/// A panorama's margin, filled a little lighter than the picture's sky: it takes the picture's
+/// tone at the edge; farther out, the fill and the picture stay as they were.
 #[test]
-fn a_margin_takes_the_pictures_tone_and_its_cut_cloud_goes_on() {
+fn a_margin_takes_the_pictures_tone_at_the_edge() {
     let (w, h, edge) = (300usize, 160usize, 150usize);
     let sky = |y: usize| [0.2 + 0.1 * y as f32 / h as f32, 0.28 + 0.1 * y as f32 / h as f32, 0.5];
     let blob = |x: usize, y: usize, (cx, cy, r): (f32, f32, f32)| {
@@ -1267,7 +1266,6 @@ fn a_margin_takes_the_pictures_tone_and_its_cut_cloud_goes_on() {
     let at = |v: &[f32], x: usize, y: usize| v[(y * w + x) * 3];
     let step = |v: &[f32]| (at(v, edge - 2, 120) - at(v, edge + 3, 120)).abs();
     assert!(step(&img) < step(&before) / 2.0, "the step of light at the edge: {} then {}", step(&before), step(&img));
-    assert!(at(&img, edge - 6, 50) > at(&before, edge - 6, 50) + 0.1, "the cut cloud goes on past the edge");
     assert!((at(&img, 5, 120) - at(&before, 5, 120)).abs() < 1e-4, "far out, the fill stays");
     assert!((edge..w).all(|x| (0..h).all(|y| at(&img, x, y) == at(&before, x, y))), "the picture stays");
 }
@@ -1288,4 +1286,30 @@ fn a_lens_flare_is_never_a_source() {
     let target = (10, 5);
     assert!(!rule.allows(target, (300, 190), w), "the flare is not copied");
     assert!(rule.allows(target, (400, 128), w), "clear sky is");
+}
+
+/// A cloud the picture's edge cuts along a margin goes on past the edge (a whole cloud of the
+/// picture laid over the cut), where clear sky met it before; a margin away from it gets none.
+#[test]
+fn a_cloud_cut_by_a_margin_goes_on_past_the_edge() {
+    let (w, h, edge) = (420usize, 220usize, 160usize);
+    let blob = |x: usize, y: usize, (cx, cy, r): (f32, f32, f32)| {
+        (1.0 - ((x as f32 - cx).powi(2) / (1.6 * r).powi(2) + (y as f32 - cy).powi(2) / r.powi(2)).sqrt()).clamp(0.0, 1.0)
+    };
+    let clouds = [(edge as f32, 110.0, 16.0), (300.0, 160.0, 12.0), (380.0, 120.0, 10.0), (260.0, 70.0, 10.0)];
+    let px: Vec<Px> = (0..w * h).map(|i| if i % w < edge { Px::Hole } else { Px::Source }).collect();
+    let mut img = vec![0.0f32; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let t = y as f32 / h as f32;
+            let sky = [0.2 + 0.1 * t, 0.28 + 0.1 * t, 0.5];
+            let a = if x < edge { 0.0 } else { (clouds.iter().map(|&c| blob(x, y, c)).fold(0.0, f32::max) * 3.0).min(1.0) };
+            img[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&[0, 1, 2].map(|k| sky[k] + (0.88 - sky[k]) * a));
+        }
+    }
+    let before = img.clone();
+    super::clouds::stamp(&mut img, &px, (w, h, 3), |_| 200, 8, 7);
+    let at = |v: &[f32], x: usize, y: usize| v[(y * w + x) * 3];
+    assert!(at(&img, edge - 6, 110) > at(&before, edge - 6, 110) + 0.1, "the cut cloud goes on past the edge");
+    assert!((edge..w).all(|x| (0..h).all(|y| at(&img, x, y) == at(&before, x, y))), "the picture stays");
 }

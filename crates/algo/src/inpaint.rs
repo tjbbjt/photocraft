@@ -637,7 +637,7 @@ fn complete_cow<'a>(
         .map(|c| {
             let mut v = c.img;
             put_back(&mut v);
-            // With the picture's own edge back: cut clouds go on past it and the sky takes its tone.
+            // With the picture's own edge back: the filled sky takes its tone.
             if let Some(top) = &sky_top {
                 let (_, band, _) = relight_params(r, w, h);
                 let changed = sky_edges::finish(&mut v, px, (w, h, ch), top, (band / 16).max(r));
