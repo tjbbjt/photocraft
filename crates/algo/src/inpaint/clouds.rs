@@ -49,14 +49,28 @@ const CAP_INTO: f32 = 0.3;
 const CAP_SCALE: (f32, f32) = (0.3, 3.0);
 const MIN_CAP_CELLS: usize = 3;
 
+/// Cells of the reduced picture: x0, y0, x1, y1 (end exclusive), or an origin and a size.
+type CellRect = (usize, usize, usize, usize);
+
+/// One of the four ways along the grid: (dx, dy).
+type Way = (i32, i32);
+
+/// A cloud the picture's edge cuts: its label, its cells and its mean brightness.
+#[derive(Clone, Copy)]
+struct CutCloud {
+    id: u32,
+    cells: CellRect,
+    lum: f32,
+}
+
 /// One stamp: the cloud's label and its source cells (end exclusive), the destination cells
 /// (origin and size), mirrored or not, its departure from its sky scaled by `light` and moved
 /// from the sky around it (`skies.0`) to the sky where it lands (`skies.1`).
 #[derive(Clone, Copy)]
 struct Stamp {
     id: u32,
-    src: (usize, usize, usize, usize),
-    dst: (usize, usize, usize, usize),
+    src: CellRect,
+    dst: CellRect,
     mirror: bool,
     light: f32,
     skies: ([f32; 3], [f32; 3]),
@@ -66,7 +80,7 @@ struct Stamp {
 /// above the horizon (rows of the full picture, from its middle).
 #[derive(Clone, Copy)]
 struct Cloud {
-    bounds: (usize, usize, usize, usize),
+    bounds: CellRect,
     id: u32,
     height: f32,
     uses: u32,
@@ -98,7 +112,7 @@ impl Cells<'_> {
     }
 
     /// The mean colour of the clear sky in cells `x0..x1` × `y0..y1`, of the hole's or the picture's.
-    fn mean_sky(&self, (x0, y0, x1, y1): (usize, usize, usize, usize), from_hole: bool) -> Option<[f32; 3]> {
+    fn mean_sky(&self, (x0, y0, x1, y1): CellRect, from_hole: bool) -> Option<[f32; 3]> {
         let (mut sum, mut n) = ([0.0f32; 3], 0usize);
         for y in y0..y1.min(self.lh) {
             for x in x0..x1.min(self.lw) {
@@ -115,10 +129,10 @@ impl Cells<'_> {
     /// Where cloud `id` (cells within `b`) is cut by a margin: the way into the margin (one of
     /// the four), and the cells along the cut (end exclusive). `None` when it isn't cut by the
     /// hole, or the hole that way is inside the picture (the fill finishes a cloud there).
-    fn cut_side(&self, ids: &[u32], id: u32, b: (usize, usize, usize, usize)) -> Option<((i32, i32), (usize, usize, usize, usize))> {
-        const WAYS: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+    fn cut_side(&self, ids: &[u32], id: u32, b: CellRect) -> Option<(Way, CellRect)> {
+        const WAYS: [Way; 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
         let (lw, lh) = (self.lw as i32, self.lh as i32);
-        let off = |c: usize, (dx, dy): (i32, i32)| -> Option<usize> {
+        let off = |c: usize, (dx, dy): Way| -> Option<usize> {
             let (x, y) = ((c % self.lw) as i32 + dx, (c / self.lw) as i32 + dy);
             (x >= 0 && y >= 0 && x < lw && y < lh).then(|| (y * lw + x) as usize)
         };
@@ -272,8 +286,10 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
     let mut rng = Rng::new(seed ^ 0xC10D_5EED);
     let cells = Cells { f, lw, lh, small: &small, known: &known, hole: &hole, cloudiness: &cloudiness, top: &top, dims: (w, h, ch) };
     // Clouds the picture's edge cuts along a margin go on past it first.
-    let cut_clouds: Vec<(u32, (usize, usize, usize, usize), f32)> =
-        (0..sizes.len()).filter(|&k| cut[k] && sizes[k] >= MIN_CELLS && grey(k) && mixed(k)).map(|k| (k as u32, bounds[k], lum(k))).collect();
+    let cut_clouds: Vec<CutCloud> = (0..sizes.len())
+        .filter(|&k| cut[k] && sizes[k] >= MIN_CELLS && grey(k) && mixed(k))
+        .map(|k| CutCloud { id: k as u32, cells: bounds[k], lum: lum(k) })
+        .collect();
     let capped = caps(img, px, &cells, (&split, &ids), &cut_clouds, &mut clouds, &mut rng);
     // Where stamps may go: filled sky clear of the horizon and well away from the picture (near
     // it, cut clouds go on and the fill follows the picture). What the fill put there is drawn
@@ -358,7 +374,7 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
 
 /// Marks cells `dx0..dx0 + cw` × `dy0..dy0 + chh` taken in `free` (`lw` × `lh`), with a margin
 /// before the next stamp.
-fn take(free: &mut [bool], (dx0, dy0, cw, chh): (usize, usize, usize, usize), lw: usize, lh: usize) {
+fn take(free: &mut [bool], (dx0, dy0, cw, chh): CellRect, lw: usize, lh: usize) {
     for y in dy0.saturating_sub(MARGIN)..(dy0 + chh + MARGIN).min(lh) {
         for x in dx0.saturating_sub(MARGIN)..(dx0 + cw + MARGIN).min(lw) {
             free[y * lw + x] = false;
@@ -371,18 +387,10 @@ fn take(free: &mut [bool], (dx0, dy0, cw, chh): (usize, usize, usize, usize), lw
 /// outline of its own (a mirror image of the cut cloud read as one). The cloud is one about as
 /// high and as bright, sized to the cut and set mostly in the margin; only hole pixels are drawn.
 /// Returns where each went (cells: origin and size).
-fn caps(
-    img: &mut [f32],
-    px: &[Px],
-    cells: &Cells,
-    (split, ids): (&Split, &[u32]),
-    cut: &[(u32, (usize, usize, usize, usize), f32)],
-    library: &mut [Cloud],
-    rng: &mut Rng,
-) -> Vec<(usize, usize, usize, usize)> {
+fn caps(img: &mut [f32], px: &[Px], cells: &Cells, (split, ids): (&Split, &[u32]), cut: &[CutCloud], library: &mut [Cloud], rng: &mut Rng) -> Vec<CellRect> {
     let (lw, lh) = (cells.lw, cells.lh);
     let mut placed = Vec::new();
-    for &(id, b, lum) in cut {
+    for &CutCloud { id, cells: b, lum } in cut {
         let Some((way, seg)) = cells.cut_side(ids, id, b) else { continue };
         let along = if way.0 != 0 { seg.3 - seg.1 } else { seg.2 - seg.0 };
         if along < MIN_CAP_CELLS {

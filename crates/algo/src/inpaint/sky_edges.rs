@@ -231,7 +231,7 @@ fn smooth(t: f32) -> f32 {
 fn nearest(at: impl Fn(usize) -> Px, n: usize, reach: usize, sky: impl Fn(usize) -> bool, out: &mut [i16]) {
     out.fill(0);
     let mut last: Option<usize> = None;
-    for k in 0..n {
+    for (k, o) in out.iter_mut().enumerate().take(n) {
         let p = at(k);
         if is_picture(p) {
             last = sky(k).then_some(k);
@@ -240,11 +240,11 @@ fn nearest(at: impl Fn(usize) -> Px, n: usize, reach: usize, sky: impl Fn(usize)
             && let Some(l) = last
             && k - l <= reach
         {
-            out[k] = -((k - l) as i16);
+            *o = -((k - l) as i16);
         }
     }
     last = None;
-    for k in (0..n).rev() {
+    for (k, o) in out.iter_mut().enumerate().take(n).rev() {
         let p = at(k);
         if is_picture(p) {
             last = sky(k).then_some(k);
@@ -252,9 +252,9 @@ fn nearest(at: impl Fn(usize) -> Px, n: usize, reach: usize, sky: impl Fn(usize)
             && sky(k)
             && let Some(l) = last
             && l - k <= reach
-            && (out[k] == 0 || (l - k) < usize::from(out[k].unsigned_abs()))
+            && (*o == 0 || (l - k) < usize::from(o.unsigned_abs()))
         {
-            out[k] = (l - k) as i16;
+            *o = (l - k) as i16;
         }
     }
 }
