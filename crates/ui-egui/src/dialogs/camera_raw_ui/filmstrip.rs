@@ -181,7 +181,7 @@ pub(super) fn show_raw(app: &mut PhotocraftApp, ctx: &egui::Context, to: usize) 
     }
     if let Some(held) = app.raw_shelf.get(to)
         && let Some(index) = super::open::document_index(app, held.raw.document)
-        && !super::convert::proxy_ready(app, index)
+        && !super::convert::proxy_ready(app, index, super::convert::PROXY_PATIENCE)
     {
         // Its proxy is still being made (seconds for a large raw): its camera preview stands in
         // and the raw shows once the proxy is made (`show_waiting`), instead of the window
@@ -190,17 +190,26 @@ pub(super) fn show_raw(app: &mut PhotocraftApp, ctx: &egui::Context, to: usize) 
         super::coming::wait_for(app, document, &name, path.as_deref());
         return Ok(());
     }
+    let started = std::time::Instant::now();
     keep_settings(app);
+    let settings_ms = started.elapsed().as_millis();
     // The raw being left keeps its decode for when it is shown again: taken from the kept ones when it
     // was shown, it would otherwise be decoded anew each time (seconds for a large raw).
     if let Some(decode) = app.raw.as_ref().and_then(|s| s.raw_open.as_ref()).and_then(|r| r.decoded.clone()) {
         photocraft_io::raw::keep_decode(decode);
     }
     sync_pictures(app, ctx);
+    let before_ms = started.elapsed().as_millis();
     // On success this shows the raw in the workspace. On failure the workspace stays on the raw being left, and
     // the other keeps its place in the filmstrip.
     let active = app.session.active_index();
     let shown = open_held(app, ctx, to);
+    log::info!(
+        "RAW Develop: switched to raw {} in {} ms (its settings kept in {settings_ms} ms, pictures in {} ms)",
+        to + 1,
+        started.elapsed().as_millis(),
+        before_ms - settings_ms
+    );
     if shown.is_err()
         && let Some(i) = active
     {
@@ -218,7 +227,9 @@ pub(super) fn show_waiting(app: &mut PhotocraftApp, ctx: &egui::Context) -> Resu
         app.raw_coming.waiting = None;
         return Ok(());
     };
-    if !super::convert::proxy_ready(app, index) {
+    // Only looked at, never waited for: this runs every frame, and a wait here held up each one
+    // (clicks in the filmstrip went unseen).
+    if !super::convert::proxy_ready(app, index, std::time::Duration::ZERO) {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
         return Ok(());
     }

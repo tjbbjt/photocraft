@@ -328,6 +328,13 @@ pub fn take_kept_decode(bytes: &[u8]) -> Option<Arc<RawDecode>> {
     Some(kept.remove(at))
 }
 
+/// The kept decode of the raw file `bytes`, left kept for the dialog: a look ahead (for its curve)
+/// that took it out dropped it, and showing the raw then decoded it again.
+pub fn kept_decode(bytes: &[u8]) -> Option<Arc<RawDecode>> {
+    let want = Fingerprint::of(bytes);
+    kept().iter().find(|d| d.fingerprint == want).cloned()
+}
+
 /// Keeps `decode` again for a later [`take_kept_decode`]: a raw the open-time dialog showed and
 /// left, so showing it again reads its file but does not decode it (seconds for a large raw). The
 /// oldest go first past [`kept_budget`], as with the opens' own.
@@ -531,6 +538,8 @@ fn import_raw_with_inner(name: &str, bytes: &[u8], opts: &DevelopOptions, keep: 
                 let decode = Arc::new(RawDecode::from_parts(bytes, sensor, look));
                 let budget = kept_budget();
                 let mut kept = kept();
+                // One a look ahead made of the same file gives way to this one (it carries the fitted look).
+                kept.retain(|d| d.fingerprint != decode.fingerprint);
                 kept.push(decode);
                 while kept.len() > KEPT_MIN && (kept.len() > KEPT_MAX || kept.iter().map(|d| d.memory()).sum::<u64>() > budget) {
                     kept.remove(0);

@@ -274,8 +274,9 @@ static SHOWN_WITHOUT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(N
 
 /// Decodes the raws at `paths` in the background, one at a time, for their curves ([`known_curve`]), so showing one
 /// of them next needs no decode on the UI thread. The latest call's list replaces an earlier one still waiting; a
-/// raw whose curve is known is passed over, and these stop while memory runs short ([`AHEAD_MIN_FREE`]). The
-/// decodes themselves are dropped: Open decodes again in its own background job.
+/// raw whose curve is known is passed over, and these stop while memory runs short ([`AHEAD_MIN_FREE`]). A decode
+/// made here is kept ([`photocraft_io::raw::keep_decode`], within its memory budget) so showing or opening the raw
+/// takes it instead of decoding the file again; an open's kept decode is only looked at, never taken.
 pub(super) fn decode_ahead(paths: Vec<String>) {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -314,16 +315,14 @@ fn start_ahead() {
             if known_curve(&next).is_none() {
                 let started = std::time::Instant::now();
                 if let Ok(bytes) = std::fs::read(&next) {
-                    let kept = photocraft_io::raw::take_kept_decode(&bytes);
-                    let how = if kept.is_some() {
-                        "kept"
-                    } else if soon {
-                        "decoded for the raw shown"
-                    } else {
-                        "decoded ahead"
-                    };
-                    if let Some(decode) = kept.or_else(|| photocraft_io::raw::RawDecode::new(&bytes).ok().map(std::sync::Arc::new)) {
+                    if let Some(kept) = photocraft_io::raw::kept_decode(&bytes) {
+                        remember_curve(&next, kept.tone_curve());
+                        log::info!("RAW Develop: {next} kept in {} ms", started.elapsed().as_millis());
+                    } else if let Ok(decode) = photocraft_io::raw::RawDecode::new(&bytes) {
+                        let decode = std::sync::Arc::new(decode);
                         remember_curve(&next, decode.tone_curve());
+                        photocraft_io::raw::keep_decode(decode);
+                        let how = if soon { "decoded for the raw shown" } else { "decoded ahead" };
                         log::info!("RAW Develop: {next} {how} in {} ms", started.elapsed().as_millis());
                     }
                 }

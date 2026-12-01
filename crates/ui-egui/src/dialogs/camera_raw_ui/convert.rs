@@ -171,9 +171,10 @@ pub(super) fn prefetch_document_proxy(app: &PhotocraftApp, index: usize) {
 }
 
 /// Whether showing the raw of document `index` can take its proxy at once: it is made, or is made
-/// within [`PROXY_PATIENCE`] (a small raw's), or none is being made ahead (wasm, or the thread
-/// could not start: showing makes it). Starts making it when it isn't being made.
-pub(super) fn proxy_ready(app: &PhotocraftApp, index: usize) -> bool {
+/// within `patience` (a small raw's, for a pick: [`PROXY_PATIENCE`]), or none is being made ahead
+/// (wasm, or the thread could not start: showing makes it). Starts making it when it isn't being
+/// made.
+pub(super) fn proxy_ready(app: &PhotocraftApp, index: usize, patience: std::time::Duration) -> bool {
     let Some(st) = app.session.documents().get(index) else { return true };
     let Some(surf) = st.doc.layers.iter().find_map(|l| l.surface()) else { return true };
     let Ok((area, w, h)) = preview_area(st.doc.bounds(), surf) else { return true };
@@ -182,7 +183,7 @@ pub(super) fn proxy_ready(app: &PhotocraftApp, index: usize) -> bool {
         return true;
     }
     prefetch_proxy(surf, area, w, h);
-    let deadline = std::time::Instant::now() + PROXY_PATIENCE;
+    let deadline = std::time::Instant::now() + patience;
     let mut cache = proxies();
     loop {
         if cache.ready.iter().any(|(k, _)| *k == key) || !cache.building.contains(&key) {
@@ -197,7 +198,7 @@ pub(super) fn proxy_ready(app: &PhotocraftApp, index: usize) -> bool {
 }
 
 /// How long a pick waits for a proxy being made before the raw's camera preview stands in.
-const PROXY_PATIENCE: std::time::Duration = std::time::Duration::from_millis(150);
+pub(super) const PROXY_PATIENCE: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// The proxy made ahead for `key`: waits for one being made (it is the same work, already under
 /// way), `None` when there is none.
