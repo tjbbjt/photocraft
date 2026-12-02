@@ -70,8 +70,8 @@ craft-tiff = { git = "https://github.com/tjbbjt/craft-libs", rev = "2023aba73361
 # Camera-field EXIF reader/writer, shared prerequisite craft-libs#1563.
 craft-metadata = { git = "https://github.com/tjbbjt/craft-libs", rev = "2023aba7336184beaf679729ec186f9f6ee93ec6" }
 craft-crs = { git = "https://github.com/tjbbjt/craft-libs", rev = "2023aba7336184beaf679729ec186f9f6ee93ec6" }
-craft-develop = { git = "https://github.com/tjbbjt/craft-libs", rev = "249a41bd9306a1b34330ac94e596a1a8b881378a" }
-craft-develop-model = { git = "https://github.com/tjbbjt/craft-libs", rev = "249a41bd9306a1b34330ac94e596a1a8b881378a" }
+craft-develop = { git = "https://github.com/tjbbjt/craft-libs", rev = "2023aba7336184beaf679729ec186f9f6ee93ec6" }
+craft-develop-model = { git = "https://github.com/tjbbjt/craft-libs", rev = "2023aba7336184beaf679729ec186f9f6ee93ec6" }
 # Interface translations: lookup, fallback, CLDR plurals and language names over the craft-i18n
 # catalogs that `crates/ui-egui/build.rs` embeds from `CRAFT_I18N_DIR` (storytold/craft-i18n, at
 # the commit in `craft-i18n.rev`). Already in the tree through craft.
