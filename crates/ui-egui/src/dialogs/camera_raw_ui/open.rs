@@ -567,9 +567,12 @@ fn finish_open_raw(
     if !applied.is_empty() {
         result["defaults"] = json!(applied);
     }
-    if !rest.is_identity() {
+    // The crop, Straighten and turns are commands after the develop, not part of the Camera Raw step.
+    let mut develop = rest.clone();
+    (develop.crop, develop.straighten, develop.quarter_turns) = (craft::imaging::raw::FULL_CROP, 0.0, 0);
+    if !develop.is_identity() {
         let layer = app.session.active().and_then(|st| st.active_layer).ok_or("no layer to develop")?;
-        let mut p = non_defaults(&rest);
+        let mut p = non_defaults(&develop);
         p["layer"] = json!(layer.0);
         let r = app.run("filter.cameraRaw", p)?;
         if r.get("pending").and_then(Value::as_bool) == Some(true)
@@ -583,8 +586,11 @@ fn finish_open_raw(
         }
         result["filter"] = r;
     }
-    // The Camera Raw step has landed: a failed conversion is reported, and the open still
+    // The Camera Raw step has landed: a failed crop or conversion is reported, and the open still
     // completes (a second Open would apply the step twice).
+    if let Err(e) = super::convert::apply_geometry(app, index, &rest) {
+        crate::notices::error(app, format!("{}: {e}", raw.name));
+    }
     if let Err(e) = apply_raw_conversions(app, index, d) {
         crate::notices::error(app, format!("{}: {e}", raw.name));
     }
@@ -682,6 +688,9 @@ pub fn on_redevelop_event(app: &mut PhotocraftApp, e: &photocraft_engine::jobs::
         // the document still opens in the workflow's colour space and depth.
         if let Some(index) = e.document.and_then(|id| document_index(app, id)) {
             let active = app.session.active_index();
+            if let Err(err) = super::convert::apply_geometry(app, index, &pending.params) {
+                crate::notices::error(app, format!("{}: {err}", pending.raw.name));
+            }
             if let Err(err) = apply_raw_conversions(app, index, &pending.defaults) {
                 crate::notices::error(app, format!("{}: {err}", pending.raw.name));
             }

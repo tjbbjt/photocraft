@@ -971,6 +971,23 @@ fn point_color_changes_the_preview() {
     assert!(processed(&app).iter().zip(&before).any(|(a, b)| (a[0] - b[0]).abs() > 0.01), "the colours near it are lighter");
 }
 
+/// The crop and the turns set in RAW Develop shape the document the raw opens as: half its width kept, then a quarter
+/// turn, makes it as wide as it was tall and half as tall as it was wide.
+#[test]
+fn a_raw_opens_cropped_and_turned() {
+    let (mut app, dng) = raw_app();
+    let ctx = app.ctx().clone();
+    app.open_bytes("IMG_0021.dng", &dng).unwrap();
+    let raw = take_queued(&mut app).unwrap();
+    open_raw(&mut app, &ctx, raw).unwrap();
+    let before = app.session.active().unwrap().doc.size;
+    menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"crop": [0.0, 0.0, 0.5, 1.0], "quarterTurns": 1}}})).unwrap().unwrap();
+    menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"commit": true}})).unwrap().unwrap();
+    let after = app.session.active().unwrap().doc.size;
+    assert_eq!(after.width, before.height, "turned: {before:?} → {after:?}");
+    assert!(after.height.abs_diff(before.width / 2) <= 1, "half the width kept: {before:?} → {after:?}");
+}
+
 #[test]
 fn auto_sets_the_light_sliders_from_the_image() {
     let (mut app, dng) = raw_app();

@@ -276,6 +276,9 @@ pub fn load(params: &mut CameraRaw, bytes: &[u8]) -> Result<LoadReport, String> 
         next.point_colors = points;
         report.applied += 1;
     }
+    if std::str::from_utf8(bytes).is_ok_and(|text| read_geometry(text, &mut next)) {
+        report.applied += 1;
+    }
     match settings.crop() {
         CropState::None => {}
         CropState::Crop(c) => {
@@ -378,8 +381,10 @@ pub fn save_kept(params: &CameraRaw, crop: Option<Crop>, keeps: &Keeps) -> Strin
     }
     let points = point_colors_text(&params.point_colors);
     let snapshots = snapshots_text(&keeps.snapshots);
-    if points.is_some() || snapshots.is_some() {
+    let geometry = geometry_text(params);
+    if points.is_some() || snapshots.is_some() || !geometry.is_empty() {
         attributes.push_str(&format!("\n    xmlns:pcrd=\"{PC_NS}\""));
+        attributes.push_str(&geometry);
         if let Some(points) = points {
             attributes.push_str(&format!("\n   pcrd:PointColors=\"{points}\""));
         }
@@ -388,6 +393,44 @@ pub fn save_kept(params: &CameraRaw, crop: Option<Crop>, keeps: &Keeps) -> Strin
         }
     }
     if attributes.is_empty() { text } else { after_crs_namespace(text, &attributes) }
+}
+
+/// RAW Develop's crop, Straighten and quarter turns as `pcrd:` attributes (none at rest): the crop as left, top,
+/// right and bottom fractions of the straightened frame.
+fn geometry_text(p: &CameraRaw) -> String {
+    let mut out = String::new();
+    if p.crop != craft::imaging::raw::FULL_CROP {
+        let [l, t, r, b] = p.crop;
+        out.push_str(&format!("\n   pcrd:Crop=\"{l:.5} {t:.5} {r:.5} {b:.5}\""));
+    }
+    if p.straighten != 0.0 {
+        out.push_str(&format!("\n   pcrd:Straighten=\"{:.2}\"", p.straighten));
+    }
+    if p.quarter_turns % 4 != 0 {
+        out.push_str(&format!("\n   pcrd:QuarterTurns=\"{}\"", p.quarter_turns % 4));
+    }
+    out
+}
+
+/// Reads [`geometry_text`]'s attributes into `p`, each held to its range; true when any was there.
+fn read_geometry(text: &str, p: &mut CameraRaw) -> bool {
+    let mut found = false;
+    if let Some(crop) = attribute_or_element(text, "pcrd:Crop") {
+        let n: Vec<f32> = crop.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+        if let Ok(crop) = <[f32; 4]>::try_from(n.as_slice()) {
+            p.crop = craft::imaging::raw::crop_inside(crop, 0.0, [1.0, 1.0]);
+            found = true;
+        }
+    }
+    if let Some(angle) = attribute_or_element(text, "pcrd:Straighten").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()) {
+        p.straighten = angle.clamp(-craft::imaging::raw::MAX_STRAIGHTEN, craft::imaging::raw::MAX_STRAIGHTEN);
+        found = true;
+    }
+    if let Some(turns) = attribute_or_element(text, "pcrd:QuarterTurns").and_then(|v| v.trim().parse::<u8>().ok()) {
+        p.quarter_turns = turns % 4;
+        found = true;
+    }
+    found
 }
 
 /// What the sidecar, settings file or XMP packet `bytes` keeps beside its settings ([`Keeps`]); what it lacks or
@@ -928,6 +971,17 @@ mod tests {
         load(&mut back, text.as_bytes()).unwrap();
         assert_eq!((back.exposure, back.point_colors.len()), (0.5, 1), "the settings are the shown ones, not a snapshot's");
         assert_eq!(kept(save(&shown).as_bytes()), Keeps::default(), "a settings file keeps none of them");
+    }
+
+    /// RAW Develop's crop, Straighten and turns go to the file in PhotoCraft's namespace and come back.
+    #[test]
+    fn the_crop_straighten_and_turns_round_trip() {
+        let p = cr!(crop: [0.1, 0.2, 0.8, 0.9], straighten: -3.5, quarter_turns: 3);
+        let mut back = CameraRaw::default();
+        load(&mut back, save(&p).as_bytes()).unwrap();
+        assert!(back.crop.iter().zip(p.crop).all(|(a, b)| (a - b).abs() < 1e-4), "{:?}", back.crop);
+        assert_eq!((back.straighten, back.quarter_turns), (-3.5, 3));
+        assert!(!save(&CameraRaw::default()).contains("pcrd:"), "none at rest");
     }
 
     /// A rating goes to the file beside the settings and comes back, attribute or element; settings files load as

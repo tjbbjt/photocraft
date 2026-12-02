@@ -57,6 +57,41 @@ pub(super) fn apply_raw_conversions(app: &mut PhotocraftApp, index: usize, d: &p
     Ok(())
 }
 
+/// The crop, Straighten and quarter turns of `p` on the opened raw, document `index`, in RAW Develop's order:
+/// Straighten turns the picture (the canvas grows to hold it, the frame staying centred), the crop keeps its part of
+/// the frame, then the quarter turns. Each is one engine command, so the history shows them.
+pub(super) fn apply_geometry(app: &mut PhotocraftApp, index: usize, p: &CameraRaw) -> Result<(), String> {
+    if p.geometry_neutral() {
+        return Ok(());
+    }
+    app.session.set_active(index);
+    let size = |app: &PhotocraftApp| app.session.active().map(|st| (f64::from(st.doc.size.width), f64::from(st.doc.size.height))).ok_or("no document");
+    let (w, h) = size(app)?;
+    if p.straighten != 0.0 {
+        let direction = if p.straighten > 0.0 { "cw" } else { "ccw" };
+        app.session.execute("image.rotation.arbitrary", json!({"angle": p.straighten.abs(), "direction": direction})).map_err(|e| e.to_string())?;
+    }
+    if p.crop != craft::imaging::raw::FULL_CROP || p.straighten != 0.0 {
+        let (rw, rh) = size(app)?;
+        let [l, t, r, b] = p.crop.map(f64::from);
+        let (x0, y0) = ((rw - w) / 2.0 + l * w, (rh - h) / 2.0 + t * h);
+        let (x1, y1) = ((rw - w) / 2.0 + r * w, (rh - h) / 2.0 + b * h);
+        let (x, y) = (x0.round().max(0.0), y0.round().max(0.0));
+        let (width, height) = ((x1.round().min(rw) - x).max(1.0), (y1.round().min(rh) - y).max(1.0));
+        app.session.execute("image.crop", json!({"x": x as i64, "y": y as i64, "width": width as i64, "height": height as i64})).map_err(|e| e.to_string())?;
+    }
+    let turn = match p.quarter_turns % 4 {
+        1 => Some("image.imageRotation.90cw"),
+        2 => Some("image.imageRotation.180"),
+        3 => Some("image.imageRotation.90ccw"),
+        _ => None,
+    };
+    if let Some(id) = turn {
+        app.session.execute(id, json!({})).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// `area` of `surf` averaged over `k`×`k` blocks, row-major (`ceil(w/k)` × `ceil(h/k)`). A block
 /// past the last row repeats that row, as a clamped edge; each source row is still read once,
 /// weighted by the block rows it stands for (a one-row domain read the same row `k` times, which
