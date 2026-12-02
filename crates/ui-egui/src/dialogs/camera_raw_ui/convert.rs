@@ -4,6 +4,7 @@ use std::sync::Arc;
 use craft::behavior::PixelSize;
 use craft::imaging::ui::raw_develop::{RawDevelopOpen, RawDevelopSource, RawDevelopWorkspace, RawFilmItem, RawTarget};
 use craft::ui::dialog::HostedWorkspace;
+use craft::ui::runtime::env::Label;
 
 use super::open::{Coverage, RawOpen, Target};
 use super::{CameraRaw, LayerId, PROXY_SIDE, PcRawSource, PhotocraftApp, RawSession, Rect, SourceInit, hosted_mut, to_framework};
@@ -274,6 +275,53 @@ fn film_items(app: &PhotocraftApp, raw: &RawOpen) -> (Vec<RawFilmItem>, usize) {
     (items, current)
 }
 
+/// How much of a raw file's start the shot's settings are read from: a TIFF-based raw (DNG, CR2, NEF, ARW and the
+/// like) keeps its first IFD and its EXIF there; settings past it are left out.
+const SHOT_HEAD: usize = 1 << 20;
+
+/// The shot's settings of `raw` for under the histogram: ISO, focal length, aperture, shutter speed and lens, those
+/// its EXIF has. `None` for a raw whose EXIF isn't TIFF-structured at its start (CR3, RAF, RW2 …) or has none.
+pub(super) fn shot_info(raw: &RawOpen) -> Option<String> {
+    let head = match (&raw.bytes, &raw.path) {
+        (Some(bytes), _) => bytes[..bytes.len().min(SHOT_HEAD)].to_vec(),
+        (None, Some(path)) => read_head(path)?,
+        (None, None) => return None,
+    };
+    let info = photocraft_algo::exif::read(&head);
+    let mut parts = Vec::new();
+    if let Some(iso) = info.iso {
+        parts.push(crate::i18n::fmt(tl!("ISO {iso}"), &[("iso", &format!("{iso:.0}"))]));
+    }
+    if let Some(mm) = info.focal_length {
+        parts.push(crate::i18n::fmt(tl!("{mm} mm"), &[("mm", &format!("{mm:.0}"))]));
+    }
+    if let Some(f) = info.f_number {
+        parts.push(crate::i18n::fmt(tl!("f/{f}"), &[("f", &format!("{f:.1}"))]));
+    }
+    if let Some(t) = info.exposure_time.filter(|t| *t > 0.0) {
+        let shutter = if t < 1.0 { format!("1/{:.0}", 1.0 / t) } else { format!("{t:.1}") };
+        parts.push(crate::i18n::fmt(tl!("{t} s"), &[("t", &shutter)]));
+    }
+    if let Some(lens) = info.lens {
+        parts.push(lens);
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// The first [`SHOT_HEAD`] bytes of the file at `path`.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_head(path: &str) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut head = Vec::new();
+    std::fs::File::open(path).ok()?.take(SHOT_HEAD as u64).read_to_end(&mut head).ok()?;
+    Some(head)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn read_head(_: &str) -> Option<Vec<u8>> {
+    None
+}
+
 /// Opens RAW Develop as a filter (`target` is [`Target::NewFilter`] or [`Target::SmartFilter`]) on `surf`.
 pub(super) fn open_pixels(
     app: &mut PhotocraftApp,
@@ -396,9 +444,11 @@ fn open_session(
     let dyn_source: Arc<dyn RawDevelopSource> = source.clone();
     if showing_another {
         let (_, current) = film.unwrap_or_default();
+        let shot = raw_open.as_ref().and_then(shot_info);
         if let Some(hosted) = hosted_mut(app) {
             hosted.set_source(dyn_source);
             hosted.workspace_mut().show_item_of(current, PixelSize::new(w as u32, h as u32), settings, original.clone(), demosaic);
+            hosted.workspace_mut().set_shot_info(shot.map(Label::from));
         }
     } else {
         let mut open = RawDevelopOpen::new(subject, PixelSize::new(w as u32, h as u32), raw_target, settings).original(original.clone()).navigation(navigation);
@@ -414,6 +464,7 @@ fn open_session(
         // OK is held: a failed filter command keeps the workspace open with its settings.
         let mut workspace = RawDevelopWorkspace::new(open);
         workspace.set_presets(super::presets::listed(app));
+        workspace.set_shot_info(raw_open.as_ref().and_then(shot_info).map(Label::from));
         app.framework.dialogs.open(HostedWorkspace::new(workspace, dyn_source).held_ok());
     }
     app.raw = Some(RawSession {

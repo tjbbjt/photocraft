@@ -989,6 +989,25 @@ fn a_remembered_curve_holds_only_for_the_file_as_it_was() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The shot's settings come from the raw's EXIF: what it has, and nothing for a raw without them.
+#[test]
+fn the_shots_settings_are_read_from_the_raw() {
+    use photocraft_raw::testgen::{DngSpec, Val, mosaic, scene};
+    let (mut app, plain) = raw_app();
+    let (w, h) = (48, 32);
+    let mut spec = DngSpec::cfa(w, h, mosaic(&scene(w, h), w, [0, 1, 1, 2], 0, 30000));
+    spec.as_shot_neutral = Some([0.5, 1.0, 0.7]);
+    spec.ifd0_extra.push((0x8827, Val::Short(vec![400])));
+    spec.ifd0_extra.push((0x829A, Val::Rational(vec![(1, 250)])));
+    let dng = spec.build();
+    app.open_bytes("SHOT.dng", &dng).unwrap();
+    let raw = take_queued(&mut app).unwrap();
+    assert_eq!(super::convert::shot_info(&raw).as_deref(), Some("ISO 400, 1/250 s"));
+    app.open_bytes("PLAIN.dng", &plain).unwrap();
+    let raw = take_queued(&mut app).unwrap();
+    assert_eq!(super::convert::shot_info(&raw), None, "nothing to show");
+}
+
 /// A preset saved in RAW Develop is kept as a file under the settings folder, listed from it again, and deleting it
 /// removes the file.
 #[test]
