@@ -936,6 +936,23 @@ fn calibration_changes_the_preview_and_round_trips_through_xmp() {
     assert!(menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"auto": "yes"}})).unwrap().is_err(), "auto must be a boolean");
 }
 
+/// Convert to Black and White turns the preview grey (on the CPU: the GPU's develop has no such stage), and the mix
+/// changes how light the colours turn.
+#[test]
+fn black_and_white_turns_the_preview_grey() {
+    let (mut app, dng) = raw_app();
+    let ctx = app.ctx().clone();
+    app.open_bytes("IMG_0005.dng", &dng).unwrap();
+    let raw = take_queued(&mut app).unwrap();
+    open_raw(&mut app, &ctx, raw).unwrap();
+    settle(&mut app);
+    develop(&mut app, &ctx, json!({"ui": {"set": {"convertToGrayscale": true}}}));
+    let grey = processed(&app);
+    assert!(grey.iter().all(|p| (p[0] - p[1]).abs() < 1e-3 && (p[1] - p[2]).abs() < 1e-3), "every pixel grey");
+    develop(&mut app, &ctx, json!({"ui": {"set": {"grayMix": [100, 100, 100, 100, 100, 100, 100, 100]}}}));
+    assert!(processed(&app).iter().zip(&grey).any(|(a, b)| (a[0] - b[0]).abs() > 0.01), "the mix changes the greys");
+}
+
 #[test]
 fn auto_sets_the_light_sliders_from_the_image() {
     let (mut app, dng) = raw_app();

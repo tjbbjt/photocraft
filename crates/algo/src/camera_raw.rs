@@ -93,6 +93,8 @@ fn to_shared(p: &CameraRaw) -> craft_develop::camera_raw::CameraRaw {
     s.shadow_tint = p.shadow_tint;
     s.calibration_hue = p.calibration_hue;
     s.calibration_sat = p.calibration_sat;
+    s.convert_to_grayscale = p.convert_to_grayscale;
+    s.gray_mix = p.gray_mix;
     s
 }
 
@@ -148,6 +150,8 @@ fn copy_from_shared(s: &craft_develop::camera_raw::CameraRaw, p: &mut CameraRaw)
     p.shadow_tint = s.shadow_tint;
     p.calibration_hue = s.calibration_hue;
     p.calibration_sat = s.calibration_sat;
+    p.convert_to_grayscale = s.convert_to_grayscale;
+    p.gray_mix = s.gray_mix;
 }
 
 /// Fills in an automatic tone adjustment from the image's percentiles (`px` in sRGB).

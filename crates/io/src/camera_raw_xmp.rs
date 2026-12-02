@@ -113,6 +113,14 @@ const SCALARS: &[(&str, Field, f32, f32)] = &[
     ("GreenSaturation", |p| &mut p.calibration_sat[1], -100.0, 100.0),
     ("BlueHue", |p| &mut p.calibration_hue[2], -100.0, 100.0),
     ("BlueSaturation", |p| &mut p.calibration_sat[2], -100.0, 100.0),
+    ("GrayMixerRed", |p| &mut p.gray_mix[0], -100.0, 100.0),
+    ("GrayMixerOrange", |p| &mut p.gray_mix[1], -100.0, 100.0),
+    ("GrayMixerYellow", |p| &mut p.gray_mix[2], -100.0, 100.0),
+    ("GrayMixerGreen", |p| &mut p.gray_mix[3], -100.0, 100.0),
+    ("GrayMixerAqua", |p| &mut p.gray_mix[4], -100.0, 100.0),
+    ("GrayMixerBlue", |p| &mut p.gray_mix[5], -100.0, 100.0),
+    ("GrayMixerPurple", |p| &mut p.gray_mix[6], -100.0, 100.0),
+    ("GrayMixerMagenta", |p| &mut p.gray_mix[7], -100.0, 100.0),
 ];
 
 type Curve = fn(&mut CameraRaw) -> &mut Vec<[f32; 2]>;
@@ -206,6 +214,15 @@ fn apply_text(params: &mut CameraRaw, report: &mut LoadReport, name: &str, value
             }
             None => report.ignored.push(name.to_string()),
         }
+    } else if name == "ConvertToGrayscale" {
+        match value.trim() {
+            v if v.eq_ignore_ascii_case("true") => {
+                params.convert_to_grayscale = true;
+                report.applied += 1;
+            }
+            v if v.eq_ignore_ascii_case("false") => params.convert_to_grayscale = false,
+            _ => report.ignored.push(name.to_string()),
+        }
     } else if name == "PostCropVignetteStyle" {
         match STYLES.iter().find(|(n, _)| *n == value.trim()) {
             Some((_, style)) => {
@@ -295,6 +312,7 @@ pub fn save_with_crop(params: &CameraRaw, crop: Option<Crop>) -> String {
         };
         settings.set(name, text);
     }
+    settings.set("ConvertToGrayscale", if p.convert_to_grayscale { "True" } else { "False" });
     let style = STYLES.iter().find(|(_, s)| *s == p.vignette_style).map_or("1", |(n, _)| n);
     settings.set("PostCropVignetteStyle", style);
     if let Some(c) = crop {
@@ -664,5 +682,14 @@ mod tests {
         let mut cut = tiff_with(xmp, true);
         cut.truncate(cut.len() - 10);
         assert!(tiff_xmp(&mut std::io::Cursor::new(cut)).is_none(), "a packet running past the file's end is no packet");
+    }
+
+    /// Black and white and its mix go to the file and come back.
+    #[test]
+    fn black_and_white_round_trips() {
+        let p = cr!(convert_to_grayscale: true, gray_mix: [10.0, -20.0, 30.0, 0.0, 0.0, 40.0, 0.0, -50.0]);
+        let mut back = CameraRaw::default();
+        load(&mut back, save(&p).as_bytes()).unwrap();
+        assert_eq!((back.convert_to_grayscale, back.gray_mix), (true, p.gray_mix));
     }
 }
