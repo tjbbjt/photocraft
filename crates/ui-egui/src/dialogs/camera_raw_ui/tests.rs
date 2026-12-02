@@ -1266,6 +1266,26 @@ fn a_rating_is_kept_in_the_sidecar() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A colour label and a snapshot are kept in the sidecar beside the rating, and a raw opened again lists them.
+#[test]
+fn a_label_and_snapshots_are_kept_in_the_sidecar() {
+    let (mut app, dng, dir, raw_path, written) = raw_with_sidecar("label-keep", None);
+    let ctx = app.ctx().clone();
+    open_dialog_at(&mut app, &ctx, &dng, &raw_path);
+    menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"colorLabel": "green"}}})).unwrap().unwrap();
+    frame(&mut app);
+    let labelled = written.lock().unwrap().iter().rev().find(|(p, _)| *p == sidecar_path(&raw_path)).cloned().expect("the sidecar is written");
+    assert_eq!(photocraft_io::camera_raw_xmp::kept(&labelled.1).label.as_deref(), Some("Green"));
+    std::fs::write(sidecar_path(&raw_path), &labelled.1).unwrap();
+    menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"exposure": 0.5, "newSnapshot": "Brighter"}}})).unwrap().unwrap();
+    frame(&mut app);
+    let snapped = written.lock().unwrap().iter().rev().find(|(p, _)| *p == sidecar_path(&raw_path)).cloned().expect("the sidecar is written");
+    let keeps = photocraft_io::camera_raw_xmp::kept(&snapped.1);
+    assert_eq!((keeps.label.as_deref(), keeps.snapshots.len()), (Some("Green"), 1), "the label stays beside the snapshot");
+    assert_eq!(keeps.snapshots[0].1.exposure, 0.5, "the snapshot holds the settings shown");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The notices about the sidecar (the open's own import notes aside).
 fn notice_titles(app: &PhotocraftApp) -> Vec<String> {
     app.ui.notices.iter().map(|n| n.title.clone()).filter(|t| t.contains(".xmp")).collect()

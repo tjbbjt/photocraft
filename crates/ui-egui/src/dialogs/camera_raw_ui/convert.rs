@@ -2,7 +2,7 @@ use photocraft_engine::color_cmds::ColorExt;
 use std::sync::Arc;
 
 use craft::behavior::PixelSize;
-use craft::imaging::ui::raw_develop::{RawDevelopOpen, RawDevelopSource, RawDevelopWorkspace, RawFilmItem, RawTarget};
+use craft::imaging::ui::raw_develop::{RawDevelopOpen, RawDevelopSource, RawDevelopWorkspace, RawFilmItem, RawPreset, RawTarget};
 use craft::ui::dialog::HostedWorkspace;
 use craft::ui::runtime::env::Label;
 
@@ -259,20 +259,26 @@ fn tone_curve(raw: &RawOpen) -> Option<Arc<Vec<[f32; 2]>>> {
 }
 
 /// The filmstrip tiles of the open-time dialog (one per raw of the set, developed or not, and per
-/// other queued raw) and the one shown.
-fn film_items(app: &PhotocraftApp, raw: &RawOpen) -> (Vec<RawFilmItem>, usize) {
+/// other queued raw), the one shown, and the snapshots each tile's raw keeps.
+fn film_items(app: &PhotocraftApp, raw: &RawOpen) -> (Vec<RawFilmItem>, usize, Vec<Vec<RawPreset>>) {
     use super::coming::TileRef;
     let order = super::coming::tile_order(app);
-    let mut items: Vec<RawFilmItem> = order.iter().map(|r| super::filmstrip::film_item(app, r)).collect();
+    let mut items = Vec::with_capacity(order.len() + 1);
+    let mut snapshots = Vec::with_capacity(order.len() + 1);
+    for tile in &order {
+        items.push(super::filmstrip::film_item(app, tile));
+        snapshots.push(super::filmstrip::tile_snapshots(app, tile));
+    }
     let current = match order.iter().position(|r| matches!(*r, TileRef::Ready(s) if app.raw_shelf[s].raw.document == raw.document)) {
         Some(i) => i,
         None => {
-            let rating = raw.path.as_deref().map_or(0, super::sidecar::read_rating);
-            items.push(RawFilmItem::new(raw.name.clone()).rating(rating));
+            let keeps = raw.path.as_deref().map(super::sidecar::read_keeps).unwrap_or_default();
+            items.push(super::filmstrip::item_of(raw.name.clone(), &keeps));
+            snapshots.push(super::filmstrip::snapshots_of(&keeps));
             items.len() - 1
         }
     };
-    (items, current)
+    (items, current, snapshots)
 }
 
 /// How much of a raw file's start the shot's settings are read from: a TIFF-based raw (DNG, CR2, NEF, ARW and the
@@ -443,7 +449,7 @@ fn open_session(
     };
     let dyn_source: Arc<dyn RawDevelopSource> = source.clone();
     if showing_another {
-        let (_, current) = film.unwrap_or_default();
+        let (_, current, _) = film.unwrap_or_default();
         let shot = raw_open.as_ref().and_then(shot_info);
         if let Some(hosted) = hosted_mut(app) {
             hosted.set_source(dyn_source);
@@ -458,11 +464,16 @@ fn open_session(
         if let Some(demosaic) = demosaic {
             open = open.demosaic(demosaic);
         }
-        if let Some((items, current)) = film {
+        let mut kept_snapshots = Vec::new();
+        if let Some((items, current, snapshots)) = film {
             open = open.filmstrip(items, current);
+            kept_snapshots = snapshots;
         }
         // OK is held: a failed filter command keeps the workspace open with its settings.
         let mut workspace = RawDevelopWorkspace::new(open);
+        for (at, snapshots) in kept_snapshots.into_iter().enumerate() {
+            workspace.set_item_snapshots(at, snapshots);
+        }
         workspace.set_presets(super::presets::listed(app));
         workspace.set_shot_info(raw_open.as_ref().and_then(shot_info).map(Label::from));
         app.framework.dialogs.open(HostedWorkspace::new(workspace, dyn_source).held_ok());

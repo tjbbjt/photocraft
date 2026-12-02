@@ -1,5 +1,6 @@
 use super::open::RawOpen;
 use super::{CameraRaw, PhotocraftApp, Value, hosted_mut, json, settings};
+use photocraft_io::camera_raw_xmp::Keeps;
 
 /// The sidecar beside a raw file: `IMG_0001.xmp` for `IMG_0001.CR2`, as Camera Raw names it.
 /// A DNG's is named after the whole file name, `IMG_0001.dng.xmp`: Camera Raw and Lightroom keep
@@ -65,28 +66,29 @@ fn read_settings_file(sidecar: &str) -> Option<(CameraRaw, photocraft_io::camera
     }
 }
 
-/// The rating the raw at `path` keeps (1 to 5 stars, −1 rejected, 0 none): its sidecar's, or for a DNG without one,
-/// the rating saved inside it.
+/// What the raw at `path` keeps beside its settings (rating, colour label, snapshots): its sidecar's, or for a DNG
+/// without one, what is saved inside it.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn read_rating(path: &str) -> i8 {
+pub(super) fn read_keeps(path: &str) -> Keeps {
     if let Some(bytes) = read_bounded(&sidecar_path(path)) {
-        return photocraft_io::camera_raw_xmp::rating(&bytes);
+        return photocraft_io::camera_raw_xmp::kept(&bytes);
     }
     if !is_dng(path) {
-        return 0;
+        return Keeps::default();
     }
-    let Ok(mut file) = std::fs::File::open(path) else { return 0 };
-    photocraft_io::camera_raw_xmp::tiff_xmp(&mut file).map_or(0, |packet| photocraft_io::camera_raw_xmp::rating(&packet))
+    let Ok(mut file) = std::fs::File::open(path) else { return Keeps::default() };
+    photocraft_io::camera_raw_xmp::tiff_xmp(&mut file).map_or_else(Keeps::default, |packet| photocraft_io::camera_raw_xmp::kept(&packet))
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(super) fn read_rating(_: &str) -> i8 {
-    0
+pub(super) fn read_keeps(_: &str) -> Keeps {
+    Keeps::default()
 }
 
-/// Keeps `rating` in the sidecar of the raw at `path`, with the settings it keeps (or the defaults) and their crop, as
-/// [`store_sidecar`] would; never in another application's sidecar.
-pub(super) fn store_rating(app: &mut PhotocraftApp, path: &str, rating: i8) -> Stored {
+/// Changes what the sidecar of the raw at `path` keeps beside its settings (`change` gets what it keeps now), with the
+/// settings it keeps (or the defaults) and their crop, as [`store_sidecar`] would; never in another application's
+/// sidecar.
+pub(super) fn store_keeps(app: &mut PhotocraftApp, path: &str, change: impl FnOnce(&mut Keeps)) -> Stored {
     if app.automation_input || app.session.authorize.is_some() {
         return Stored::Skipped;
     }
@@ -98,7 +100,9 @@ pub(super) fn store_rating(app: &mut PhotocraftApp, path: &str, rating: i8) -> S
         return Stored::Skipped;
     }
     let (params, crop) = read_sidecar(path).map(|(params, report, _)| (params, report.crop)).unwrap_or_default();
-    let bytes = photocraft_io::camera_raw_xmp::save_rated(&params, crop, rating).into_bytes();
+    let mut keeps = read_keeps(path);
+    change(&mut keeps);
+    let bytes = photocraft_io::camera_raw_xmp::save_kept(&params, crop, &keeps).into_bytes();
     let Some(write) = app.services.write.as_mut() else { return Stored::Skipped };
     if let Err(e) = write(&sidecar, &bytes) {
         crate::notices::error(app, crate::i18n::fmt(tl!("Could not write {name}: {error}"), &[("name", &name), ("error", &e)]));
@@ -171,8 +175,9 @@ fn store_sidecar_at(app: &mut PhotocraftApp, name: &str, path: Option<&str>, cro
         None if params.is_identity() => return Stored::Defaults,
         _ => {}
     }
-    // The crop it opened with stays in the file, though the dialog has no control for it, and so does its rating.
-    let bytes = photocraft_io::camera_raw_xmp::save_rated(params, crop, read_rating(path)).into_bytes();
+    // The crop it opened with stays in the file, though the dialog has no control for it, and so do its rating, label
+    // and snapshots.
+    let bytes = photocraft_io::camera_raw_xmp::save_kept(params, crop, &read_keeps(path)).into_bytes();
     let Some(write) = app.services.write.as_mut() else { return Stored::Skipped };
     if let Err(e) = write(&sidecar, &bytes) {
         crate::notices::error(app, crate::i18n::fmt(tl!("Could not write {name}: {error}"), &[("name", &name), ("error", &e)]));

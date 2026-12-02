@@ -114,48 +114,79 @@ pub(super) fn sync_pictures(app: &mut PhotocraftApp, ctx: &egui::Context) {
     // A raw that finished opening after the dialog opened follows the set's tiles in the order;
     // its tile is added once, at the end, where that order has it.
     let shown = hosted(app).map_or(0, |h| h.workspace().item_count());
-    let added: Vec<_> = super::coming::tile_order(app).iter().skip(shown).map(|tile| film_item(app, tile)).collect();
+    let added: Vec<_> = super::coming::tile_order(app).iter().skip(shown).map(|tile| (film_item(app, tile), tile_snapshots(app, tile))).collect();
     let Some(workspace) = app.framework.dialogs.get_mut::<super::Hosted>() else { return };
-    for item in added {
+    for (k, (item, snapshots)) in added.into_iter().enumerate() {
         workspace.workspace_mut().push_item(item);
+        workspace.workspace_mut().set_item_snapshots(shown + k, snapshots);
     }
     for (at, tex, edited) in pictures {
         workspace.workspace_mut().set_item_picture(at, tex, edited);
     }
 }
 
-/// The filmstrip tile of `tile`: its raw's name and the rating it keeps.
+/// The filmstrip tile of `tile`: its raw's name and the rating and colour label it keeps.
 pub(super) fn film_item(app: &PhotocraftApp, tile: &TileRef) -> craft::imaging::ui::raw_develop::RawFilmItem {
-    let (name, path) = match *tile {
+    let (name, path) = tile_raw(app, tile);
+    item_of(name, &path.as_deref().map(super::sidecar::read_keeps).unwrap_or_default())
+}
+
+/// The snapshots the raw of `tile` keeps in its sidecar.
+pub(super) fn tile_snapshots(app: &PhotocraftApp, tile: &TileRef) -> Vec<craft::imaging::ui::raw_develop::RawPreset> {
+    tile_raw(app, tile).1.as_deref().map(|path| snapshots_of(&super::sidecar::read_keeps(path))).unwrap_or_default()
+}
+
+/// The tile of the raw `name` with what its sidecar `keeps` beside the settings.
+pub(super) fn item_of(name: String, keeps: &photocraft_io::camera_raw_xmp::Keeps) -> craft::imaging::ui::raw_develop::RawFilmItem {
+    let label = keeps.label.as_deref().and_then(craft::imaging::ui::raw_develop::ColorLabel::from_name);
+    craft::imaging::ui::raw_develop::RawFilmItem::new(name).rating(keeps.rating).color_label(label)
+}
+
+/// The snapshots a sidecar keeps, as the workspace lists them.
+pub(super) fn snapshots_of(keeps: &photocraft_io::camera_raw_xmp::Keeps) -> Vec<craft::imaging::ui::raw_develop::RawPreset> {
+    keeps.snapshots.iter().map(|(name, settings)| craft::imaging::ui::raw_develop::RawPreset::new(name.clone(), settings.clone())).collect()
+}
+
+/// The name and path of the raw of `tile`.
+fn tile_raw(app: &PhotocraftApp, tile: &TileRef) -> (String, Option<String>) {
+    match *tile {
         TileRef::Ready(s) => (app.raw_shelf[s].raw.name.clone(), app.raw_shelf[s].raw.path.clone()),
         TileRef::Coming(i) => (app.raw_coming.tiles[i].name.clone(), Some(app.raw_coming.tiles[i].path.clone())),
-    };
-    let rating = path.as_deref().map_or(0, super::sidecar::read_rating);
-    craft::imaging::ui::raw_develop::RawFilmItem::new(name).rating(rating)
+    }
+}
+
+/// The names and paths of the raws of filmstrip tiles `to`.
+fn tile_raws(app: &PhotocraftApp, to: &[usize]) -> Vec<(String, Option<String>)> {
+    let order = super::coming::tile_order(app);
+    // A tile past the order is the raw shown when it isn't on the shelf (`convert::film_items` puts it last).
+    let shown = app.raw.as_ref().and_then(|s| s.raw_open.as_ref()).map(|r| (r.name.clone(), r.path.clone()));
+    to.iter()
+        .filter_map(|at| match order.get(*at) {
+            Some(TileRef::Ready(s)) => app.raw_shelf.get(*s).map(|h| (h.raw.name.clone(), h.raw.path.clone())),
+            Some(TileRef::Coming(i)) => app.raw_coming.tiles.get(*i).map(|t| (t.name.clone(), Some(t.path.clone()))),
+            None => shown.clone(),
+        })
+        .collect()
+}
+
+/// Changes what the sidecars of the raws at `to` (filmstrip tiles) keep beside their settings; the names of the raws
+/// that can't keep it (no file, another application's sidecar, a write that failed).
+fn keep_beside(app: &mut PhotocraftApp, to: &[usize], change: impl Fn(&mut photocraft_io::camera_raw_xmp::Keeps)) -> Vec<String> {
+    let mut not_kept = Vec::new();
+    for (name, path) in tile_raws(app, to) {
+        let kept = path.is_some_and(|path| matches!(super::sidecar::store_keeps(app, &path, &change), super::sidecar::Stored::Written(_)));
+        if !kept {
+            not_kept.push(name);
+        }
+    }
+    not_kept
 }
 
 /// Rate: the raws at `to` (filmstrip tiles) keep `rating` in their sidecars (1 to 5 stars, 0 none, −1 rejected). The
 /// status line names the raws that can't keep it (no file, another application's sidecar, a write that failed): they
 /// keep it while the dialog is open.
 pub(super) fn rate(app: &mut PhotocraftApp, to: &[usize], rating: i8) -> Result<Value, String> {
-    let order = super::coming::tile_order(app);
-    // A tile past the order is the raw shown when it isn't on the shelf (`convert::film_items` puts it last).
-    let shown = app.raw.as_ref().and_then(|s| s.raw_open.as_ref()).map(|r| (r.name.clone(), r.path.clone()));
-    let raws: Vec<(String, Option<String>)> = to
-        .iter()
-        .filter_map(|at| match order.get(*at) {
-            Some(TileRef::Ready(s)) => app.raw_shelf.get(*s).map(|h| (h.raw.name.clone(), h.raw.path.clone())),
-            Some(TileRef::Coming(i)) => app.raw_coming.tiles.get(*i).map(|t| (t.name.clone(), Some(t.path.clone()))),
-            None => shown.clone(),
-        })
-        .collect();
-    let mut not_kept = Vec::new();
-    for (name, path) in raws {
-        let kept = path.is_some_and(|path| matches!(super::sidecar::store_rating(app, &path, rating), super::sidecar::Stored::Written(_)));
-        if !kept {
-            not_kept.push(name);
-        }
-    }
+    let not_kept = keep_beside(app, to, |keeps| keeps.rating = rating);
     if not_kept.is_empty() {
         app.ui.status = crate::i18n::fmt(tl!("Rated {count} raws"), &[("count", &to.len().to_string())]);
         app.ui.status_error = false;
@@ -164,6 +195,31 @@ pub(super) fn rate(app: &mut PhotocraftApp, to: &[usize], rating: i8) -> Result<
         app.ui.status_error = true;
     }
     Ok(json!({"rated": to.len() - not_kept.len(), "notKept": not_kept}))
+}
+
+/// Label: the raws at `to` keep the colour `label` (or none) in their sidecars, as [`rate`] keeps a rating.
+pub(super) fn label(app: &mut PhotocraftApp, to: &[usize], label: Option<craft::imaging::ui::raw_develop::ColorLabel>) -> Result<Value, String> {
+    let name = label.map(|l| l.name().to_owned());
+    let not_kept = keep_beside(app, to, |keeps| keeps.label.clone_from(&name));
+    if not_kept.is_empty() {
+        app.ui.status = crate::i18n::fmt(tl!("Labeled {count} raws"), &[("count", &to.len().to_string())]);
+        app.ui.status_error = false;
+    } else {
+        app.ui.status = crate::i18n::fmt(tl!("The label of {names} is kept only while RAW Develop is open"), &[("names", &not_kept.join(", "))]);
+        app.ui.status_error = true;
+    }
+    Ok(json!({"labeled": to.len() - not_kept.len(), "notKept": not_kept}))
+}
+
+/// Snapshots: the raw at `at` keeps `snapshots` in its sidecar, as [`rate`] keeps a rating.
+pub(super) fn keep_snapshots(app: &mut PhotocraftApp, at: usize, snapshots: &[craft::imaging::ui::raw_develop::RawPreset]) -> Result<Value, String> {
+    let list: Vec<(String, CameraRaw)> = snapshots.iter().map(|s| (s.name.clone(), s.settings.clone())).collect();
+    let not_kept = keep_beside(app, &[at], |keeps| keeps.snapshots.clone_from(&list));
+    if !not_kept.is_empty() {
+        app.ui.status = crate::i18n::fmt(tl!("The snapshots of {names} are kept only while RAW Develop is open"), &[("names", &not_kept.join(", "))]);
+        app.ui.status_error = true;
+    }
+    Ok(json!({"notKept": not_kept}))
 }
 
 /// Shows raw `i` of the filmstrip, with the settings it was left with (its sidecar's, the

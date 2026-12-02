@@ -305,6 +305,11 @@ pub fn save(params: &CameraRaw) -> String {
 
 /// [`save`] with a raw file's crop, so rewriting a sidecar keeps the crop it was opened with.
 pub fn save_with_crop(params: &CameraRaw, crop: Option<Crop>) -> String {
+    save_kept(params, crop, &Keeps::default())
+}
+
+/// The `crs:` settings and the crop, without what [`save_kept`] adds beside them.
+fn settings_text(params: &CameraRaw, crop: Option<Crop>) -> String {
     let mut p = params.clone();
     let wb = if p.temperature != 0.0 || p.tint != 0.0 { "Custom" } else { "As Shot" };
     let mut settings = Settings::default();
@@ -335,11 +340,110 @@ pub fn save_with_crop(params: &CameraRaw, crop: Option<Crop>) -> String {
         let items = pts.into_iter().map(|[x, y]| format!("{}, {}", x.round(), y.round())).collect();
         settings.set_seq(name, items);
     }
-    let text = settings.to_xmp(TOOLKIT);
-    match point_colors_text(&p.point_colors) {
-        Some(points) => after_crs_namespace(text, &format!("\n    xmlns:pcrd=\"{PC_NS}\"\n   pcrd:PointColors=\"{points}\"")),
-        None => text,
+    settings.to_xmp(TOOLKIT)
+}
+
+/// What a raw's sidecar keeps beside its settings: its rating, its colour label and its snapshots.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Keeps {
+    /// 1 to 5 stars, −1 rejected, 0 none (`xmp:Rating`).
+    pub rating: i8,
+    /// The colour label's name, as `xmp:Label` holds it ("Red" …).
+    pub label: Option<String>,
+    /// Named settings to go back to, in order (`pcrd:Snapshots`).
+    pub snapshots: Vec<(String, CameraRaw)>,
+}
+
+/// The most snapshots a sidecar keeps; later ones are left out.
+pub const MAX_SNAPSHOTS: usize = 50;
+
+/// [`save_with_crop`] with what the raw keeps beside its settings ([`Keeps`]): the rating and the label as Camera
+/// Raw and Lightroom keep them (`xmp:Rating`, `xmp:Label`; none when unrated or unlabelled), the snapshots in
+/// PhotoCraft's namespace.
+pub fn save_kept(params: &CameraRaw, crop: Option<Crop>, keeps: &Keeps) -> String {
+    let text = settings_text(params, crop);
+    let mut attributes = String::new();
+    let rating = keeps.rating.clamp(-1, 5);
+    let label = keeps.label.as_deref().map(str::trim).filter(|l| !l.is_empty());
+    if rating != 0 || label.is_some() {
+        attributes.push_str(&format!("\n    xmlns:xmp=\"{XMP_NS}\""));
+        if rating != 0 {
+            attributes.push_str(&format!("\n   xmp:Rating=\"{rating}\""));
+        }
+        if let Some(label) = label {
+            attributes.push_str(&format!("\n   xmp:Label=\"{}\"", escape(label)));
+        }
     }
+    let points = point_colors_text(&params.point_colors);
+    let snapshots = snapshots_text(&keeps.snapshots);
+    if points.is_some() || snapshots.is_some() {
+        attributes.push_str(&format!("\n    xmlns:pcrd=\"{PC_NS}\""));
+        if let Some(points) = points {
+            attributes.push_str(&format!("\n   pcrd:PointColors=\"{points}\""));
+        }
+        if let Some(snapshots) = snapshots {
+            attributes.push_str(&format!("\n   pcrd:Snapshots=\"{snapshots}\""));
+        }
+    }
+    if attributes.is_empty() { text } else { after_crs_namespace(text, &attributes) }
+}
+
+/// What the sidecar, settings file or XMP packet `bytes` keeps beside its settings ([`Keeps`]); what it lacks or
+/// can't be read is left at none.
+pub fn kept(bytes: &[u8]) -> Keeps {
+    let text = std::str::from_utf8(bytes).unwrap_or("");
+    let label = attribute_or_element(text, "xmp:Label").map(|l| unescape(l.trim())).filter(|l| !l.is_empty());
+    Keeps { rating: rating(bytes), label, snapshots: snapshots(text) }
+}
+
+/// The snapshots as `pcrd:Snapshots` holds them (JSON, escaped for the attribute); `None` for none.
+fn snapshots_text(snapshots: &[(String, CameraRaw)]) -> Option<String> {
+    let list: Vec<serde_json::Value> = snapshots
+        .iter()
+        .take(MAX_SNAPSHOTS)
+        .filter_map(|(name, settings)| Some(serde_json::json!({ "name": name, "settings": serde_json::to_value(settings).ok()? })))
+        .collect();
+    if list.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&list).ok().map(|json| escape(&json))
+}
+
+/// The snapshots of a file's `pcrd:Snapshots`; one without a name or with settings that don't read is left out.
+fn snapshots(text: &str) -> Vec<(String, CameraRaw)> {
+    let Some(value) = attribute_or_element(text, "pcrd:Snapshots") else { return Vec::new() };
+    let Ok(serde_json::Value::Array(list)) = serde_json::from_str(&unescape(value)) else { return Vec::new() };
+    list.into_iter()
+        .filter_map(|item| {
+            let name = item.get("name")?.as_str()?.trim().to_owned();
+            let settings: CameraRaw = serde_json::from_value(item.get("settings")?.clone()).ok()?;
+            (!name.is_empty()).then_some((name, settings))
+        })
+        .take(MAX_SNAPSHOTS)
+        .collect()
+}
+
+/// The raw text of the attribute `name="…"` (or `'…'`), or of the element `<name>…</name>`, first found.
+fn attribute_or_element<'t>(text: &'t str, name: &str) -> Option<&'t str> {
+    for quote in ['"', '\''] {
+        let key = format!("{name}={quote}");
+        if let Some(at) = text.find(&key) {
+            return text[at + key.len()..].split(quote).next();
+        }
+    }
+    let open = format!("<{name}>");
+    let at = text.find(&open)? + open.len();
+    text[at..].split('<').next()
+}
+
+/// `text` with the characters XML gives meaning escaped, for an attribute.
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;").replace('\'', "&apos;")
+}
+
+/// `text` with XML's escapes undone (the named ones and `&#10;`), `&amp;` last so an escaped escape stays one.
+fn unescape(text: &str) -> String {
+    text.replace("&quot;", "\"").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&#10;", "\n").replace("&amp;", "&")
 }
 
 /// PhotoCraft's namespace for RAW Develop settings that have no `crs:` setting.
@@ -404,12 +508,7 @@ const XMP_NS: &str = "http://ns.adobe.com/xap/1.0/";
 /// [`save_with_crop`] with the raw's rating (`xmp:Rating`: 1 to 5 stars, −1 rejected; 0, unrated, writes none), as
 /// Camera Raw and Lightroom keep it in a sidecar.
 pub fn save_rated(params: &CameraRaw, crop: Option<Crop>, rating: i8) -> String {
-    let text = save_with_crop(params, crop);
-    let rating = rating.clamp(-1, 5);
-    if rating == 0 {
-        return text;
-    }
-    after_crs_namespace(text, &format!("\n    xmlns:xmp=\"{XMP_NS}\"\n   xmp:Rating=\"{rating}\""))
+    save_kept(params, crop, &Keeps { rating, ..Keeps::default() })
 }
 
 /// The rating (`xmp:Rating`) of a settings file, sidecar or XMP packet: 1 to 5 stars, −1 rejected, 0 when it has none
@@ -809,6 +908,24 @@ mod tests {
         assert_eq!(kept.point_colors.len(), 1, "the broken sample is left out");
         load(&mut kept, save(&CameraRaw::default()).as_bytes()).unwrap();
         assert_eq!(kept.point_colors.len(), 1, "a file without samples leaves them");
+    }
+
+    /// The rating, the colour label and the snapshots go to the sidecar beside the settings and come back, a label
+    /// with characters XML gives meaning to included; the settings still load as before.
+    #[test]
+    fn what_a_sidecar_keeps_beside_the_settings_comes_back() {
+        let shown = cr!(exposure: 0.5, point_colors: vec![PointColorSample::new([0.8, 0.3, 0.2])]);
+        let keeps = Keeps {
+            rating: 2,
+            label: Some("Red & \"best\"".to_owned()),
+            snapshots: vec![("Before".to_owned(), CameraRaw::default()), ("Warm".to_owned(), cr!(temperature: 30.0))],
+        };
+        let text = save_kept(&shown, None, &keeps);
+        assert_eq!(kept(text.as_bytes()), keeps);
+        let mut back = CameraRaw::default();
+        load(&mut back, text.as_bytes()).unwrap();
+        assert_eq!((back.exposure, back.point_colors.len()), (0.5, 1), "the settings are the shown ones, not a snapshot's");
+        assert_eq!(kept(save(&shown).as_bytes()), Keeps::default(), "a settings file keeps none of them");
     }
 
     /// A rating goes to the file beside the settings and comes back, attribute or element; settings files load as
