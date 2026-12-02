@@ -299,7 +299,7 @@ pub(super) fn keep(app: &mut PhotocraftApp, settings: &CameraRaw, demosaic: phot
     // The settings it will open with next time that these are: these, and Auto when they are what
     // Auto gave a raw without a sidecar.
     let looks = raw.path.as_deref().map(|path| {
-        let mut looks = vec![super::coming::Look::Settings(settings.clone())];
+        let mut looks = vec![super::coming::Look::Settings(Box::new(settings.clone()))];
         if super::coming::look_of(app, path) == super::coming::Look::Auto && settings == &original {
             looks.push(super::coming::Look::Auto);
         }

@@ -393,16 +393,16 @@ fn read_stand_in(_path: String, _look: Option<Look>, _into: Arc<Mutex<Option<(eg
 /// else Auto (worked out from the raw when it opens) or the defaults.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Look {
-    Settings(CameraRaw),
+    Settings(Box<CameraRaw>),
     Auto,
 }
 
 /// The settings the raw at `path` opens with, as a [`Look`].
 pub(super) fn look_of(app: &PhotocraftApp, path: &str) -> Look {
     if let Some((loaded, _, _)) = super::sidecar::read_sidecar(path) {
-        return Look::Settings(loaded);
+        return Look::Settings(Box::new(loaded));
     }
-    if app.session.prefs().raw_defaults.apply_auto_tone { Look::Auto } else { Look::Settings(CameraRaw::default()) }
+    if app.session.prefs().raw_defaults.apply_auto_tone { Look::Auto } else { Look::Settings(Box::default()) }
 }
 
 /// Long side of a raw's picture kept as developed, to stand in for it the next time it opens.
