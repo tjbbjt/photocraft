@@ -311,6 +311,54 @@ pub fn save_with_crop(params: &CameraRaw, crop: Option<Crop>) -> String {
     settings.to_xmp(TOOLKIT)
 }
 
+/// The XMP packet in the first IFD (tag 700) of a TIFF-based raw such as a DNG, where Camera Raw
+/// and Lightroom keep a DNG's settings, read by seeking so only the header, the first IFD and the
+/// packet are read, not the image. `None` for a file that isn't TIFF-based, has no packet, or has
+/// one larger than [`MAX_XMP_BYTES`]; never panics on a malformed file.
+pub fn tiff_xmp(file: &mut (impl std::io::Read + std::io::Seek)) -> Option<Vec<u8>> {
+    use std::io::SeekFrom;
+    /// The XMP tag, and the field types a packet is stored as (BYTE, UNDEFINED).
+    const XMP_TAG: u16 = 700;
+    const PACKET_TYPES: [u16; 2] = [1, 7];
+    /// More entries than any real first IFD holds: the count of a file that isn't what it says.
+    const MAX_ENTRIES: u16 = 4096;
+    let mut head = [0u8; 8];
+    file.seek(SeekFrom::Start(0)).ok()?;
+    file.read_exact(&mut head).ok()?;
+    let little = match &head[..4] {
+        b"II*\0" => true,
+        b"MM\0*" => false,
+        _ => return None,
+    };
+    let half = |b: [u8; 2]| if little { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) };
+    let word = |b: [u8; 4]| if little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) };
+    file.seek(SeekFrom::Start(u64::from(word([head[4], head[5], head[6], head[7]])))).ok()?;
+    let mut count = [0u8; 2];
+    file.read_exact(&mut count).ok()?;
+    let entries = half(count);
+    if entries > MAX_ENTRIES {
+        return None;
+    }
+    let mut table = vec![0u8; usize::from(entries) * 12];
+    file.read_exact(&mut table).ok()?;
+    let entry = table.chunks_exact(12).find(|e| half([e[0], e[1]]) == XMP_TAG)?;
+    if !PACKET_TYPES.contains(&half([entry[2], entry[3]])) {
+        return None;
+    }
+    let len = usize::try_from(word([entry[4], entry[5], entry[6], entry[7]])).ok()?;
+    if len == 0 || len > MAX_XMP_BYTES {
+        return None;
+    }
+    let mut packet = vec![0u8; len];
+    if len <= 4 {
+        packet.copy_from_slice(&entry[8..8 + len]);
+    } else {
+        file.seek(SeekFrom::Start(u64::from(word([entry[8], entry[9], entry[10], entry[11]])))).ok()?;
+        file.read_exact(&mut packet).ok()?;
+    }
+    Some(packet)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -579,5 +627,42 @@ mod tests {
         assert_eq!((back, r.crop), (p.clone(), Some(crop)));
         assert!(r.ignored.is_empty(), "{:?}", r.ignored);
         assert_eq!(load(&mut CameraRaw::default(), save(&p).as_bytes()).unwrap().crop, None);
+    }
+    /// A little or big-endian TIFF header and first IFD holding `packet` as tag 700, after another tag.
+    fn tiff_with(packet: &[u8], little: bool) -> Vec<u8> {
+        let half = |v: u16| if little { v.to_le_bytes().to_vec() } else { v.to_be_bytes().to_vec() };
+        let word = |v: u32| if little { v.to_le_bytes().to_vec() } else { v.to_be_bytes().to_vec() };
+        let mut out = if little { b"II*\0".to_vec() } else { b"MM\0*".to_vec() };
+        out.extend(word(8));
+        out.extend(half(2));
+        // Orientation (SHORT, 1), then the packet (BYTE) stored after the table.
+        out.extend(half(274));
+        out.extend(half(3));
+        out.extend(word(1));
+        out.extend(half(1));
+        out.extend(half(0));
+        out.extend(half(700));
+        out.extend(half(1));
+        out.extend(word(packet.len() as u32));
+        out.extend(word(8 + 2 + 2 * 12 + 4));
+        out.extend(word(0));
+        out.extend_from_slice(packet);
+        out
+    }
+
+    /// A DNG's own settings are found in its first IFD, either byte order, and develop like a sidecar's.
+    #[test]
+    fn a_dngs_own_settings_are_read_from_inside_it() {
+        let xmp = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+0.75"/></rdf:RDF></x:xmpmeta>"#;
+        for little in [true, false] {
+            let packet = tiff_xmp(&mut std::io::Cursor::new(tiff_with(xmp, little))).expect("the packet");
+            let mut params = CameraRaw::default();
+            load(&mut params, &packet).unwrap();
+            assert_eq!(params.exposure, 0.75, "little-endian {little}");
+        }
+        assert!(tiff_xmp(&mut std::io::Cursor::new(b"not a tiff".to_vec())).is_none());
+        let mut cut = tiff_with(xmp, true);
+        cut.truncate(cut.len() - 10);
+        assert!(tiff_xmp(&mut std::io::Cursor::new(cut)).is_none(), "a packet running past the file's end is no packet");
     }
 }

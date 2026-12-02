@@ -972,6 +972,42 @@ fn a_remembered_curve_holds_only_for_the_file_as_it_was() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A DNG whose settings Lightroom or Camera Raw saved inside it opens with them, cropped as they
+/// say; opened and left unchanged, nothing is written beside it.
+#[test]
+fn a_dngs_own_settings_fill_the_dialog() {
+    use photocraft_raw::testgen::{DngSpec, Val, mosaic, scene};
+    let (mut app, _) = raw_app();
+    let (w, h) = (48, 32);
+    let mut spec = DngSpec::cfa(w, h, mosaic(&scene(w, h), w, [0, 1, 1, 2], 0, 30000));
+    spec.as_shot_neutral = Some([0.5, 1.0, 0.7]);
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+0.75" crs:Contrast2012="+12" crs:HasCrop="True" crs:CropTop="0.1" crs:CropLeft="0.1" crs:CropBottom="0.9" crs:CropRight="0.9" crs:CropAngle="0"/></rdf:RDF></x:xmpmeta>"#;
+    spec.ifd0_extra.push((700, Val::Byte(xmp.as_bytes().to_vec())));
+    let dng = spec.build();
+    let dir = std::env::temp_dir().join(format!("photocraft-dng-inside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("PANO.dng").to_string_lossy().into_owned();
+    std::fs::write(&path, &dng).unwrap();
+    let written: Written = Default::default();
+    let sink = written.clone();
+    app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
+        sink.lock().unwrap().push((p.to_string(), b.to_vec()));
+        Ok(())
+    }));
+    let ctx = app.ctx().clone();
+    app.open_bytes("PANO.dng", &dng).unwrap();
+    let mut raw = take_queued(&mut app).unwrap();
+    raw.path = Some(path.clone());
+    open_raw(&mut app, &ctx, raw).unwrap();
+    let current = shown(&app);
+    assert_eq!((current.exposure, current.contrast), (0.75, 12.0), "the settings inside the DNG fill the dialog");
+    assert!(session(&app).raw_open.as_ref().is_some_and(|r| r.crop.is_some()), "and its crop is kept for Open");
+    menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"commit": true}})).unwrap().unwrap();
+    assert!(written.lock().unwrap().is_empty(), "unchanged, nothing is written beside it");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_sidecar_fills_the_dialog_and_open_writes_it_back() {
     use std::sync::{Arc, Mutex};
@@ -1014,16 +1050,21 @@ fn a_sidecar_fills_the_dialog_and_open_writes_it_back() {
     assert_eq!(w[0].0, sidecar_path(&raw_path));
     let text = String::from_utf8(w[0].1.clone()).unwrap();
     assert!(text.contains("crs:Exposure2012=\"+1.50\"") && text.contains("crs:Contrast2012=\"+15\"") && text.contains("crs:ShadowTint=\"+20\""), "{text}");
-    // A DNG keeps its settings inside: no sidecar beside it. And the preference turns writing off.
+    // A DNG keeps PhotoCraft's settings in a sidecar named after its whole file name, so the raw
+    // it was made from keeps its own. And the preference turns writing off.
     written.lock().unwrap().clear();
-    let dng_path = dir.join("IMG_0009.dng").to_string_lossy().into_owned();
+    let dng_path = dir.join("IMG_0008.dng").to_string_lossy().into_owned();
     std::fs::write(&dng_path, &dng).unwrap();
-    app.open_bytes("IMG_0009.dng", &dng).unwrap();
+    assert_eq!(sidecar_path(&dng_path), format!("{dng_path}.xmp"));
+    app.open_bytes("IMG_0008.dng", &dng).unwrap();
     let mut raw = take_queued(&mut app).unwrap();
-    raw.path = Some(dng_path);
+    raw.path = Some(dng_path.clone());
     open_raw(&mut app, &ctx, raw).unwrap();
+    assert_eq!(shown(&app).exposure, 0.0, "the CR2's sidecar is not the DNG's");
     menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"contrast": 15}, "commit": true}})).unwrap().unwrap();
-    assert!(written.lock().unwrap().is_empty(), "no sidecar for a DNG");
+    let w = written.lock().unwrap().clone();
+    assert!(w.len() == 1 && w[0].0 == sidecar_path(&dng_path), "the DNG's own sidecar: {:?}", w.iter().map(|(p, _)| p).collect::<Vec<_>>());
+    written.lock().unwrap().clear();
     app.run("prefs.set", json!({"path": "rawDefaults.writeXmpSidecars", "value": false})).unwrap();
     app.open_bytes("IMG_0008.cr2", &dng).unwrap();
     let mut raw = take_queued(&mut app).unwrap();
