@@ -277,15 +277,38 @@ impl RawDecode {
     }
 }
 
-/// What [`Demosaic::Denoise`] cleans the mosaic with: the built-in denoiser (block-matching on the photo's own
-/// measured noise), which needs no model or download.
+/// What [`Demosaic::Denoise`] cleans the mosaic with: the denoise model the app set ([`set_denoise_model`]), else the
+/// built-in denoiser (block-matching on the photo's own measured noise), which needs no model or download.
 const DENOISER: Option<photocraft_raw::Denoiser> = Some(photocraft_raw::Denoiser(denoise_mosaic));
 
+/// The denoise model [`Demosaic::Denoise`] runs, when the app found one.
+#[cfg(not(target_arch = "wasm32"))]
+static DENOISE_MODEL: Mutex<Option<Arc<craft::raw_denoise::runtime::CpuRunner>>> = Mutex::new(None);
+
+/// Sets the denoise model [`Demosaic::Denoise`] runs (`None`: the built-in denoiser). Raws developed from now on use it.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_denoise_model(model: Option<Arc<craft::raw_denoise::runtime::CpuRunner>>) {
+    *DENOISE_MODEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = model;
+}
+
+/// The model set with [`set_denoise_model`].
+#[cfg(not(target_arch = "wasm32"))]
+fn denoise_model() -> Option<Arc<craft::raw_denoise::runtime::CpuRunner>> {
+    DENOISE_MODEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
 /// The mosaic `mosaic` (`width × height`, white 1, before white balance) with its colour cell `cell`, cleaned and
-/// demosaiced: the camera's colours at every pixel.
+/// demosaiced: the camera's colours at every pixel. A model that fails says why, by its name: the develop then
+/// demosaics without denoise and warns.
 fn denoise_mosaic(mosaic: &[f32], width: usize, height: usize, cell: [u8; 4]) -> Result<Vec<[f32; 3]>, String> {
     let layout = craft::raw_denoise::bayer::Layout::from_cell(cell).ok_or_else(|| "not a Bayer mosaic".to_string())?;
     let control = craft::raw_denoise::Control::default();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(model) = denoise_model() {
+        let out = craft::raw_denoise::denoise_with_model(mosaic, width, height, layout, Some(1.0), &model, &control)
+            .map_err(|e| format!("{}: {e}", model.manifest().name))?;
+        return Ok(out.data);
+    }
     let out = craft::raw_denoise::denoise_builtin(mosaic, width, height, layout, Some(1.0), &control).map_err(|e| e.to_string())?;
     Ok(out.data)
 }

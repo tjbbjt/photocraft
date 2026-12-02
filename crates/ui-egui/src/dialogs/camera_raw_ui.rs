@@ -45,6 +45,7 @@ use crate::dialogs::shared_picture::SharedPicture;
 
 mod coming;
 mod convert;
+mod denoise_model;
 mod filmstrip;
 mod lens;
 mod menu;
@@ -598,6 +599,8 @@ pub(crate) fn take_with(app: &mut PhotocraftApp, ctx: &egui::Context) -> Option<
     }
     // The lens database's download moving on tells the Optics section.
     lens::poll(app);
+    // What Denoise runs: the model installed in the settings folder, once read, or the built-in denoiser.
+    denoise_model::tell(app, ctx);
     let mut reply = None;
     // Raws queued with `queue_open_dialog` after the workspace opened get their tiles at the end of the filmstrip
     // (`filmstrip::sync_pictures`); the raws of one File › Open have theirs from the start (`coming`).
