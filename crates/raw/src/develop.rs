@@ -48,7 +48,7 @@ pub struct DevelopOptions {
 /// height` samples and its 2 × 2 colour cell at the crop's corner (row-major, 0 red, 1 green, 2 blue), the camera
 /// colours at every pixel, still before white balance. The caller brings it, so this crate links no denoiser.
 #[derive(Clone, Copy)]
-pub struct Denoiser(pub fn(&[f32], usize, usize, [u8; 4]) -> Result<Vec<[f32; 3]>, String>);
+pub struct Denoiser(pub fn(&[f32], usize, usize, [u8; 4]) -> std::result::Result<Vec<[f32; 3]>, String>);
 
 impl std::fmt::Debug for Denoiser {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
