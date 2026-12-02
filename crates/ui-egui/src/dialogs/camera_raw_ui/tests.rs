@@ -972,6 +972,33 @@ fn a_remembered_curve_holds_only_for_the_file_as_it_was() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A preset saved in RAW Develop is kept as a file under the settings folder, listed from it again, and deleting it
+/// removes the file.
+#[test]
+fn a_saved_preset_is_kept_as_a_file_and_listed_again() {
+    let (mut app, dng) = raw_app();
+    let dir = std::env::temp_dir().join(format!("photocraft-raw-presets-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let options = craft::settings::OpenOptions::new(craft::settings::Location::Dir(dir.clone())).debounce(std::time::Duration::ZERO);
+    app.services.settings = Some(craft::settings::SettingsStore::<photocraft_engine::prefs::SavedPrefs>::open_with(options));
+    let ctx = app.ctx().clone();
+    app.open_bytes("IMG_0001.dng", &dng).unwrap();
+    let raw = take_queued(&mut app).unwrap();
+    open_raw(&mut app, &ctx, raw).unwrap();
+    menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"exposure": 0.5}}})).unwrap().unwrap();
+    menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"savePreset": "Half Up"}}})).unwrap().unwrap();
+    // The workspace reports the save on its next pass.
+    frame(&mut app);
+    frame(&mut app);
+    let kept = super::presets::listed(&app);
+    assert_eq!(kept.iter().map(|p| (p.name.as_str(), p.settings.exposure)).collect::<Vec<_>>(), vec![("Half Up", 0.5)], "kept and read back");
+    menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"deletePreset": "Half Up"}}})).unwrap().unwrap();
+    frame(&mut app);
+    frame(&mut app);
+    assert!(super::presets::listed(&app).is_empty(), "deleted");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A DNG whose settings Lightroom or Camera Raw saved inside it opens with them, cropped as they
 /// say; opened and left unchanged, nothing is written beside it.
 #[test]

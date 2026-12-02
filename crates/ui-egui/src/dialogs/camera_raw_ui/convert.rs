@@ -415,7 +415,9 @@ fn open_session(
             open = open.filmstrip(items, current);
         }
         // OK is held: a failed filter command keeps the workspace open with its settings.
-        app.framework.dialogs.open(HostedWorkspace::new(RawDevelopWorkspace::new(open), dyn_source).held_ok());
+        let mut workspace = RawDevelopWorkspace::new(open);
+        workspace.set_presets(super::presets::listed(app));
+        app.framework.dialogs.open(HostedWorkspace::new(workspace, dyn_source).held_ok());
     }
     app.raw = Some(RawSession {
         layer,
