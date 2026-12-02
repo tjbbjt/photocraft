@@ -102,6 +102,8 @@ const SCALARS: &[(&str, Field, f32, f32)] = &[
     ("LuminanceNoiseReductionDetail", |p| &mut p.noise_luminance_detail, 0.0, 100.0),
     ("ColorNoiseReduction", |p| &mut p.noise_color, 0.0, 100.0),
     ("ColorNoiseReductionDetail", |p| &mut p.noise_color_detail, 0.0, 100.0),
+    ("LuminanceNoiseReductionContrast", |p| &mut p.noise_luminance_contrast, 0.0, 100.0),
+    ("ColorNoiseReductionSmoothness", |p| &mut p.noise_color_smoothness, 0.0, 100.0),
     ("GrainAmount", |p| &mut p.grain_amount, 0.0, 100.0),
     ("GrainSize", |p| &mut p.grain_size, 0.0, 100.0),
     ("GrainFrequency", |p| &mut p.grain_roughness, 0.0, 100.0),
