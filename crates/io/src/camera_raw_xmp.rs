@@ -393,7 +393,7 @@ pub fn tiff_xmp(file: &mut (impl std::io::Read + std::io::Seek)) -> Option<Vec<u
     }
     let mut table = vec![0u8; usize::from(entries) * 12];
     file.read_exact(&mut table).ok()?;
-    let entry = table.chunks_exact(12).find(|e| half([e[0], e[1]]) == XMP_TAG)?;
+    let entry = table.as_chunks::<12>().0.iter().find(|e| half([e[0], e[1]]) == XMP_TAG)?;
     if !PACKET_TYPES.contains(&half([entry[2], entry[3]])) {
         return None;
     }
