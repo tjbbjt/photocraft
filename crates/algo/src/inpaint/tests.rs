@@ -1270,6 +1270,33 @@ fn a_margin_takes_the_pictures_tone_at_the_edge() {
     assert!((edge..w).all(|x| (0..h).all(|y| at(&img, x, y) == at(&before, x, y))), "the picture stays");
 }
 
+/// A tall cloud on a panorama's edge leaves no line of the fill unmatched: the rows beside the
+/// cloud take the picture's tone as the clear rows do, so the fill shows no streak.
+#[test]
+fn a_cloud_on_the_edge_leaves_no_streak() {
+    let (w, h, edge) = (300usize, 220usize, 150usize);
+    let px: Vec<Px> = (0..w * h).map(|i| if i % w < edge { Px::Hole } else { Px::Source }).collect();
+    let mut img = vec![0.0f32; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let base = [0.22 + 0.05 * y as f32 / h as f32, 0.3, 0.5];
+            let c = if x < edge {
+                base.map(|v| v + 0.06)
+            } else if (30..170).contains(&y) && x < edge + 40 {
+                [0.88; 3]
+            } else {
+                base
+            };
+            img[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&c);
+        }
+    }
+    let before = img.clone();
+    super::sky_edges::finish(&mut img, &px, (w, h, 3), &vec![h as i32; w], 2);
+    let change = |y: usize| img[(y * w + edge - 3) * 3] - before[(y * w + edge - 3) * 3];
+    assert!(change(10) < -0.03, "a clear row takes the picture's tone: {}", change(10));
+    assert!((change(100) - change(10)).abs() < 0.02, "a row beside the cloud too: {} and {}", change(100), change(10));
+}
+
 /// A lens flare in the known sky is never copied into the hole; clear sky still is.
 #[test]
 fn a_lens_flare_is_never_a_source() {

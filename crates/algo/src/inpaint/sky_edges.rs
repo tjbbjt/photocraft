@@ -17,8 +17,13 @@ use super::sky::Split;
 /// picture's longer side, at least [`MIN_REACH`] px.
 const REACH_SHARE: f32 = 1.0 / 24.0;
 const MIN_REACH: usize = 16;
-/// Rows (or columns) the edge's tone difference is averaged over, each way.
+/// Rows (or columns) the edge's tone difference is averaged over, each way, at least; on a big
+/// picture, half the reach (a few hundred rows on a panorama), so the tone changes slowly along
+/// the edge and the fill shows no streaks.
 const ALONG: usize = 48;
+/// Where a cloud covers the edge for longer than that, the window widens up to this many times
+/// before the edge is left as it is: a line with no tone between lines with one is a streak.
+const WIDEN: usize = 4;
 /// Px either side of the edge the tone difference is measured over, at least.
 const ACROSS: usize = 6;
 /// Below this cloudiness a pixel is clear sky for the tone difference.
@@ -85,8 +90,9 @@ pub(super) fn finish(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usiz
     let s = Sky { px, w, ch, top, gap, across, reach, rows, split };
     let mut along_rows = s.rows_way(img);
     let mut along_columns = s.columns_way(img);
-    average_along(&mut along_rows.edges);
-    average_along(&mut along_columns.edges);
+    let along = ALONG.max(reach / 2);
+    average_along(&mut along_rows.edges, along);
+    average_along(&mut along_columns.edges, along);
     let mut changed = 0usize;
     for (i, p) in px.iter().enumerate().take(rows * w) {
         if *p == Px::Hole && s.meet(img, i, &along_rows, &along_columns) {
@@ -260,24 +266,13 @@ fn nearest(at: impl Fn(usize) -> Px, n: usize, reach: usize, sky: impl Fn(usize)
 }
 
 /// Each edge's tone: the mean of the measured differences of the edges on the same side within
-/// [`ALONG`] lines of it and as far from it along the lines (an edge that goes on), 0 with none.
-fn average_along(lines: &mut [Vec<Edge>]) {
-    let n = lines.len();
-    let mut tones: Vec<Vec<[f32; 3]>> = Vec::with_capacity(n);
+/// `along` lines of it and as far from it along the lines (an edge that goes on), the nearer
+/// weighing more so the tone changes smoothly from line to line. Where none was measured that
+/// near (a cloud on the edge), the window widens up to [`WIDEN`] times; 0 with none even then.
+fn average_along(lines: &mut [Vec<Edge>], along: usize) {
+    let mut tones: Vec<Vec<[f32; 3]>> = Vec::with_capacity(lines.len());
     for (k, line) in lines.iter().enumerate() {
-        let mut out = Vec::with_capacity(line.len());
-        for e in line {
-            let (mut sum, mut count) = ([0.0f32; 3], 0usize);
-            for other in &lines[k.saturating_sub(ALONG)..(k + ALONG + 1).min(n)] {
-                for o in other.iter().filter(|o| o.side == e.side && o.at.abs_diff(e.at) <= ALONG) {
-                    if let Some(m) = o.measured {
-                        sum.iter_mut().zip(m).for_each(|(a, v)| *a += v);
-                        count += 1;
-                    }
-                }
-            }
-            out.push(if count == 0 { [0.0; 3] } else { sum.map(|v| v / count as f32) });
-        }
+        let out = line.iter().map(|e| (1..=WIDEN).find_map(|times| tone_near(lines, k, e, along * times)).unwrap_or([0.0; 3])).collect();
         tones.push(out);
     }
     for (line, tone) in lines.iter_mut().zip(tones) {
@@ -285,4 +280,21 @@ fn average_along(lines: &mut [Vec<Edge>]) {
             e.tone = t;
         }
     }
+}
+
+/// The measured differences of the edges on `e`'s side within `along` lines of line `k` and as
+/// far along them, each weighted by how near it is (a tent): `None` when none was measured.
+fn tone_near(lines: &[Vec<Edge>], k: usize, e: &Edge, along: usize) -> Option<[f32; 3]> {
+    let (mut sum, mut total) = ([0.0f32; 3], 0.0f32);
+    let reach = along as f32 + 1.0;
+    for (j, other) in lines.iter().enumerate().take((k + along + 1).min(lines.len())).skip(k.saturating_sub(along)) {
+        for o in other.iter().filter(|o| o.side == e.side && o.at.abs_diff(e.at) <= along) {
+            if let Some(m) = o.measured {
+                let weight = (1.0 - j.abs_diff(k) as f32 / reach) * (1.0 - o.at.abs_diff(e.at) as f32 / reach);
+                sum.iter_mut().zip(m).for_each(|(a, v)| *a += weight * v);
+                total += weight;
+            }
+        }
+    }
+    (total > 0.0).then(|| sum.map(|v| v / total))
 }
