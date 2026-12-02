@@ -72,7 +72,7 @@ pub struct RawComing {
 pub(super) struct StandIn {
     path: String,
     name: String,
-    picture: Arc<Mutex<Option<egui::ColorImage>>>,
+    picture: Arc<Mutex<Option<(egui::ColorImage, bool)>>>,
     /// Its texture, once handed to the workspace: kept while the workspace may draw it.
     tex: Option<egui::TextureHandle>,
 }
@@ -343,9 +343,10 @@ pub(super) fn want(app: &mut PhotocraftApp, i: usize) -> Result<(), String> {
         return Err(crate::i18n::fmt(tl!("{name} can't be shown here: it didn't open as a raw"), &[("name", &name)]));
     }
     crate::jobs_ui::hurry_open(app, &path);
-    // The camera's own preview shows meanwhile, larger than its tile's.
+    // The raw as it was last developed with the settings it opens with shows meanwhile, else the
+    // camera's own preview, larger than its tile's.
     let picture = Arc::new(Mutex::new(None));
-    read_stand_in(path.clone(), Arc::clone(&picture));
+    read_stand_in(path.clone(), Some(look_of(app, &path)), Arc::clone(&picture));
     app.raw_coming.stand_in = Some(StandIn { path: path.clone(), name: name.clone(), picture, tex: None });
     app.raw_coming.wanted = Some(path);
     app.ui.status = crate::i18n::fmt(tl!("Developing {name}…"), &[("name", &name)]);
@@ -357,30 +358,105 @@ pub(super) fn want(app: &mut PhotocraftApp, i: usize) -> Result<(), String> {
 /// is made: its camera preview stands in meanwhile, so the window doesn't wait for the proxy.
 pub(super) fn wait_for(app: &mut PhotocraftApp, document: DocId, name: &str, path: Option<&str>) {
     app.raw_coming.waiting = Some(document);
+    let look = path.map(|path| look_of(app, path));
     app.raw_coming.stand_in = path.map(|path| {
         let picture = Arc::new(Mutex::new(None));
-        read_stand_in(path.to_string(), Arc::clone(&picture));
+        read_stand_in(path.to_string(), look, Arc::clone(&picture));
         StandIn { path: path.to_string(), name: name.to_string(), picture, tex: None }
     });
     app.ui.status = crate::i18n::fmt(tl!("Preparing {name}…"), &[("name", name)]);
     app.ui.status_error = false;
 }
 
-/// Reads the embedded preview of the raw at `path` for the canvas into `into`, off the UI thread.
+/// Reads the picture of the raw at `path` that stands in on the canvas into `into`, off the UI
+/// thread: the raw as PhotoCraft last developed it with `look` (the settings it opens with), else
+/// the camera's preview inside the file, which shows the file as its camera or the application
+/// that last saved it made it, not as it will develop here. True for PhotoCraft's own.
 #[cfg(not(target_arch = "wasm32"))]
-fn read_stand_in(path: String, into: Arc<Mutex<Option<egui::ColorImage>>>) {
+fn read_stand_in(path: String, look: Option<Look>, into: Arc<Mutex<Option<(egui::ColorImage, bool)>>>) {
     let _ = std::thread::Builder::new().name("raw stand-in".into()).spawn(move || {
-        let Ok(bytes) = std::fs::read(&path) else { return };
-        let Some((w, h, rgba)) = photocraft_io::raw::tile_preview(&bytes, STAND_IN_SIDE) else { return };
-        let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-        if let Ok(mut slot) = into.lock() {
+        let img = look.and_then(|look| cached_look(&path, &look)).map(|img| (img, true)).or_else(|| {
+            let bytes = std::fs::read(&path).ok()?;
+            let (w, h, rgba) = photocraft_io::raw::tile_preview(&bytes, STAND_IN_SIDE)?;
+            Some((egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba), false))
+        });
+        if let (Some(img), Ok(mut slot)) = (img, into.lock()) {
             *slot = Some(img);
         }
     });
 }
 
 #[cfg(target_arch = "wasm32")]
-fn read_stand_in(_path: String, _into: Arc<Mutex<Option<egui::ColorImage>>>) {}
+fn read_stand_in(_path: String, _look: Option<Look>, _into: Arc<Mutex<Option<(egui::ColorImage, bool)>>>) {}
+
+/// The settings a raw opens with, for finding the picture of it developed with them: its sidecar's,
+/// else Auto (worked out from the raw when it opens) or the defaults.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Look {
+    Settings(CameraRaw),
+    Auto,
+}
+
+/// The settings the raw at `path` opens with, as a [`Look`].
+pub(super) fn look_of(app: &PhotocraftApp, path: &str) -> Look {
+    if let Some((loaded, _, _)) = super::sidecar::read_sidecar(path) {
+        return Look::Settings(loaded);
+    }
+    if app.session.prefs().raw_defaults.apply_auto_tone { Look::Auto } else { Look::Settings(CameraRaw::default()) }
+}
+
+/// Long side of a raw's picture kept as developed, to stand in for it the next time it opens.
+pub(super) const LOOK_SIDE: usize = STAND_IN_SIDE as usize;
+
+/// Pictures of raws as PhotoCraft developed them, kept between sessions beside the filmstrip's
+/// thumbnails (bounded): one stands in for a raw being developed again with the same settings.
+#[cfg(not(target_arch = "wasm32"))]
+fn look_cache() -> Option<&'static craft::preview_cache::disk::DiskCache> {
+    static CACHE: std::sync::OnceLock<Option<craft::preview_cache::disk::DiskCache>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let dir = photocraft_raster::spill::stats().dir?.parent()?.join("raw-looks");
+            Some(craft::preview_cache::disk::DiskCache::new(&dir, 512 << 20))
+        })
+        .as_ref()
+}
+
+/// A kept picture's key: the raw file at `path` as it is on disk and the settings it was developed with.
+#[cfg(not(target_arch = "wasm32"))]
+fn look_key(path: &str, look: &Look) -> Option<craft::preview_cache::Hash128> {
+    let meta = std::fs::metadata(path).ok()?;
+    let changed = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some(craft::preview_cache::Hasher128::new().str(&format!("raw look|{path}|{}|{changed}|{look:?}", meta.len())).finish())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cached_look(path: &str, look: &Look) -> Option<egui::ColorImage> {
+    let img = look_cache()?.get(look_key(path, look)?)?;
+    let bytes: Vec<u8> = img.data.iter().flatten().copied().collect();
+    Some(egui::ColorImage::from_rgba_unmultiplied([img.width, img.height], &bytes))
+}
+
+/// Keeps the picture `make` makes, the raw at `path` developed with each of `looks`, for the next
+/// time it opens: made and written off the UI thread.
+pub(super) fn remember_look(path: String, looks: Vec<Look>, make: impl FnOnce() -> egui::ColorImage + Send + 'static) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = std::thread::Builder::new().name("raw look keep".into()).spawn(move || {
+            let Some(cache) = look_cache() else { return };
+            let img = make();
+            let [width, height] = img.size;
+            let data = img.pixels.iter().map(|c| [c.r(), c.g(), c.b(), 255]).collect();
+            let picture = craft::preview_cache::Rgba8 { width, height, data };
+            for look in &looks {
+                if let Some(key) = look_key(&path, look) {
+                    cache.put(key, &picture);
+                }
+            }
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (path, looks, make);
+}
 
 /// Shows the wanted raw's camera preview in the workspace once it has been read, and puts it away
 /// when nothing is wanted any more (the raw was shown, or its open ended without it).
@@ -400,9 +476,13 @@ pub(super) fn sync_stand_in(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if stand_in.tex.is_some() {
         return;
     }
-    let Some(img) = stand_in.picture.lock().ok().and_then(|mut slot| slot.take()) else { return };
+    let Some((img, ours)) = stand_in.picture.lock().ok().and_then(|mut slot| slot.take()) else { return };
     let tex = ctx.load_texture(format!("camera-raw-stand-in-{}", stand_in.path), img, egui::TextureOptions::LINEAR);
-    let label = crate::i18n::fmt(tl!("Camera preview of {name}"), &[("name", &stand_in.name)]);
+    let label = if ours {
+        crate::i18n::fmt(tl!("{name} as last developed, until it is developed again"), &[("name", &stand_in.name)])
+    } else {
+        crate::i18n::fmt(tl!("Camera preview of {name}"), &[("name", &stand_in.name)])
+    };
     let picture = egui::load::SizedTexture::from_handle(&tex);
     stand_in.tex = Some(tex);
     if let Some(hosted) = app.framework.dialogs.get_mut::<super::Hosted>() {

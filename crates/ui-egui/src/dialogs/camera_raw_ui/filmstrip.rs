@@ -67,7 +67,12 @@ fn thumbnail(app: &PhotocraftApp, index: usize) -> Option<egui::ColorImage> {
 
 /// `px` (`w`×`h`) box-averaged down to at most [`THUMB_SIDE`] pixels on its long side.
 fn shrink(px: &[[f32; 4]], w: usize, h: usize) -> (Vec<[f32; 4]>, usize, usize) {
-    let k = w.max(h).div_ceil(THUMB_SIDE).max(1);
+    shrink_to(px, w, h, THUMB_SIDE)
+}
+
+/// `px` (`w`×`h`) box-averaged down to at most `side` pixels on its long side.
+fn shrink_to(px: &[[f32; 4]], w: usize, h: usize, side: usize) -> (Vec<[f32; 4]>, usize, usize) {
+    let k = w.max(h).div_ceil(side.max(1)).max(1);
     let (tw, th) = (w.div_ceil(k), h.div_ceil(k));
     let mut acc = vec![[0.0f32; 5]; tw * th];
     for (i, q) in px.iter().enumerate().take(w * h) {
@@ -255,17 +260,42 @@ pub(super) fn keep(app: &mut PhotocraftApp, settings: &CameraRaw, demosaic: phot
     let Some(session) = app.raw.as_ref() else { return };
     let Some(raw) = &session.raw_open else { return };
     let (document, original, source) = (raw.document, session.original.clone(), session.source.clone());
+    // The settings it will open with next time that these are: these, and Auto when they are what
+    // Auto gave a raw without a sidecar.
+    let looks = raw.path.as_deref().map(|path| {
+        let mut looks = vec![super::coming::Look::Settings(settings.clone())];
+        if super::coming::look_of(app, path) == super::coming::Look::Auto && settings == &original {
+            looks.push(super::coming::Look::Auto);
+        }
+        (path.to_string(), looks)
+    });
     let Some(held) = app.raw_shelf.iter_mut().find(|h| h.raw.document == document) else { return };
     held.kept = Some((settings.clone(), original));
     held.raw.demosaic = demosaic;
-    if !thumbnail {
+    // The preview may not have caught up with the last edit: the thumbnail shows what was kept.
+    // Leaving the dialog, only a preview that has is kept.
+    let developed = match source.developed().filter(|d| &d.settings == settings) {
+        Some(d) => d.processed.clone(),
+        None if thumbnail => source.proxy_job(settings).run().px,
+        None => return,
+    };
+    if developed.is_empty() {
         return;
     }
-    // The preview may not have caught up with the last edit: the thumbnail shows what was kept.
-    let developed = source.developed().filter(|d| &d.settings == settings).map(|d| d.processed.clone()).unwrap_or_else(|| source.proxy_job(settings).run().px);
-    if !developed.is_empty() {
+    // A picture of it as developed stands in for it the next time it opens, while it develops.
+    if let Some((path, looks)) = looks {
+        let (px, w, h) = shrink_to(&developed, source.pw, source.ph, super::coming::LOOK_SIDE);
+        let display = std::sync::Arc::clone(&source.display);
+        super::coming::remember_look(path, looks, move || image(&px, w, h, &display));
+    }
+    if thumbnail {
         let (px, w, h) = shrink(&developed, source.pw, source.ph);
-        held.thumb = Some(image(&px, w, h, &source.display));
+        let thumb = image(&px, w, h, &source.display);
+        // Its tile shows it so the next time the file is opened too.
+        if let Some(path) = &held.raw.path {
+            super::coming::remember_thumb(path, &thumb);
+        }
+        held.thumb = Some(thumb);
         held.tex = None;
     }
 }
