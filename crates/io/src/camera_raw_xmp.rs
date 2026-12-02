@@ -19,8 +19,13 @@
 //! document with it ([`crate::raw::RawTuning::crop`]). The settings have no crop (Camera Raw
 //! Filter has none). Without `HasCrop`, or with `HasCrop="False"`, the crop keys are stale and
 //! mean nothing. A straightened crop (`CropAngle` other than 0) isn't applied.
+//!
+//! Point Color has no `crs:` setting PhotoCraft writes: its samples are kept in PhotoCraft's own
+//! namespace ([`PC_NS`]) as `pcrd:PointColors`, each sample eight numbers (the colour's red, green
+//! and blue, 0 to 1, then its hue, saturation and luminance shifts, variance and range), samples
+//! separated by `;`. Other applications leave it alone or drop it.
 
-use craft::imaging::raw::VignetteStyle;
+use craft::imaging::raw::{MAX_POINT_COLORS, PointColorSample, VignetteStyle};
 pub use craft_crs::{CROP_KEYS, CRS_NS, Crop, MAX_XMP_BYTES};
 use craft_crs::{CropState, Settings, Value, number, points, signed, toolkit};
 use photocraft_algo::camera_raw::{CameraRaw, validate_curve};
@@ -265,6 +270,10 @@ pub fn load(params: &mut CameraRaw, bytes: &[u8]) -> Result<LoadReport, String> 
             }
         }
     }
+    if let Some(points) = std::str::from_utf8(bytes).ok().and_then(point_colors) {
+        next.point_colors = points;
+        report.applied += 1;
+    }
     match settings.crop() {
         CropState::None => {}
         CropState::Crop(c) => {
@@ -326,7 +335,67 @@ pub fn save_with_crop(params: &CameraRaw, crop: Option<Crop>) -> String {
         let items = pts.into_iter().map(|[x, y]| format!("{}, {}", x.round(), y.round())).collect();
         settings.set_seq(name, items);
     }
-    settings.to_xmp(TOOLKIT)
+    let text = settings.to_xmp(TOOLKIT);
+    match point_colors_text(&p.point_colors) {
+        Some(points) => after_crs_namespace(text, &format!("\n    xmlns:pcrd=\"{PC_NS}\"\n   pcrd:PointColors=\"{points}\"")),
+        None => text,
+    }
+}
+
+/// PhotoCraft's namespace for RAW Develop settings that have no `crs:` setting.
+pub const PC_NS: &str = "http://ns.getartcraft.com/photocraft/raw-develop/1.0/";
+
+/// `text` with `attributes` written right after the `crs:` namespace's declaration, on the same
+/// `rdf:Description` (unchanged when it has none).
+fn after_crs_namespace(text: String, attributes: &str) -> String {
+    let crs = format!("xmlns:crs=\"{CRS_NS}\"");
+    match text.find(&crs) {
+        Some(at) => {
+            let end = at + crs.len();
+            format!("{}{attributes}{}", &text[..end], &text[end..])
+        }
+        None => text,
+    }
+}
+
+/// The Point Color samples as `pcrd:PointColors` holds them; `None` for none.
+fn point_colors_text(points: &[PointColorSample]) -> Option<String> {
+    let samples: Vec<String> = points
+        .iter()
+        .take(MAX_POINT_COLORS)
+        .map(|s| {
+            let [r, g, b] = s.rgb.map(|v| format!("{v:.4}"));
+            let shifts = [s.hue_shift, s.sat_shift, s.lum_shift, s.variance, s.range].map(|v| format!("{v:.0}"));
+            format!("{r} {g} {b} {}", shifts.join(" "))
+        })
+        .collect();
+    (!samples.is_empty()).then(|| samples.join(";"))
+}
+
+/// The Point Color samples of a settings file's `pcrd:PointColors` (an attribute), each clamped
+/// to its range; `None` when the file has none. A sample that isn't eight numbers is left out;
+/// no more than [`MAX_POINT_COLORS`] are read.
+fn point_colors(text: &str) -> Option<Vec<PointColorSample>> {
+    let key = "pcrd:PointColors=\"";
+    let at = text.find(key)? + key.len();
+    let value = text[at..].split('"').next()?;
+    let samples = value
+        .split(';')
+        .filter_map(|sample| {
+            let n: Vec<f32> = sample.split_whitespace().map(str::parse).collect::<Result<_, _>>().ok()?;
+            let numbers: [f32; 8] = n.as_slice().try_into().ok()?;
+            if !numbers.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let [r, g, b, hue, sat, lum, variance, range] = numbers;
+            let mut s = PointColorSample::new([r, g, b].map(|v| v.clamp(0.0, 1.0)));
+            let shift = |v: f32| v.clamp(-100.0, 100.0);
+            (s.hue_shift, s.sat_shift, s.lum_shift, s.variance, s.range) = (shift(hue), shift(sat), shift(lum), shift(variance), range.clamp(0.0, 100.0));
+            Some(s)
+        })
+        .take(MAX_POINT_COLORS)
+        .collect();
+    Some(samples)
 }
 
 /// The XMP namespace that holds a file's rating.
@@ -340,14 +409,7 @@ pub fn save_rated(params: &CameraRaw, crop: Option<Crop>, rating: i8) -> String 
     if rating == 0 {
         return text;
     }
-    let crs = format!("xmlns:crs=\"{CRS_NS}\"");
-    match text.find(&crs) {
-        Some(at) => {
-            let end = at + crs.len();
-            format!("{}\n    xmlns:xmp=\"{XMP_NS}\"\n   xmp:Rating=\"{rating}\"{}", &text[..end], &text[end..])
-        }
-        None => text,
-    }
+    after_crs_namespace(text, &format!("\n    xmlns:xmp=\"{XMP_NS}\"\n   xmp:Rating=\"{rating}\""))
 }
 
 /// The rating (`xmp:Rating`) of a settings file, sidecar or XMP packet: 1 to 5 stars, −1 rejected, 0 when it has none
@@ -725,6 +787,28 @@ mod tests {
         let mut back = CameraRaw::default();
         load(&mut back, save(&p).as_bytes()).unwrap();
         assert_eq!((back.convert_to_grayscale, back.gray_mix), (true, p.gray_mix));
+    }
+
+    /// Point Color's samples go to the file, in PhotoCraft's namespace beside the rating, and come back; a file with
+    /// a broken sample keeps the others, and one without samples leaves them as they were.
+    #[test]
+    fn point_colors_round_trip() {
+        let mut sample = PointColorSample::new([0.8, 0.3, 0.2]);
+        (sample.hue_shift, sample.lum_shift, sample.range) = (40.0, -25.0, 70.0);
+        let p = cr!(point_colors: vec![sample, PointColorSample::new([0.1, 0.5, 0.9])]);
+        let text = save_rated(&p, None, 3);
+        let mut back = CameraRaw::default();
+        load(&mut back, text.as_bytes()).unwrap();
+        assert_eq!(back.point_colors.len(), 2);
+        assert!(back.point_colors[0].rgb.iter().zip(sample.rgb).all(|(a, b)| (a - b).abs() < 1e-3));
+        assert_eq!((back.point_colors[0].hue_shift, back.point_colors[0].lum_shift, back.point_colors[0].range), (40.0, -25.0, 70.0));
+        assert_eq!(rating(text.as_bytes()), 3, "the rating is kept beside them");
+        let broken = text.replace(";0.1000", ";nope");
+        let mut kept = CameraRaw::default();
+        load(&mut kept, broken.as_bytes()).unwrap();
+        assert_eq!(kept.point_colors.len(), 1, "the broken sample is left out");
+        load(&mut kept, save(&CameraRaw::default()).as_bytes()).unwrap();
+        assert_eq!(kept.point_colors.len(), 1, "a file without samples leaves them");
     }
 
     /// A rating goes to the file beside the settings and comes back, attribute or element; settings files load as

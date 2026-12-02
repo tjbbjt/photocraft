@@ -95,7 +95,20 @@ fn to_shared(p: &CameraRaw) -> craft_develop::camera_raw::CameraRaw {
     s.calibration_sat = p.calibration_sat;
     s.convert_to_grayscale = p.convert_to_grayscale;
     s.gray_mix = p.gray_mix;
+    s.point_colors = p.point_colors.iter().map(to_shared_point).collect();
     s
+}
+
+fn to_shared_point(p: &craft::imaging::raw::PointColorSample) -> craft_develop::camera_raw::PointColorSample {
+    let mut s = craft_develop::camera_raw::PointColorSample::new(p.rgb);
+    (s.hue_shift, s.sat_shift, s.lum_shift, s.variance, s.range) = (p.hue_shift, p.sat_shift, p.lum_shift, p.variance, p.range);
+    s
+}
+
+fn from_shared_point(s: &craft_develop::camera_raw::PointColorSample) -> craft::imaging::raw::PointColorSample {
+    let mut p = craft::imaging::raw::PointColorSample::new(s.rgb);
+    (p.hue_shift, p.sat_shift, p.lum_shift, p.variance, p.range) = (s.hue_shift, s.sat_shift, s.lum_shift, s.variance, s.range);
+    p
 }
 
 fn copy_from_shared(s: &craft_develop::camera_raw::CameraRaw, p: &mut CameraRaw) {
@@ -152,6 +165,7 @@ fn copy_from_shared(s: &craft_develop::camera_raw::CameraRaw, p: &mut CameraRaw)
     p.calibration_sat = s.calibration_sat;
     p.convert_to_grayscale = s.convert_to_grayscale;
     p.gray_mix = s.gray_mix;
+    p.point_colors = s.point_colors.iter().map(from_shared_point).collect();
 }
 
 /// Fills in an automatic tone adjustment from the image's percentiles (`px` in sRGB).

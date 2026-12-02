@@ -953,6 +953,24 @@ fn black_and_white_turns_the_preview_grey() {
     assert!(processed(&app).iter().zip(&grey).any(|(a, b)| (a[0] - b[0]).abs() > 0.01), "the mix changes the greys");
 }
 
+/// A colour picked for Point Color reaches the develop: lightening the colours near it changes the preview.
+#[test]
+fn point_color_changes_the_preview() {
+    let (mut app, dng) = raw_app();
+    let ctx = app.ctx().clone();
+    app.open_bytes("IMG_0020.dng", &dng).unwrap();
+    let raw = take_queued(&mut app).unwrap();
+    open_raw(&mut app, &ctx, raw).unwrap();
+    settle(&mut app);
+    let before = processed(&app);
+    develop(&mut app, &ctx, json!({"ui": {"set": {"pointColorAt": [2.0, 2.0]}}}));
+    let picked = shown(&app).point_colors;
+    assert_eq!(picked.len(), 1, "the colour clicked is kept");
+    let rgb = picked[0].rgb;
+    develop(&mut app, &ctx, json!({"ui": {"set": {"pointColors": [{"rgb": rgb, "lumShift": 100, "range": 100}]}}}));
+    assert!(processed(&app).iter().zip(&before).any(|(a, b)| (a[0] - b[0]).abs() > 0.01), "the colours near it are lighter");
+}
+
 #[test]
 fn auto_sets_the_light_sliders_from_the_image() {
     let (mut app, dng) = raw_app();
