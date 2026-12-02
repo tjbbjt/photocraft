@@ -88,7 +88,14 @@ struct State {
     log: std::collections::VecDeque<(u64, PixelRect)>,
     /// Tiles developed (not taken from the cache) since the pyramid was made.
     developed: u64,
+    /// Until when no tile is developed: settings changed by an edit, and more edits may follow
+    /// (a slider being dragged). The proxy follows the edits meanwhile; tiles of every passing
+    /// value were work thrown away, and they kept the cores from the proxy.
+    quiet_until: Option<std::time::Instant>,
 }
+
+/// How long the settings stay the same before tiles of them are developed.
+pub(crate) const SETTLE: std::time::Duration = std::time::Duration::from_millis(350);
 
 /// Changes [`State::log`] remembers.
 const LOG_MAX: usize = 1024;
@@ -159,6 +166,7 @@ impl Pyramid {
                 wake: None,
                 log: std::collections::VecDeque::new(),
                 developed: 0,
+                quiet_until: None,
             }),
             landed: AtomicU64::new(0),
         }
@@ -177,6 +185,8 @@ impl Pyramid {
         if state.settings.as_ref() == Some(&key) {
             return;
         }
+        // The first settings (a raw shown) develop at once; a change waits until the edits pause.
+        state.quiet_until = state.settings.is_some().then(|| std::time::Instant::now() + SETTLE);
         state.settings = Some(key);
         state.epoch = state.epoch.wrapping_add(1);
         state.curve = curve;
@@ -217,6 +227,8 @@ impl Pyramid {
     /// the proxy). The ring of tiles around the view is asked for after the view's, so a pan finds
     /// them done, and the level four times coarser after those, for the next pan or zoom out.
     /// Nothing for a factor at or past `coarsest` (the proxy is as fine).
+    /// Developing waits while the edits are settling, and while `may_start` is false (the view's
+    /// refinement is still being developed: the tiles would take its cores for the same pixels).
     pub(crate) fn paint(
         self: &Arc<Self>,
         region: RasterRect,
@@ -224,6 +236,7 @@ impl Pyramid {
         coarsest: u32,
         display: &photocraft_engine::display_color::CanvasDisplay,
         out: &mut ColorImage,
+        may_start: bool,
     ) {
         let level = 1u32 << (31 - factor.max(1).leading_zeros());
         if level >= coarsest.max(1) {
@@ -289,8 +302,20 @@ impl Pyramid {
             state.wanted.push(tile);
             any = true;
         }
-        if any {
-            self.start(&mut state);
+        if any || !state.wanted.is_empty() {
+            match state.quiet_until.and_then(|t| t.checked_duration_since(std::time::Instant::now())) {
+                // Looked at again once the edits have paused.
+                Some(left) => {
+                    if let Some((ctx, viewport)) = &state.wake {
+                        ctx.request_repaint_after_for(left, *viewport);
+                    }
+                }
+                None if may_start => {
+                    state.quiet_until = None;
+                    self.start(&mut state);
+                }
+                None => {}
+            }
         }
     }
 
@@ -375,6 +400,11 @@ impl Pyramid {
         loop {
             let (tile, epoch, params, curve, inputs, cached) = {
                 let mut state = self.state();
+                // Edits are coming: the workers stop, and start again once they pause.
+                if state.quiet_until.is_some_and(|t| std::time::Instant::now() < t) {
+                    state.workers -= 1;
+                    return;
+                }
                 let (Some(tile), Some((params, _))) = (state.wanted.pop(), state.settings.clone()) else {
                     state.workers -= 1;
                     return;
@@ -754,7 +784,7 @@ mod tests {
     fn painted(p: &Arc<Pyramid>, region: RasterRect, factor: u32, display: &photocraft_engine::display_color::CanvasDisplay) -> ColorImage {
         let size = [((region.x1 - region.x0) as u32).div_ceil(factor) as usize, ((region.y1 - region.y0) as u32).div_ceil(factor) as usize];
         let mut out = ColorImage::new(size, vec![Color32::RED; size[0] * size[1]]);
-        p.paint(region, factor, 16, display, &mut out);
+        p.paint(region, factor, 16, display, &mut out, true);
         out
     }
 
@@ -869,6 +899,11 @@ mod tests {
         other.exposure = -1.0;
         pyramid.set_settings(&ctx, &other, None, &inputs);
         assert!(painted(&pyramid, view, 4, &display).pixels.iter().all(|p| *p == Color32::RED), "the old settings' tiles are not shown");
+        // An edit's tiles wait until the edits pause: none develops meanwhile.
+        assert_eq!(pyramid.state().workers, 0, "no tile develops while the edits may go on");
+        std::thread::sleep(SETTLE);
+        painted(&pyramid, view, 4, &display);
         settle(&pyramid);
+        assert!(painted(&pyramid, view, 4, &display).pixels.iter().all(|p| *p != Color32::RED), "once they pause, the new settings' tiles land");
     }
 }

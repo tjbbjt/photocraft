@@ -29,7 +29,20 @@ pub(crate) enum Coverage {
     None,
 }
 
-type DetailResult = Result<(u64, Surface), String>;
+/// A refinement's ticket, its pixels, and the pixels as the screen shows them (converted on the
+/// worker: converting them on the UI thread as the canvas read them cost a frame of 100 ms or more
+/// each time one landed).
+type DetailResult = Result<(u64, Surface, Option<Arc<ColorImage>>), String>;
+
+/// The texels a refinement at `place` has: at the document's own pixels when it is full size, from
+/// (0, 0) when reduced.
+fn surface_rect(place: Place) -> PixelRect {
+    if place.scale <= 1 {
+        place.region
+    } else {
+        PixelRect::new(0, 0, place.region.width().div_ceil(place.scale) as i32, place.region.height().div_ceil(place.scale) as i32)
+    }
+}
 
 /// Document pixels one refinement develops at most (after its reduction): bounded work and
 /// memory whatever the raw's size.
@@ -139,6 +152,10 @@ pub(crate) struct DetailPreview {
     coverage: Coverage,
     /// The last accepted refinement, by the ticket of its request, and where it lies.
     result: Option<(u64, Surface)>,
+    /// `result` as the screen shows it, when the worker converted it, by the same ticket.
+    shown: Option<(u64, Arc<ColorImage>)>,
+    /// The display the worker converts a refinement for; none converts it on the canvas's read.
+    pub(crate) display: Option<Arc<photocraft_engine::display_color::CanvasDisplay>>,
     result_place: Place,
     /// The running refinement, by ticket, where it will lie and its own cancel flag.
     pending: Option<(u64, Receiver<DetailResult>)>,
@@ -180,6 +197,8 @@ impl DetailPreview {
             area,
             coverage,
             result: None,
+            shown: None,
+            display: None,
             result_place: whole,
             pending: None,
             pending_place: whole,
@@ -211,6 +230,32 @@ impl DetailPreview {
         self.pending.is_some()
     }
 
+    /// Whether `params` at source `revision` are an edit of the settings refined so far (none
+    /// refined yet is not an edit: a raw just shown refines at once).
+    pub(crate) fn is_edit(&self, revision: u64, params: &CameraRaw) -> bool {
+        self.settings.as_ref().is_some_and(|(r, p)| *r != revision || p != params)
+    }
+
+    /// Drops the refinement of other settings than `params` (and stops one running), so the
+    /// proxy's develop of them shows instead of an old refinement over it; nothing new starts
+    /// until [`request`](Self::request).
+    pub(crate) fn drop_stale(&mut self, revision: u64, params: &CameraRaw) {
+        if !self.is_edit(revision, params) {
+            return;
+        }
+        self.settings = Some((revision, params.clone()));
+        self.result = None;
+        self.ready = false;
+        self.mask = None;
+        self.error = None;
+        if let Some(old) = self.pending_cancel.take() {
+            old.store(true, Ordering::Relaxed);
+        }
+        self.pending = None;
+        self.ticket = self.ticket.wrapping_add(1);
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     /// Takes a finished refinement of the latest request, so it is shown. The canvas asks for its
     /// revision every frame, which calls this; a refinement that lands wakes the UI for it.
     pub(crate) fn poll_latest(&mut self) {
@@ -230,7 +275,8 @@ impl DetailPreview {
         self.pending = None;
         self.pending_cancel = None;
         match result {
-            Ok((r, surface)) if r == ticket => {
+            Ok((r, surface, shown)) if r == ticket => {
+                self.shown = shown.map(|image| (r, image));
                 if let Some(key) = self.settings.clone().and_then(|(_, params)| self.made_key(&params, self.pending_place)) {
                     keep_refinement(key, &surface);
                 }
@@ -294,6 +340,7 @@ impl DetailPreview {
         let source = self.source.clone();
         let raw_curve = self.raw_curve.clone();
         let coverage = self.coverage.clone();
+        let display = self.display.clone();
         let params = params.clone();
         let inputs = DevelopInputs { pixel_scale: 1.0 / place.scale as f32, ..*inputs };
         let cancel = self.cancel.clone();
@@ -323,7 +370,10 @@ impl DetailPreview {
                     develop_at(&reduced, raw_curve.as_deref().map(Vec::as_slice), size, &params, &inputs, &coverage, at)
                 }
             }))
-            .map(|surface| (ticket, surface))
+            .map(|surface| {
+                let shown = display.as_ref().filter(|_| !stopped()).map(|d| Arc::new(crop_image(&surface, surface_rect(place), d)));
+                (ticket, surface, shown)
+            })
             .map_err(|_| "RAW Develop detail preview failed; the proxy remains available".into());
             let (w, h) = (place.region.width().div_ceil(place.scale), place.region.height().div_ceil(place.scale));
             let ms = started.elapsed().as_millis();
@@ -429,7 +479,13 @@ impl DetailPreview {
         if want.is_empty() {
             return true;
         }
-        let src = crop_image(surface, src_rect, display);
+        // The worker's conversion of the whole refinement when there is one, else the part asked for.
+        let ticket = self.result.as_ref().map(|(t, _)| *t);
+        let converted = self.shown.as_ref().filter(|(t, _)| Some(*t) == ticket).map(|(_, image)| image.clone());
+        let (src, src_rect) = match converted {
+            Some(image) => (image, surface_rect(place)),
+            None => (Arc::new(crop_image(surface, src_rect, display)), src_rect),
+        };
         let factor = i64::from(factor.max(1));
         let (out_w, out_h) = (out.size[0], out.size[1]);
         let src_w = src.size[0];
@@ -784,7 +840,7 @@ mod tests {
         let mut preview = DetailPreview::new(source.clone(), PixelRect::new(0, 0, 16, 16), Coverage::None);
         let (tx, rx) = std::sync::mpsc::channel();
         preview.pending = Some((1, rx));
-        tx.send(Ok((1, source.clone()))).unwrap();
+        tx.send(Ok((1, source.clone(), None))).unwrap();
         preview.poll(2);
         assert!(preview.result.is_none());
         assert!(!preview.pending());
@@ -795,7 +851,7 @@ mod tests {
         assert_eq!(preview.failed_revision, Some(1), "a failure must not suppress the new revision");
         let (tx, rx) = std::sync::mpsc::channel();
         preview.pending = Some((2, rx));
-        tx.send(Ok((2, source))).unwrap();
+        tx.send(Ok((2, source, None))).unwrap();
         preview.poll(2);
         assert_eq!(preview.result.as_ref().map(|(r, _)| *r), Some(2));
         assert!(preview.error.is_none());
