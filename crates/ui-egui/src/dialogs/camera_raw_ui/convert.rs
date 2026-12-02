@@ -285,6 +285,31 @@ fn film_items(app: &PhotocraftApp, raw: &RawOpen) -> (Vec<RawFilmItem>, usize, V
 /// like) keeps its first IFD and its EXIF there; settings past it are left out.
 const SHOT_HEAD: usize = 1 << 20;
 
+/// The footer's line for a raw being opened at `width` × `height`: the colour space, depth, size and resolution the
+/// Camera Raw Defaults open it in.
+pub(super) fn output_line(d: &photocraft_engine::prefs::RawDefaults, width: usize, height: usize) -> String {
+    use photocraft_engine::prefs::{RawColorSpace, RawDepth};
+    let space = match d.color_space {
+        RawColorSpace::Srgb => "sRGB",
+        RawColorSpace::AdobeRgb => tl!("Adobe RGB (1998) compatible"),
+        RawColorSpace::ProPhoto => tl!("ProPhoto compatible"),
+        RawColorSpace::DisplayP3 => tl!("Display P3"),
+    };
+    let bits = if d.bit_depth == RawDepth::Eight { "8" } else { "16" };
+    let megapixels = format!("{:.1}", (width * height) as f64 / 1_000_000.0);
+    crate::i18n::fmt(
+        tl!("{space}, {bits} bits, {width} × {height} ({megapixels} MP), {ppi} ppi"),
+        &[
+            ("space", space),
+            ("bits", bits),
+            ("width", &width.to_string()),
+            ("height", &height.to_string()),
+            ("megapixels", &megapixels),
+            ("ppi", &format!("{}", d.resolution.round())),
+        ],
+    )
+}
+
 /// The shot's settings of `raw` for under the histogram: ISO, focal length, aperture, shutter speed and lens, those
 /// its EXIF has. `None` for a raw whose EXIF isn't TIFF-structured at its start (CR3, RAF, RW2 …) or has none.
 pub(super) fn shot_info(raw: &RawOpen) -> Option<String> {
@@ -448,6 +473,8 @@ fn open_session(
         Target::OpenRaw => RawTarget::OpenRaw,
     };
     let dyn_source: Arc<dyn RawDevelopSource> = source.clone();
+    // What the raw opens as, for the footer: only a raw being opened has one.
+    let output = (target == Target::OpenRaw).then(|| output_line(&app.session.prefs().raw_defaults, w, h));
     if showing_another {
         let (_, current, _) = film.unwrap_or_default();
         let shot = raw_open.as_ref().and_then(shot_info);
@@ -455,6 +482,7 @@ fn open_session(
             hosted.set_source(dyn_source);
             hosted.workspace_mut().show_item_of(current, PixelSize::new(w as u32, h as u32), settings, original.clone(), demosaic);
             hosted.workspace_mut().set_shot_info(shot.map(Label::from));
+            hosted.workspace_mut().set_output_line(output.map(Label::from));
         }
     } else {
         let mut open = RawDevelopOpen::new(subject, PixelSize::new(w as u32, h as u32), raw_target, settings).original(original.clone()).navigation(navigation);
@@ -476,6 +504,7 @@ fn open_session(
         }
         workspace.set_presets(super::presets::listed(app));
         workspace.set_shot_info(raw_open.as_ref().and_then(shot_info).map(Label::from));
+        workspace.set_output_line(output.map(Label::from));
         app.framework.dialogs.open(HostedWorkspace::new(workspace, dyn_source).held_ok());
     }
     app.raw = Some(RawSession {
