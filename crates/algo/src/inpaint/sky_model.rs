@@ -288,7 +288,10 @@ impl SkyModel {
                 let (bx, by) = ((k % bw) as i64, (k / bw) as i64);
                 let mut acc = [0.0f32; 4];
                 let mut n = 0.0f32;
-                for (dx, dy) in (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (dx, dy))) {
+                // Over the blocks two around, the nearer weighing more: a correction that changed block by block
+                // showed each block's edge as a step in the sky's tone.
+                for (dx, dy) in (-2..=2).flat_map(|dy| (-2..=2).map(move |dx| (dx, dy))) {
+                    let tent = (3 - dx.abs()) as f32 * (3 - dy.abs()) as f32 / 9.0;
                     let (x, y) = (bx + dx, by + dy);
                     if x < 0 || y < 0 || x >= bw as i64 || y >= bh as i64 {
                         continue;
@@ -301,15 +304,15 @@ impl SkyModel {
                         continue;
                     }
                     let m = mean[at].unwrap_or([0.0; 4]);
-                    let wt = m[3];
+                    let wt = m[3] * tent;
                     acc[0] += m[0] * wt;
                     acc[1] += m[1] * wt;
                     acc[2] += m[2] * wt;
                     acc[3] += wt;
-                    n += 1.0;
+                    n += tent;
                 }
                 let wsum = acc[3].max(1e-6);
-                [acc[0] / wsum, acc[1] / wsum, acc[2] / wsum, acc[3] / n.max(1.0)]
+                [acc[0] / wsum, acc[1] / wsum, acc[2] / wsum, acc[3] / n.max(1e-6)]
             })
             .collect();
         // Spread over the pixels between block centres.
@@ -339,7 +342,9 @@ impl SkyModel {
                     continue;
                 }
                 let m = at_block(x, y);
-                let weight = weight * m[3];
+                // Mostly clear sky around is evened all the way: only where cloud holds most of the blocks around does
+                // the evening ease off.
+                let weight = weight * smooth_share(m[3]);
                 if weight <= 0.0 {
                     continue;
                 }
@@ -361,6 +366,12 @@ impl SkyModel {
         }
         (self.at(t, c) - self.at(s, c)).clamp(-MAX_SHIFT, MAX_SHIFT)
     }
+}
+
+/// How much a share `s` of clear sky around a pixel evens it: all of it from half clear up, easing off below.
+fn smooth_share(s: f32) -> f32 {
+    let t = (s * 2.0).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// `a · x = b` by Gaussian elimination with partial pivoting; `None` when `a` is singular.

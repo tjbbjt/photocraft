@@ -1270,6 +1270,29 @@ fn a_margin_takes_the_pictures_tone_at_the_edge() {
     assert!((edge..w).all(|x| (0..h).all(|y| at(&img, x, y) == at(&before, x, y))), "the picture stays");
 }
 
+/// A fill whose tone against the picture changes faster along the edge than the edge's tone is averaged over (bands
+/// of rows a little lighter, then as light): no line is left at the edge in either band.
+#[test]
+fn a_tone_that_changes_along_the_edge_leaves_no_line() {
+    let (w, h, edge) = (300usize, 600usize, 150usize);
+    let px: Vec<Px> = (0..w * h).map(|i| if i % w < edge { Px::Hole } else { Px::Source }).collect();
+    let mut img = vec![0.0f32; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let base = [0.22, 0.3, 0.5];
+            let lift = if x < edge && (y / 40) % 2 == 0 { 0.06 } else { 0.0 };
+            img[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&base.map(|v| v + lift));
+        }
+    }
+    let before = img.clone();
+    super::sky_edges::finish(&mut img, &px, (w, h, 3), &vec![h as i32; w], 2);
+    let at = |v: &[f32], x: usize, y: usize| v[(y * w + x) * 3];
+    for y in [100, 140, 300, 340] {
+        let step = |v: &[f32]| (at(v, edge - 1, y) - at(v, edge, y)).abs();
+        assert!(step(&img) < 0.015, "row {y}: the step at the edge {} then {}", step(&before), step(&img));
+    }
+}
+
 /// A tall cloud on a panorama's edge leaves no line of the fill unmatched: the rows beside the
 /// cloud take the picture's tone as the clear rows do, so the fill shows no streak.
 #[test]

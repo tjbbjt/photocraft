@@ -24,6 +24,12 @@ const ALONG: usize = 48;
 /// Where a cloud covers the edge for longer than that, the window widens up to this many times
 /// before the edge is left as it is: a line with no tone between lines with one is a streak.
 const WIDEN: usize = 4;
+/// The second, near pass: its reach is this share of the first's, at least [`MIN_REACH`] px, and its tone is averaged
+/// over half its reach along the edge, at least [`NEAR_ALONG`] lines. The first pass meets the edge's tone as it runs
+/// over hundreds of rows; what it leaves where the sky's light changes faster along the edge showed as a line at the
+/// edge, and the near pass takes it off within a short way of the edge.
+const NEAR_SHARE: usize = 8;
+const NEAR_ALONG: usize = 12;
 /// Px either side of the edge the tone difference is measured over, at least.
 const ACROSS: usize = 6;
 /// Below this cloudiness a pixel is clear sky for the tone difference.
@@ -75,8 +81,18 @@ pub(super) fn finish(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usiz
     if ch < 3 || w < 4 || h < 4 || img.len() < w * h * ch || px.len() < w * h || top.len() < w {
         return 0;
     }
-    let across = gap.max(ACROSS);
     let reach = ((w.max(h) as f32 * REACH_SHARE) as usize).clamp(MIN_REACH, i16::MAX as usize);
+    // Wide, then near: the near pass measures what the wide one left at the edge itself.
+    let wide = meet_edges(img, px, (w, h, ch), top, (gap, reach, ALONG.max(reach / 2)));
+    let near_reach = (reach / NEAR_SHARE).max(MIN_REACH);
+    let near = meet_edges(img, px, (w, h, ch), top, (gap, near_reach, NEAR_ALONG.max(near_reach / 2)));
+    wide.max(near)
+}
+
+/// One pass of [`finish`]: the tone at the edge measured, averaged `along` lines of the edge, and met within `reach`
+/// px of it.
+fn meet_edges(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize), top: &[i32], (gap, reach, along): (usize, usize, usize)) -> usize {
+    let across = gap.max(ACROSS);
     let rows = top.iter().map(|&t| t.clamp(0, h as i32) as usize).max().unwrap_or(0);
     let sky = |x: usize, y: usize| (y + 2 * across) < top[x].max(0) as usize;
     let samples: Vec<usize> = (0..rows)
@@ -90,7 +106,6 @@ pub(super) fn finish(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usiz
     let s = Sky { px, w, ch, top, gap, across, reach, rows, split };
     let mut along_rows = s.rows_way(img);
     let mut along_columns = s.columns_way(img);
-    let along = ALONG.max(reach / 2);
     average_along(&mut along_rows.edges, along);
     average_along(&mut along_columns.edges, along);
     let mut changed = 0usize;
