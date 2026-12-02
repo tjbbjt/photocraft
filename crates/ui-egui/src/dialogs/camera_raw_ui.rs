@@ -581,6 +581,7 @@ pub(crate) fn take_with(app: &mut PhotocraftApp, ctx: &egui::Context) -> Option<
                 app.ui.status_error = false;
                 Ok(Value::Null)
             }
+            RawDevelopEvent::Rate { to, rating } => filmstrip::rate(app, &to, rating),
             RawDevelopEvent::SavePreset { name, settings } => presets::save(app, &name, &settings),
             RawDevelopEvent::DeletePreset { name } => presets::delete(app, &name),
             // The develop is keyed by the settings, so an edit needs no answer here.

@@ -1208,6 +1208,27 @@ fn open_dialog_at(app: &mut PhotocraftApp, ctx: &egui::Context, dng: &[u8], raw_
     open_raw(app, ctx, raw).unwrap();
 }
 
+/// A raw's rating is kept in its sidecar beside its settings, and an Open that rewrites the sidecar keeps it.
+#[test]
+fn a_rating_is_kept_in_the_sidecar() {
+    let (mut app, dng, dir, raw_path, written) = raw_with_sidecar("rating-keep", None);
+    let ctx = app.ctx().clone();
+    open_dialog_at(&mut app, &ctx, &dng, &raw_path);
+    menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"rating": 4}}})).unwrap().unwrap();
+    frame(&mut app);
+    frame(&mut app);
+    let w = written.lock().unwrap().clone();
+    let rated = w.iter().find(|(p, _)| *p == sidecar_path(&raw_path)).expect("the sidecar is written");
+    assert_eq!(photocraft_io::camera_raw_xmp::rating(&rated.1), 4);
+    // What the rating wrote is on disk for the rewrite to find.
+    std::fs::write(sidecar_path(&raw_path), &rated.1).unwrap();
+    written.lock().unwrap().clear();
+    menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"contrast": 20}, "commit": true}})).unwrap().unwrap();
+    let w = written.lock().unwrap().clone();
+    assert!(w.iter().any(|(_, b)| photocraft_io::camera_raw_xmp::rating(b) == 4), "Open's sidecar keeps the rating");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The notices about the sidecar (the open's own import notes aside).
 fn notice_titles(app: &PhotocraftApp) -> Vec<String> {
     app.ui.notices.iter().map(|n| n.title.clone()).filter(|t| t.contains(".xmp")).collect()

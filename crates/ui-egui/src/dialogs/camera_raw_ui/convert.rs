@@ -262,15 +262,12 @@ fn tone_curve(raw: &RawOpen) -> Option<Arc<Vec<[f32; 2]>>> {
 fn film_items(app: &PhotocraftApp, raw: &RawOpen) -> (Vec<RawFilmItem>, usize) {
     use super::coming::TileRef;
     let order = super::coming::tile_order(app);
-    let name = |r: &TileRef| match *r {
-        TileRef::Ready(s) => app.raw_shelf[s].raw.name.clone(),
-        TileRef::Coming(i) => app.raw_coming.tiles[i].name.clone(),
-    };
-    let mut items: Vec<RawFilmItem> = order.iter().map(|r| RawFilmItem::new(name(r))).collect();
+    let mut items: Vec<RawFilmItem> = order.iter().map(|r| super::filmstrip::film_item(app, r)).collect();
     let current = match order.iter().position(|r| matches!(*r, TileRef::Ready(s) if app.raw_shelf[s].raw.document == raw.document)) {
         Some(i) => i,
         None => {
-            items.push(RawFilmItem::new(raw.name.clone()));
+            let rating = raw.path.as_deref().map_or(0, super::sidecar::read_rating);
+            items.push(RawFilmItem::new(raw.name.clone()).rating(rating));
             items.len() - 1
         }
     };

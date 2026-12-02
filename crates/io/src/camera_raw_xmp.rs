@@ -329,6 +329,40 @@ pub fn save_with_crop(params: &CameraRaw, crop: Option<Crop>) -> String {
     settings.to_xmp(TOOLKIT)
 }
 
+/// The XMP namespace that holds a file's rating.
+const XMP_NS: &str = "http://ns.adobe.com/xap/1.0/";
+
+/// [`save_with_crop`] with the raw's rating (`xmp:Rating`: 1 to 5 stars, −1 rejected; 0, unrated, writes none), as
+/// Camera Raw and Lightroom keep it in a sidecar.
+pub fn save_rated(params: &CameraRaw, crop: Option<Crop>, rating: i8) -> String {
+    let text = save_with_crop(params, crop);
+    let rating = rating.clamp(-1, 5);
+    if rating == 0 {
+        return text;
+    }
+    let crs = format!("xmlns:crs=\"{CRS_NS}\"");
+    match text.find(&crs) {
+        Some(at) => {
+            let end = at + crs.len();
+            format!("{}\n    xmlns:xmp=\"{XMP_NS}\"\n   xmp:Rating=\"{rating}\"{}", &text[..end], &text[end..])
+        }
+        None => text,
+    }
+}
+
+/// The rating (`xmp:Rating`) of a settings file, sidecar or XMP packet: 1 to 5 stars, −1 rejected, 0 when it has none
+/// or one that isn't a number in that range. Read as an attribute or an element.
+pub fn rating(bytes: &[u8]) -> i8 {
+    let Ok(text) = std::str::from_utf8(bytes) else { return 0 };
+    let value = |at: usize, end: char| text[at..].split(end).next().map(str::trim);
+    let found = text
+        .find("xmp:Rating=\"")
+        .and_then(|at| value(at + "xmp:Rating=\"".len(), '"'))
+        .or_else(|| text.find("xmp:Rating='").and_then(|at| value(at + "xmp:Rating='".len(), '\'')))
+        .or_else(|| text.find("<xmp:Rating>").and_then(|at| value(at + "<xmp:Rating>".len(), '<')));
+    found.and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).map_or(0, |v| v.round().clamp(-1.0, 5.0) as i8)
+}
+
 /// The XMP packet in the first IFD (tag 700) of a TIFF-based raw such as a DNG, where Camera Raw
 /// and Lightroom keep a DNG's settings, read by seeking so only the header, the first IFD and the
 /// packet are read, not the image. `None` for a file that isn't TIFF-based, has no packet, or has
@@ -691,5 +725,22 @@ mod tests {
         let mut back = CameraRaw::default();
         load(&mut back, save(&p).as_bytes()).unwrap();
         assert_eq!((back.convert_to_grayscale, back.gray_mix), (true, p.gray_mix));
+    }
+
+    /// A rating goes to the file beside the settings and comes back, attribute or element; settings files load as
+    /// before.
+    #[test]
+    fn a_rating_round_trips_beside_the_settings() {
+        let p = cr!(exposure: 0.5);
+        for r in [-1, 3, 5] {
+            let text = save_rated(&p, None, r);
+            assert_eq!(rating(text.as_bytes()), r, "{text}");
+            let mut back = CameraRaw::default();
+            load(&mut back, text.as_bytes()).unwrap();
+            assert_eq!(back.exposure, 0.5);
+        }
+        assert_eq!(save_rated(&p, None, 0), save(&p), "unrated writes none");
+        assert_eq!(rating(b"<x:xmpmeta><rdf:Description><xmp:Rating>4</xmp:Rating></rdf:Description></x:xmpmeta>"), 4);
+        assert_eq!(rating(b"<x:xmpmeta xmp:Rating=\"9\"/>"), 5, "clamped");
     }
 }

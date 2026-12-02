@@ -65,6 +65,48 @@ fn read_settings_file(sidecar: &str) -> Option<(CameraRaw, photocraft_io::camera
     }
 }
 
+/// The rating the raw at `path` keeps (1 to 5 stars, −1 rejected, 0 none): its sidecar's, or for a DNG without one,
+/// the rating saved inside it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn read_rating(path: &str) -> i8 {
+    if let Some(bytes) = read_bounded(&sidecar_path(path)) {
+        return photocraft_io::camera_raw_xmp::rating(&bytes);
+    }
+    if !is_dng(path) {
+        return 0;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return 0 };
+    photocraft_io::camera_raw_xmp::tiff_xmp(&mut file).map_or(0, |packet| photocraft_io::camera_raw_xmp::rating(&packet))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn read_rating(_: &str) -> i8 {
+    0
+}
+
+/// Keeps `rating` in the sidecar of the raw at `path`, with the settings it keeps (or the defaults) and their crop, as
+/// [`store_sidecar`] would; never in another application's sidecar.
+pub(super) fn store_rating(app: &mut PhotocraftApp, path: &str, rating: i8) -> Stored {
+    if app.automation_input || app.session.authorize.is_some() {
+        return Stored::Skipped;
+    }
+    let sidecar = sidecar_path(path);
+    let name = crate::file_open::display_name(&sidecar);
+    if existing_sidecar_is_ours(&sidecar) == Some(false) {
+        let kept = crate::i18n::fmt(tl!("Kept {name}: written by another application"), &[("name", &name)]);
+        crate::notices::post(app, kept, Vec::new(), craft::theme::variant::Tone::Neutral, None);
+        return Stored::Skipped;
+    }
+    let (params, crop) = read_sidecar(path).map(|(params, report, _)| (params, report.crop)).unwrap_or_default();
+    let bytes = photocraft_io::camera_raw_xmp::save_rated(&params, crop, rating).into_bytes();
+    let Some(write) = app.services.write.as_mut() else { return Stored::Skipped };
+    if let Err(e) = write(&sidecar, &bytes) {
+        crate::notices::error(app, crate::i18n::fmt(tl!("Could not write {name}: {error}"), &[("name", &name), ("error", &e)]));
+        return Stored::Failed;
+    }
+    Stored::Written(name)
+}
+
 #[cfg(target_arch = "wasm32")]
 pub(super) fn read_sidecar(_: &str) -> Option<(CameraRaw, photocraft_io::camera_raw_xmp::LoadReport, String)> {
     None
@@ -129,8 +171,8 @@ fn store_sidecar_at(app: &mut PhotocraftApp, name: &str, path: Option<&str>, cro
         None if params.is_identity() => return Stored::Defaults,
         _ => {}
     }
-    // The crop it opened with stays in the file, though the dialog has no control for it.
-    let bytes = photocraft_io::camera_raw_xmp::save_with_crop(params, crop).into_bytes();
+    // The crop it opened with stays in the file, though the dialog has no control for it, and so does its rating.
+    let bytes = photocraft_io::camera_raw_xmp::save_rated(params, crop, read_rating(path)).into_bytes();
     let Some(write) = app.services.write.as_mut() else { return Stored::Skipped };
     if let Err(e) = write(&sidecar, &bytes) {
         crate::notices::error(app, crate::i18n::fmt(tl!("Could not write {name}: {error}"), &[("name", &name), ("error", &e)]));
