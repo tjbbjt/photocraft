@@ -48,7 +48,11 @@ pub struct DevelopOptions {
 /// height` samples and its 2 × 2 colour cell at the crop's corner (row-major, 0 red, 1 green, 2 blue), the camera
 /// colours at every pixel, still before white balance. The caller brings it, so this crate links no denoiser.
 #[derive(Clone, Copy)]
-pub struct Denoiser(pub fn(&[f32], usize, usize, [u8; 4]) -> std::result::Result<Vec<[f32; 3]>, String>);
+pub struct Denoiser(pub DenoiseFn);
+
+/// The function a [`Denoiser`] runs: the mosaic, its width and height, and its colour cell, to the camera colours at
+/// every pixel or why it couldn't.
+pub type DenoiseFn = fn(&[f32], usize, usize, [u8; 4]) -> std::result::Result<Vec<[f32; 3]>, String>;
 
 impl std::fmt::Debug for Denoiser {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -307,18 +311,53 @@ pub fn develop_sensor(s: &Sensor, opts: &DevelopOptions) -> Result<Developed> {
     develop(s, opts, true)
 }
 
+/// The denoiser `opts` asks for, when it can take the sensor `s` (a Bayer mosaic), and the options to develop with in
+/// its place: Denoise runs its own demosaic, and everything else (a sensor it can't take too) develops as AHD.
+/// `(None, None)` when `opts` doesn't ask for Denoise.
+fn denoise_split(s: &Sensor, opts: &DevelopOptions) -> (Option<Denoiser>, Option<DevelopOptions>) {
+    if opts.demosaic != Demosaic::Denoise {
+        return (None, None);
+    }
+    let takes = s.cfa.as_ref().is_some_and(|cfa| cfa.is_bayer());
+    (opts.denoiser.filter(|_| takes), Some(DevelopOptions { demosaic: Demosaic::Ahd, ..opts.clone() }))
+}
+
+/// The crop (`w × h`, its colour cell `cell`) cleaned and demosaiced by `denoiser`, then balanced by `mult` and
+/// clipped: the frame the develop goes on with. Its rows come from `fill` (normalised, unbalanced, `band` rows to a
+/// job). `None`, with a warning, when the denoiser fails; the crop is then demosaiced without it.
+fn denoise_frame(
+    Denoiser(run): Denoiser,
+    (w, h): (usize, usize),
+    band: usize,
+    cell: [u8; 4],
+    mult: [f32; 3],
+    warnings: &mut Vec<String>,
+    fill: &(dyn Fn(usize, &mut [f32]) + Sync),
+) -> Option<Vec<f32>> {
+    let mut mosaic = vec![0.0f32; w * h];
+    par::chunks_mut(&mut mosaic, band * w, |b, chunk| {
+        for (r, row) in chunk.chunks_exact_mut(w).enumerate() {
+            fill(b * band + r, row);
+        }
+    });
+    match run(&mosaic, w, h, cell) {
+        Ok(cam) if cam.len() == w * h => Some(cam.iter().flat_map(|px| [0, 1, 2].map(|k| (px[k] * mult[k]).clamp(0.0, 1.0))).collect()),
+        Ok(_) => {
+            warnings.push("the denoiser gave a picture of the wrong size; demosaiced without it".into());
+            None
+        }
+        Err(e) => {
+            warnings.push(format!("denoise failed ({e}); demosaiced without it"));
+            None
+        }
+    }
+}
+
 /// [`develop_sensor`]; `allow_fused` false keeps the full-frame path (what the tests compare the
 /// fused one against).
 fn develop(s: &Sensor, opts: &DevelopOptions, allow_fused: bool) -> Result<Developed> {
-    // Denoise runs its own demosaic; everything else, and a sensor it can't take, develops as AHD.
-    let denoiser = if opts.demosaic == Demosaic::Denoise { opts.denoiser } else { None };
-    let as_ahd;
-    let opts = if opts.demosaic == Demosaic::Denoise {
-        as_ahd = DevelopOptions { demosaic: Demosaic::Ahd, ..opts.clone() };
-        &as_ahd
-    } else {
-        opts
-    };
+    let (denoiser, as_ahd) = denoise_split(s, opts);
+    let opts = as_ahd.as_ref().unwrap_or(opts);
     let c = s.crop;
     let samples = s.width.checked_mul(s.height).and_then(|n| n.checked_mul(s.samples));
     if c.is_empty()
@@ -344,7 +383,6 @@ fn develop(s: &Sensor, opts: &DevelopOptions, allow_fused: bool) -> Result<Devel
         return Err(RawError::malformed("invalid sensor CFA pattern"));
     }
     let bayer = s.cfa.as_ref().is_none_or(|cfa| cfa.is_bayer());
-    let denoiser = denoiser.filter(|_| bayer && s.cfa.is_some());
     // The default rendering (no Dehaze, no local tone, no black point) needs no statistic of
     // the whole frame: demosaic and encode band by band, with no full RGB frame (the same
     // condition under which `Haze::new` and `ToneMap::new` return `None`).
@@ -544,22 +582,8 @@ fn develop(s: &Sensor, opts: &DevelopOptions, allow_fused: bool) -> Result<Devel
                 })
             };
             let names = |p: &[u8]| p.iter().map(|c| ['R', 'G', 'B'][usize::from(*c).min(2)]).collect::<String>();
-            let mut denoised: Option<Vec<f32>> = None;
-            if let Some(Denoiser(run)) = denoiser {
-                let mut mosaic = vec![0.0f32; w * h];
-                par::chunks_mut(&mut mosaic, band * w, |b, chunk| {
-                    for (r, row) in chunk.chunks_exact_mut(w).enumerate() {
-                        fill_with(b * band + r, row, [1.0; 3], 1.0);
-                    }
-                });
-                match run(&mosaic, w, h, cfa.phase(c.x, c.y)) {
-                    Ok(cam) if cam.len() == w * h => {
-                        denoised = Some(cam.iter().flat_map(|px| [0, 1, 2].map(|k| (px[k] * mult[k]).clamp(0.0, 1.0))).collect());
-                    }
-                    Ok(_) => warnings.push("the denoiser gave a picture of the wrong size; demosaiced without it".into()),
-                    Err(e) => warnings.push(format!("denoise failed ({e}); demosaiced without it")),
-                }
-            }
+            let denoised =
+                denoiser.and_then(|d| denoise_frame(d, (w, h), band, cfa.phase(c.x, c.y), mult, &mut warnings, &|iy, row| fill_with(iy, row, [1.0; 3], 1.0)));
             if let Some(cleaned) = denoised {
                 pattern = Some(names(&cfa.phase(c.x, c.y)));
                 rgb = cleaned;
