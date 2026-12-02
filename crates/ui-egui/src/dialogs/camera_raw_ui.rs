@@ -120,6 +120,9 @@ struct AfterRaster {
     display: Arc<photocraft_engine::display_color::CanvasDisplay>,
     /// The refinement an edit asked for, started once the edits pause.
     settling: Arc<Mutex<Option<Settling>>>,
+    /// The stand-in shows something in place of the picture (an Alt-dragged slider's view, a mask's overlay): the
+    /// tiles stay off it.
+    viewing: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A refinement asked for by an edit: while a slider is dragged only the proxy develops, and the
@@ -201,7 +204,9 @@ impl RasterSource for AfterRaster {
         };
         // The tiles develop once the view's refinement is done: until then they would take its cores
         // for the same pixels.
-        self.tiles.paint(region, factor, self.block, &self.display, out, !refining);
+        if !self.viewing.load(Ordering::Relaxed) {
+            self.tiles.paint(region, factor, self.block, &self.display, out, !refining);
+        }
     }
 }
 
@@ -305,8 +310,15 @@ impl PcRawSource {
         let detail = Arc::new(Mutex::new(detail));
         let picture = SharedPicture::new(size);
         let settling = Arc::new(Mutex::new(None));
-        let after =
-            AfterRaster { picture, detail: detail.clone(), tiles: tiles.clone(), block: block as u32, display: display.clone(), settling: settling.clone() };
+        let after = AfterRaster {
+            picture,
+            detail: detail.clone(),
+            tiles: tiles.clone(),
+            block: block as u32,
+            display: display.clone(),
+            settling: settling.clone(),
+            viewing: Arc::default(),
+        };
         PcRawSource {
             before_histogram: RgbHistogram::from_rgba(&proxy),
             proxy: Arc::new(proxy),
@@ -376,7 +388,7 @@ impl PcRawSource {
 
     /// One develop of the proxy with `settings`.
     fn proxy_job(&self, settings: &CameraRaw) -> ProxyJob {
-        ProxyJob { base: self.proxy_base(), params: settings.clone() }
+        ProxyJob { base: self.proxy_base(), params: settings.clone(), view: None }
     }
 
     /// Whether the view shows more pixels than the proxy has, so the visible part is worth refining.
@@ -405,7 +417,12 @@ impl RawDevelopSource for PcRawSource {
     fn develop(&self, request: &RawPreviewRequest) -> Job<PreviewDone, String> {
         let curve = self.raw_curve.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         self.tiles.set_settings(&self.ctx, &request.settings, curve, &self.inputs);
-        if self.needs_detail(request) {
+        self.after.viewing.store(request.view.is_some(), Ordering::Relaxed);
+        if request.view.is_some() {
+            // What an Alt-dragged slider acts on, or a mask's overlay, shows on the stand-in: no refinement over it.
+            self.detail.lock().unwrap_or_else(std::sync::PoisonError::into_inner).hide(request.revision, &request.settings);
+            *self.after.settling() = None;
+        } else if self.needs_detail(request) {
             let mut detail = self.detail.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut settling = self.after.settling();
             if detail.is_edit(request.revision, &request.settings) || settling.is_some() {
@@ -428,7 +445,7 @@ impl RawDevelopSource for PcRawSource {
         // The request's revision only counts source changes; the develops of one source are told apart by this order, so
         // an older job that finishes after a newer one does not replace its result.
         let order = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
-        let job = self.proxy_job(&request.settings);
+        let job = ProxyJob { view: proxy::develop_view(request.view), ..self.proxy_job(&request.settings) };
         let settings = request.settings.clone();
         let picture = self.after.picture.clone();
         let developed = self.developed.clone();

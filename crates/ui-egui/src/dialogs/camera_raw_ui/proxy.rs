@@ -29,6 +29,23 @@ pub(crate) struct ProxyJob {
     pub(crate) base: ProxyBase,
     /// The settings as the request carries them.
     pub(crate) params: CameraRaw,
+    /// What to show in place of the picture: what an Alt-dragged Detail slider acts on, or a mask's overlay.
+    pub(crate) view: Option<photocraft_algo::camera_raw::DevelopView>,
+}
+
+/// The develop's view for the workspace's.
+pub(crate) fn develop_view(view: Option<craft::imaging::ui::raw_develop::RawView>) -> Option<photocraft_algo::camera_raw::DevelopView> {
+    use craft::imaging::ui::raw_develop::RawView;
+    use photocraft_algo::camera_raw::DevelopView;
+    Some(match view? {
+        RawView::SharpenAmount => DevelopView::SharpenAmount,
+        RawView::SharpenRadius => DevelopView::SharpenRadius,
+        RawView::SharpenDetail => DevelopView::SharpenDetail,
+        RawView::SharpenMasking => DevelopView::SharpenMasking,
+        RawView::NoiseLuminance => DevelopView::NoiseLuminance,
+        RawView::Mask(at) => DevelopView::Mask(at),
+        _ => return None,
+    })
 }
 
 /// A developed proxy, ready to show.
@@ -58,11 +75,11 @@ impl ProxyJob {
     /// The develop of `request` over `base`: its settings as they are.
     #[cfg(test)]
     pub(crate) fn from_request(request: &RawPreviewRequest, base: &ProxyBase) -> Self {
-        Self { base: base.clone(), params: request.settings.clone() }
+        Self { base: base.clone(), params: request.settings.clone(), view: develop_view(request.view) }
     }
 
     pub(crate) fn run(self) -> ProxyFrame {
-        let ProxyJob { base, params } = self;
+        let ProxyJob { base, params, view } = self;
         let ProxyBase { proxy, selection, raw_curve, float, size, full_w, display, gpu, source_key, inputs } = base;
         let t0 = crate::gpu_canvas::now_ms();
         let (pw, ph) = size;
@@ -90,6 +107,10 @@ impl ProxyJob {
                     (px, "cpu")
                 }
             };
+        // An Alt-dragged Detail slider or a picked mask shows in place of the picture.
+        if let Some(view) = view {
+            photocraft_algo::camera_raw::show_view(&mut px, pw, ph, &p, &inputs, view);
+        }
         let develop_ms = crate::gpu_canvas::now_ms() - develop_start;
         if let Some(mask) = &selection {
             let blend = |(out, (original, coverage)): (&mut [f32; 4], (&[f32; 4], &f32))| {

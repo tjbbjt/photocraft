@@ -486,7 +486,8 @@ impl Pyramid {
             // `with`'s corner + (i, j) × s.
             let reduced = reduce(&self.source, with, level);
             let size = PixelRect::new(0, 0, (with.width() as i32 + s - 1) / s, (with.height() as i32 + s - 1) / s);
-            let out = develop_at(&reduced, curve, size, params, &scaled, &self.coverage, (with.x0, with.y0, s));
+            let at = super::camera_raw_detail_ui::Placed { at: (with.x0, with.y0, s), doc: &self.source };
+            let out = develop_at(&reduced, curve, size, params, &scaled, &self.coverage, at);
             let at = PixelRect::new((tile_doc.x0 - with.x0) / s, (tile_doc.y0 - with.y0) / s, 0, 0);
             let inner = PixelRect::new(at.x0, at.y0, at.x0 + texels.width() as i32, at.y0 + texels.height() as i32);
             out.read_region_into(inner, &mut data);

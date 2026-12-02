@@ -240,9 +240,14 @@ impl DetailPreview {
     /// proxy's develop of them shows instead of an old refinement over it; nothing new starts
     /// until [`request`](Self::request).
     pub(crate) fn drop_stale(&mut self, revision: u64, params: &CameraRaw) {
-        if !self.is_edit(revision, params) {
-            return;
+        if self.is_edit(revision, params) {
+            self.hide(revision, params);
         }
+    }
+
+    /// Puts the refinement away (and stops one running) whatever its settings, while the stand-in shows something
+    /// else in place of the picture; the next [`request`](Self::request) develops it again.
+    pub(crate) fn hide(&mut self, revision: u64, params: &CameraRaw) {
         self.settings = Some((revision, params.clone()));
         self.result = None;
         self.ready = false;
@@ -366,7 +371,7 @@ impl DetailPreview {
                         return Surface::new(source.format());
                     }
                     let size = PixelRect::new(0, 0, place.region.width().div_ceil(place.scale) as i32, place.region.height().div_ceil(place.scale) as i32);
-                    let at = (place.region.x0, place.region.y0, place.scale as i32);
+                    let at = Placed { at: (place.region.x0, place.region.y0, place.scale as i32), doc: &source };
                     develop_at(&reduced, raw_curve.as_deref().map(Vec::as_slice), size, &params, &inputs, &coverage, at)
                 }
             }))
@@ -578,11 +583,20 @@ pub(crate) fn develop(
     inputs: &DevelopInputs,
     coverage: &Coverage,
 ) -> Surface {
-    develop_at(source, curve, area, params, inputs, coverage, (0, 0, 1))
+    develop_at(source, curve, area, params, inputs, coverage, Placed { at: (0, 0, 1), doc: source })
 }
 
-/// [`develop`] of a reduction of the document: pixel `(x, y)` of `source` stands for document
-/// pixel `(at.0 + x * at.2, at.1 + y * at.2)`, which is where the coverage is sampled.
+/// Where a developed surface lies: its pixel `(x, y)` stands for document pixel `(at.0 + x · at.2, at.1 + y · at.2)`,
+/// and `doc` is the whole document, which the stages that measure from the whole picture read (Optics, the masks,
+/// Glow, Lens Blur).
+#[derive(Clone, Copy)]
+pub(crate) struct Placed<'a> {
+    pub(crate) at: (i32, i32, i32),
+    pub(crate) doc: &'a Surface,
+}
+
+/// [`develop`] of a reduction of the document, placed as `placed` says: that is where the coverage is sampled, and
+/// what the stages that measure from the whole picture measure from.
 pub(crate) fn develop_at(
     source: &Surface,
     curve: Option<&[[f32; 2]]>,
@@ -590,8 +604,9 @@ pub(crate) fn develop_at(
     params: &CameraRaw,
     inputs: &DevelopInputs,
     coverage: &Coverage,
-    at: (i32, i32, i32),
+    placed: Placed<'_>,
 ) -> Surface {
+    let at = placed.at;
     let tone = photocraft_io::raw::Tone {
         shadows: params.shadows,
         highlights: params.highlights,
@@ -633,7 +648,11 @@ pub(crate) fn develop_at(
         _ => (None, params.clone()),
     };
     let base = retoned.as_ref().unwrap_or(source);
-    let mut result = photocraft_engine::lens_cmds::camera_raw_surface(base, area, &params, inputs);
+    let mut result = if photocraft_algo::camera_raw::measures_whole(&params) {
+        develop_placed(base, area, &params, inputs, placed)
+    } else {
+        photocraft_engine::lens_cmds::camera_raw_surface(base, area, &params, inputs)
+    };
     if matches!(coverage, Coverage::None) {
         return result;
     }
@@ -661,6 +680,119 @@ pub(crate) fn develop_at(
         result.write_region(rect, &row);
     }
     result
+}
+
+/// `params` over `area` of `base`, a part of the document placed as `placed` says, for settings with a stage that
+/// measures from the whole picture: the lens is undone reading past the part's edges (from `base` at full size, else
+/// the document point by point), and the masks, Glow and Lens Blur measure from where the part lies.
+fn develop_placed(base: &Surface, area: PixelRect, params: &CameraRaw, inputs: &DevelopInputs, placed: Placed<'_>) -> Surface {
+    let (w, h) = (area.width() as usize, area.height() as usize);
+    if w == 0 || h == 0 {
+        return base.clone();
+    }
+    let s = placed.at.2.max(1);
+    let sf = f64::from(s);
+    let bounds = placed.doc.content_bounds();
+    // The part in the whole picture, in the part's own pixels.
+    let (part_x, part_y) = (f64::from(placed.at.0 - bounds.x0) / sf + f64::from(area.x0), f64::from(placed.at.1 - bounds.y0) / sf + f64::from(area.y0));
+    let whole = photocraft_algo::camera_raw::Area::new(part_x, part_y, f64::from(bounds.width()) / sf, f64::from(bounds.height()) / sf);
+    let mut px = vec![[0.0f32; 4]; w * h];
+    base.read_rgba_into(area, &mut px);
+    if !params.lens.is_neutral() {
+        let source = LensSource::read(base, area, placed, whole);
+        let read = |x: f32, y: f32, c: usize| source.sample(x, y, c);
+        photocraft_algo::camera_raw::correct_lens(&mut px, (w, h), params, whole, inputs.encoding_gamma, &read);
+    }
+    let found = params.lens_blur.amount > 0.0
+        || params.masks.iter().any(|m| m.is_active() && matches!(m.shape, craft::imaging::raw::MaskShape::Subject | craft::imaging::raw::MaskShape::Sky));
+    let small = found.then(|| small_copy(placed.doc, bounds));
+    photocraft_algo::camera_raw::develop_part(&mut px, (w, h), params, inputs, whole, small.as_ref().map(|(v, sw, sh)| (v.as_slice(), *sw, *sh)));
+    let fmt = base.format();
+    let n = fmt.channels();
+    let original = base.read_region(area);
+    let mut data = vec![0.0f32; w * h * n];
+    for (i, (q, o)) in px.iter().zip(data.chunks_exact_mut(n)).enumerate() {
+        photocraft_raster::from_rgba_into(&fmt, *q, o);
+        if fmt.alpha
+            && let (Some(a), Some(last)) = (original.get(i * n + n - 1), o.last_mut())
+        {
+            *last = *a;
+        }
+    }
+    let mut out = base.clone();
+    out.write_region(area, &data);
+    out
+}
+
+/// The pixels a part's lens correction reads: the part and a margin round it, wide enough for the furthest a lens
+/// moves a pixel, read once.
+struct LensSource {
+    px: Vec<[f32; 4]>,
+    w: usize,
+    h: usize,
+    /// The part's corner in these pixels.
+    left: f32,
+    top: f32,
+}
+
+impl LensSource {
+    /// The part `area` of `base` with its margin: from `base` itself at full size, else the document point by point.
+    fn read(base: &Surface, area: PixelRect, placed: Placed<'_>, whole: photocraft_algo::camera_raw::Area) -> Self {
+        // A tenth of the half-diagonal: more than any profile or the hand-set distortion moves a pixel.
+        let margin = ((whole.width.hypot(whole.height) / 2.0 * 0.1).ceil() as i32 + 4).min(2048);
+        let (w, h) = (area.width() as i32 + 2 * margin, area.height() as i32 + 2 * margin);
+        let (wu, hu) = (w.max(1) as usize, h.max(1) as usize);
+        let mut px = vec![[0.0f32; 4]; wu * hu];
+        let bounds = placed.doc.content_bounds();
+        let s = placed.at.2.max(1);
+        let rect = PixelRect::new(area.x0 - margin, area.y0 - margin, area.x1 + margin, area.y1 + margin);
+        let inside = rect.intersect(&base.content_bounds().union(&area));
+        if s == 1 && !inside.is_empty() {
+            let mut part = vec![[0.0f32; 4]; inside.width() as usize * inside.height() as usize];
+            base.read_rgba_into(inside, &mut part);
+            // Past the picture's edge, the edge's pixel.
+            for y in 0..hu {
+                for x in 0..wu {
+                    let (dx, dy) = ((rect.x0 + x as i32).clamp(inside.x0, inside.x1 - 1), (rect.y0 + y as i32).clamp(inside.y0, inside.y1 - 1));
+                    px[y * wu + x] = part[((dy - inside.y0) as usize) * inside.width() as usize + (dx - inside.x0) as usize];
+                }
+            }
+        } else {
+            for y in 0..hu {
+                for x in 0..wu {
+                    let (dx, dy) = (placed.at.0 + (area.x0 - margin + x as i32) * s, placed.at.1 + (area.y0 - margin + y as i32) * s);
+                    px[y * wu + x] = placed.doc.rgba(dx.clamp(bounds.x0, bounds.x1 - 1), dy.clamp(bounds.y0, bounds.y1 - 1));
+                }
+            }
+        }
+        LensSource { px, w: wu, h: hu, left: margin as f32, top: margin as f32 }
+    }
+
+    /// Channel `c` at the part's pixel `(x, y)` (centres at whole numbers, past its edges too), bilinear.
+    fn sample(&self, x: f32, y: f32, c: usize) -> f32 {
+        let (x, y) = ((x + self.left).clamp(0.0, (self.w - 1) as f32), (y + self.top).clamp(0.0, (self.h - 1) as f32));
+        let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(self.w - 1), (y0 + 1).min(self.h - 1));
+        let (tx, ty) = (x - x0 as f32, y - y0 as f32);
+        let at = |xx: usize, yy: usize| self.px[yy * self.w + xx][c];
+        let top = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * tx;
+        let bottom = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * tx;
+        top + (bottom - top) * ty
+    }
+}
+
+/// A copy of the whole document at most 384 pixels on its long side, for finding its subject and sky.
+fn small_copy(doc: &Surface, bounds: PixelRect) -> (Vec<[f32; 4]>, usize, usize) {
+    let (w, h) = (bounds.width().max(1) as usize, bounds.height().max(1) as usize);
+    let step = w.max(h).div_ceil(384).max(1);
+    let (ow, oh) = (w.div_ceil(step), h.div_ceil(step));
+    let mut out = Vec::with_capacity(ow * oh);
+    for y in 0..oh {
+        for x in 0..ow {
+            out.push(doc.rgba(bounds.x0 + (x * step) as i32, bounds.y0 + (y * step) as i32));
+        }
+    }
+    (out, ow, oh)
 }
 
 /// `region` of `source` averaged down `scale` times each way (a ragged last block averages what
