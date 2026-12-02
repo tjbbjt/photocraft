@@ -243,8 +243,8 @@ fn needs_found(s: &craft_develop::camera_raw::CameraRaw) -> bool {
     s.lens_blur.amount > 0.0 || s.masks.iter().any(|m| m.is_active() && matches!(m.shape, MaskShape::Subject | MaskShape::Sky))
 }
 
-/// Undoes the lens of `p` on `out`, the part `area` of a picture (`w × h` of it), reading the source through `read`
-/// (whole-picture coordinates in the part's pixels, channel).
+/// Undoes the lens of `p` on `out`, the part `area` of a picture (`w × h` of it), reading the source through `read` (a
+/// point in the part's own pixels, often past its edges; and the channel).
 pub fn correct_lens(out: &mut [[f32; 4]], (w, h): (usize, usize), p: &CameraRaw, area: Area, gamma: f32, read: &(dyn Fn(f32, f32, usize) -> f32 + Sync)) {
     craft_develop::camera_raw::optics::correct(out, w, h, area, &via(&p.lens), gamma, read);
 }
