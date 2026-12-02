@@ -169,6 +169,29 @@ fn tile_raws(app: &PhotocraftApp, to: &[usize]) -> Vec<(String, Option<String>)>
         .collect()
 }
 
+/// Merges the raws at `from` (filmstrip tiles) into a new picture with File › Automate's own merges: Merge to HDR Pro
+/// (16 bits) or Photomerge (Auto layout). Each raw is read from its file as it opens; one with no file (opened from
+/// bytes) can't be merged and is named in the refusal.
+pub(super) fn merge(app: &mut PhotocraftApp, kind: craft::imaging::ui::raw_develop::MergeKind, from: &[usize]) -> Result<Value, String> {
+    use craft::imaging::ui::raw_develop::MergeKind;
+    let raws = tile_raws(app, from);
+    let unread: Vec<String> = raws.iter().filter(|(_, path)| path.is_none()).map(|(name, _)| name.clone()).collect();
+    if !unread.is_empty() {
+        return Err(crate::i18n::fmt(tl!("These raws have no file to merge from: {names}"), &[("names", &unread.join(", "))]));
+    }
+    let paths: Vec<Value> = raws.into_iter().filter_map(|(_, path)| path.map(Value::from)).collect();
+    if paths.len() < 2 {
+        return Err(tl!("Merging needs two or more raws").to_string());
+    }
+    let (command, params) = match kind {
+        MergeKind::Hdr => ("file.automate.mergeToHdrPro", serde_json::json!({"paths": paths, "mode": "16"})),
+        _ => ("file.automate.photomerge", serde_json::json!({"paths": paths, "layout": "auto"})),
+    };
+    // A job when background jobs are on (the progress readout names it), else run at once; the merged picture opens
+    // as a new document either way.
+    crate::jobs_ui::run(app, command, params)
+}
+
 /// Changes what the sidecars of the raws at `to` (filmstrip tiles) keep beside their settings; the names of the raws
 /// that can't keep it (no file, another application's sidecar, a write that failed).
 fn keep_beside(app: &mut PhotocraftApp, to: &[usize], change: impl Fn(&mut photocraft_io::camera_raw_xmp::Keeps)) -> Vec<String> {

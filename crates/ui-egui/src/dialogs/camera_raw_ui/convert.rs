@@ -348,12 +348,7 @@ pub(super) fn output_line(d: &photocraft_engine::prefs::RawDefaults, width: usiz
 /// The shot's settings of `raw` for under the histogram: ISO, focal length, aperture, shutter speed and lens, those
 /// its EXIF has. `None` for a raw whose EXIF isn't TIFF-structured at its start (CR3, RAF, RW2 …) or has none.
 pub(super) fn shot_info(raw: &RawOpen) -> Option<String> {
-    let head = match (&raw.bytes, &raw.path) {
-        (Some(bytes), _) => bytes[..bytes.len().min(SHOT_HEAD)].to_vec(),
-        (None, Some(path)) => read_head(path)?,
-        (None, None) => return None,
-    };
-    let info = photocraft_algo::exif::read(&head);
+    let info = camera_info(raw)?;
     let mut parts = Vec::new();
     if let Some(iso) = info.iso {
         parts.push(crate::i18n::fmt(tl!("ISO {iso}"), &[("iso", &format!("{iso:.0}"))]));
@@ -372,6 +367,17 @@ pub(super) fn shot_info(raw: &RawOpen) -> Option<String> {
         parts.push(lens);
     }
     (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// What the EXIF of `raw` says of the camera, the lens and the shot; `None` for a raw whose EXIF isn't
+/// TIFF-structured at its start, or without a file to read.
+pub(super) fn camera_info(raw: &RawOpen) -> Option<photocraft_algo::exif::CameraInfo> {
+    let head = match (&raw.bytes, &raw.path) {
+        (Some(bytes), _) => bytes[..bytes.len().min(SHOT_HEAD)].to_vec(),
+        (None, Some(path)) => read_head(path)?,
+        (None, None) => return None,
+    };
+    Some(photocraft_algo::exif::read(&head))
 }
 
 /// The first [`SHOT_HEAD`] bytes of the file at `path`.
@@ -554,6 +560,8 @@ fn open_session(
     if target == Target::OpenRaw {
         super::filmstrip::sync_pictures(app, ctx);
     }
+    // The shown raw's lens and white balance, for Optics and the presets.
+    super::lens::tell(app);
     Ok(())
 }
 

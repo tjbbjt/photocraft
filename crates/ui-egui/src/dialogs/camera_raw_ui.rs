@@ -46,6 +46,7 @@ use crate::dialogs::shared_picture::SharedPicture;
 mod coming;
 mod convert;
 mod filmstrip;
+mod lens;
 mod menu;
 mod open;
 mod presets;
@@ -461,6 +462,7 @@ pub(crate) fn to_framework(d: photocraft_io::raw::Demosaic) -> FrameworkDemosaic
         Demosaic::Ahd => FrameworkDemosaic::Ahd,
         Demosaic::Mhc => FrameworkDemosaic::Mhc,
         Demosaic::Bilinear => FrameworkDemosaic::Bilinear,
+        Demosaic::Denoise => FrameworkDemosaic::Denoise,
     }
 }
 
@@ -470,6 +472,7 @@ pub(crate) fn from_framework(d: FrameworkDemosaic) -> photocraft_io::raw::Demosa
     match d {
         FrameworkDemosaic::Mhc => Demosaic::Mhc,
         FrameworkDemosaic::Bilinear => Demosaic::Bilinear,
+        FrameworkDemosaic::Denoise => Demosaic::Denoise,
         _ => Demosaic::Ahd,
     }
 }
@@ -586,11 +589,15 @@ pub(crate) fn take_with(app: &mut PhotocraftApp, ctx: &egui::Context) -> Option<
             RawDevelopEvent::Snapshots { at, snapshots } => filmstrip::keep_snapshots(app, at, &snapshots),
             RawDevelopEvent::SavePreset { name, settings } => presets::save(app, &name, &settings),
             RawDevelopEvent::DeletePreset { name } => presets::delete(app, &name),
+            RawDevelopEvent::DownloadLensDatabase => lens::start_download(app, ctx),
+            RawDevelopEvent::Merge { kind, from } => filmstrip::merge(app, kind, &from),
             // The develop is keyed by the settings, so an edit needs no answer here.
             _ => continue,
         };
         sidecar::report_file_error(app, outcome);
     }
+    // The lens database's download moving on tells the Optics section.
+    lens::poll(app);
     let mut reply = None;
     // Raws queued with `queue_open_dialog` after the workspace opened get their tiles at the end of the filmstrip
     // (`filmstrip::sync_pictures`); the raws of one File › Open have theirs from the start (`coming`).
