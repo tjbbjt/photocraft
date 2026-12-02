@@ -304,13 +304,114 @@ fn denoise_mosaic(mosaic: &[f32], width: usize, height: usize, cell: [u8; 4]) ->
     let layout = craft::raw_denoise::bayer::Layout::from_cell(cell).ok_or_else(|| "not a Bayer mosaic".to_string())?;
     let control = craft::raw_denoise::Control::default();
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(model) = denoise_model() {
-        let out = craft::raw_denoise::denoise_with_model(mosaic, width, height, layout, Some(1.0), &model, &control)
-            .map_err(|e| format!("{}: {e}", model.manifest().name))?;
-        return Ok(out.data);
+    {
+        let model = denoise_model();
+        let denoiser = model.as_ref().map_or_else(
+            || format!("{}/{}", craft::raw_denoise::builtin::ID, craft::raw_denoise::builtin::VERSION),
+            |m| format!("{}/{}", m.manifest().id, m.manifest().version),
+        );
+        let kept = denoise_cache::Kept::of(mosaic, (width, height), cell, &denoiser);
+        if let Some(found) = kept.as_ref().and_then(|k| k.read(width * height)) {
+            return Ok(found);
+        }
+        let out = match &model {
+            Some(model) => craft::raw_denoise::denoise_with_model(mosaic, width, height, layout, Some(1.0), model, &control)
+                .map_err(|e| format!("{}: {e}", model.manifest().name))?,
+            None => craft::raw_denoise::denoise_builtin(mosaic, width, height, layout, Some(1.0), &control).map_err(|e| e.to_string())?,
+        };
+        if let Some(kept) = kept {
+            kept.keep(|path, key| craft::raw_denoise::product::write(path, &out, key).is_ok());
+        }
+        Ok(out.data)
     }
-    let out = craft::raw_denoise::denoise_builtin(mosaic, width, height, layout, Some(1.0), &control).map_err(|e| e.to_string())?;
-    Ok(out.data)
+    #[cfg(target_arch = "wasm32")]
+    {
+        let out = craft::raw_denoise::denoise_builtin(mosaic, width, height, layout, Some(1.0), &control).map_err(|e| e.to_string())?;
+        Ok(out.data)
+    }
+}
+
+/// Denoised raws kept on the scratch disk, beside the scratch folder, so a raw opened again with Denoise reads its
+/// denoised picture back instead of denoising it again (seconds for the built-in denoiser, much longer for a model).
+/// Each is kept under its mosaic and what denoised it; the oldest go when they pass [`denoise_cache::BUDGET`].
+#[cfg(not(target_arch = "wasm32"))]
+mod denoise_cache {
+    use std::path::{Path, PathBuf};
+
+    /// The most bytes the kept pictures take together.
+    pub(super) const BUDGET: u64 = 4 << 30;
+    /// Their files' extension.
+    const EXT: &str = "pcdn";
+
+    /// The folder: `raw-denoise` beside the scratch folder; `None` without a scratch disk.
+    fn folder() -> Option<PathBuf> {
+        Some(photocraft_raster::spill::stats().dir?.parent()?.join("raw-denoise"))
+    }
+
+    /// A picture's place in the cache and the key it is checked by.
+    pub(super) struct Kept {
+        path: PathBuf,
+        key: String,
+    }
+
+    impl Kept {
+        /// Where the mosaic `mosaic` (`width × height`, its colour cell `cell`) denoised by `denoiser` is kept.
+        pub(super) fn of(mosaic: &[f32], (width, height): (usize, usize), cell: [u8; 4], denoiser: &str) -> Option<Self> {
+            let dir = folder()?;
+            // Two lanes of a multiply-xor hash over every sample's bits: a new mosaic, crop or white level is a new key.
+            let mut lanes = [0x9e37_79b9_7f4a_7c15u64 ^ width as u64, 0xc2b2_ae3d_27d4_eb4fu64 ^ height as u64];
+            for (k, v) in mosaic.iter().enumerate() {
+                let lane = &mut lanes[k & 1];
+                *lane = (*lane ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01b3).rotate_left(29);
+            }
+            let key =
+                format!("{:016x}{:016x}-{}-{}", lanes[0], lanes[1], cell.iter().map(u8::to_string).collect::<String>(), craft::raw_denoise::product::ALGORITHM);
+            let name: String = format!("{key}-{denoiser}").chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+            Some(Self { path: dir.join(format!("{name}.{EXT}")), key: format!("{key}|{denoiser}") })
+        }
+
+        /// The kept picture of `pixels` pixels, when there is one for this key: the camera's colours at every pixel.
+        pub(super) fn read(&self, pixels: usize) -> Option<Vec<[f32; 3]>> {
+            let picture = craft::raw_denoise::product::read(&self.path, &self.key, 1).ok().filter(|p| p.data.len() == pixels)?;
+            // Read: it is the newest again, the last to go.
+            let _ = std::fs::File::options().append(true).open(&self.path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+            Some(picture.data)
+        }
+
+        /// Keeps the picture `write` writes to a path under a key, then lets the oldest go past the budget. A picture
+        /// that can't be kept is denoised again next time; nothing else changes.
+        pub(super) fn keep(&self, write: impl FnOnce(&Path, &str) -> bool) {
+            if let Some(dir) = self.path.parent()
+                && std::fs::create_dir_all(dir).is_ok()
+                && write(&self.path, &self.key)
+            {
+                prune(dir, BUDGET);
+            }
+        }
+    }
+
+    /// Deletes the oldest kept pictures in `dir` until they take no more than `budget` bytes.
+    fn prune(dir: &Path, budget: u64) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let mut kept: Vec<(PathBuf, u64, std::time::SystemTime)> = entries
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == EXT))
+            .filter_map(|e| {
+                let meta = e.metadata().ok()?;
+                Some((e.path(), meta.len(), meta.modified().ok()?))
+            })
+            .collect();
+        kept.sort_by_key(|(_, _, changed)| *changed);
+        let mut total: u64 = kept.iter().map(|(_, len, _)| len).sum();
+        for (path, len, _) in kept {
+            if total <= budget {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(len);
+            }
+        }
+    }
 }
 
 /// The sensor data of `bytes` under `limits`.
