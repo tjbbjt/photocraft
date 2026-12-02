@@ -46,6 +46,9 @@ pub enum Demosaic {
     /// Adaptive homogeneity-directed (Hirakawa–Parks): best edges, slower.
     #[default]
     Ahd,
+    /// Denoised while demosaicing: the mosaic cleaned and demosaiced in one step by the denoiser the caller gives
+    /// ([`crate::Denoiser`]); without one, or for a sensor that isn't Bayer, [`Demosaic::Ahd`].
+    Denoise,
 }
 
 impl Demosaic {
@@ -54,6 +57,7 @@ impl Demosaic {
             Demosaic::Bilinear => "bilinear",
             Demosaic::Mhc => "mhc",
             Demosaic::Ahd => "ahd",
+            Demosaic::Denoise => "denoise",
         }
     }
 
@@ -62,6 +66,7 @@ impl Demosaic {
             "bilinear" | "fast" => Some(Demosaic::Bilinear),
             "mhc" | "malvar" => Some(Demosaic::Mhc),
             "ahd" | "best" => Some(Demosaic::Ahd),
+            "denoise" => Some(Demosaic::Denoise),
             _ => None,
         }
     }

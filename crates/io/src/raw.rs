@@ -147,7 +147,7 @@ fn import_raw_tuned_inner(name: &str, bytes: &[u8], tuning: &RawTuning, decode: 
     // The colour rendering the default open used (a look fitted to the camera's JPEG for files
     // without colour calibration), so re-developing changes only what the sliders change.
     let camera_look = decode.look.clone();
-    let mut opts = DevelopOptions { limits: limits(), exposure, demosaic: tuning.demosaic, tone, camera_look, ..Default::default() };
+    let mut opts = DevelopOptions { limits: limits(), exposure, demosaic: tuning.demosaic, tone, camera_look, denoiser: DENOISER, ..Default::default() };
     let wb_applied = match sensor.camera_wb {
         Some(m) => {
             let g = wb_gains(tuning.temperature, tuning.tint);
@@ -249,10 +249,45 @@ impl RawDecode {
         &self.tone_curve
     }
 
+    /// The colour temperature the raw was shot at, in kelvin: its as-shot white (the file's white chromaticity, else
+    /// its neutral, else the camera's multipliers) through its colour calibration. `None` for a raw without a
+    /// calibration to read it through, or a white off the range of daylight and lamps.
+    pub fn as_shot_kelvin(&self) -> Option<f64> {
+        let color = &self.sensor.color;
+        if color.calibrations.is_empty() {
+            return None;
+        }
+        let xy = match color.as_shot_white_xy {
+            Some(xy) => xy,
+            None => {
+                let neutral = color.as_shot_neutral.or_else(|| self.sensor.camera_wb.map(|m| m.map(|v| 1.0 / v)))?;
+                if neutral.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+                    return None;
+                }
+                color.neutral_to_xy(neutral)
+            }
+        };
+        let kelvin = photocraft_raw::cct(xy);
+        (kelvin.is_finite() && (1500.0..=25_000.0).contains(&kelvin)).then_some(kelvin)
+    }
+
     /// `true` if this was decoded from `bytes`.
     fn is_of(&self, bytes: &[u8]) -> bool {
         self.fingerprint == Fingerprint::of(bytes)
     }
+}
+
+/// What [`Demosaic::Denoise`] cleans the mosaic with: the built-in denoiser (block-matching on the photo's own
+/// measured noise), which needs no model or download.
+const DENOISER: Option<photocraft_raw::Denoiser> = Some(photocraft_raw::Denoiser(denoise_mosaic));
+
+/// The mosaic `mosaic` (`width × height`, white 1, before white balance) with its colour cell `cell`, cleaned and
+/// demosaiced: the camera's colours at every pixel.
+fn denoise_mosaic(mosaic: &[f32], width: usize, height: usize, cell: [u8; 4]) -> Result<Vec<[f32; 3]>, String> {
+    let layout = craft::raw_denoise::bayer::Layout::from_cell(cell).ok_or_else(|| "not a Bayer mosaic".to_string())?;
+    let control = craft::raw_denoise::Control::default();
+    let out = craft::raw_denoise::denoise_builtin(mosaic, width, height, layout, Some(1.0), &control).map_err(|e| e.to_string())?;
+    Ok(out.data)
 }
 
 /// The sensor data of `bytes` under `limits`.
@@ -417,13 +452,13 @@ pub fn import_raw(name: &str, bytes: &[u8]) -> Result<ImportResult, IoError> {
 
 /// Develops a raw file with the default settings and the `demosaic` method.
 pub fn import_raw_demosaic(name: &str, bytes: &[u8], demosaic: Demosaic) -> Result<ImportResult, IoError> {
-    import_raw_with(name, bytes, &DevelopOptions { limits: limits(), demosaic, ..Default::default() })
+    import_raw_with(name, bytes, &DevelopOptions { limits: limits(), demosaic, denoiser: DENOISER, ..Default::default() })
 }
 
 /// [`import_raw_demosaic`] that also keeps the sensor data and the fitted look for the file's
 /// Camera Raw dialog ([`take_kept_decode`]).
 pub fn import_raw_demosaic_keeping(name: &str, bytes: &[u8], demosaic: Demosaic) -> Result<ImportResult, IoError> {
-    import_raw_with_inner(name, bytes, &DevelopOptions { limits: limits(), demosaic, ..Default::default() }, true)
+    import_raw_with_inner(name, bytes, &DevelopOptions { limits: limits(), demosaic, denoiser: DENOISER, ..Default::default() }, true)
 }
 
 /// Smallest preview long edge preferred for the colour fit (a smaller preview decodes faster;

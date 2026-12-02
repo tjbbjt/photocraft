@@ -279,6 +279,9 @@ pub fn load(params: &mut CameraRaw, bytes: &[u8]) -> Result<LoadReport, String> 
     if std::str::from_utf8(bytes).is_ok_and(|text| read_geometry(text, &mut next)) {
         report.applied += 1;
     }
+    if std::str::from_utf8(bytes).is_ok_and(|text| read_develop(text, &mut next)) {
+        report.applied += 1;
+    }
     match settings.crop() {
         CropState::None => {}
         CropState::Crop(c) => {
@@ -382,9 +385,13 @@ pub fn save_kept(params: &CameraRaw, crop: Option<Crop>, keeps: &Keeps) -> Strin
     let points = point_colors_text(&params.point_colors);
     let snapshots = snapshots_text(&keeps.snapshots);
     let geometry = geometry_text(params);
-    if points.is_some() || snapshots.is_some() || !geometry.is_empty() {
+    let develop = develop_text(params);
+    if points.is_some() || snapshots.is_some() || !geometry.is_empty() || develop.is_some() {
         attributes.push_str(&format!("\n    xmlns:pcrd=\"{PC_NS}\""));
         attributes.push_str(&geometry);
+        if let Some(develop) = develop {
+            attributes.push_str(&format!("\n   pcrd:Develop=\"{develop}\""));
+        }
         if let Some(points) = points {
             attributes.push_str(&format!("\n   pcrd:PointColors=\"{points}\""));
         }
@@ -393,6 +400,49 @@ pub fn save_kept(params: &CameraRaw, crop: Option<Crop>, keeps: &Keeps) -> Strin
         }
     }
     if attributes.is_empty() { text } else { after_crs_namespace(text, &attributes) }
+}
+
+/// The settings RAW Develop keeps that have no `crs:` setting PhotoCraft writes: Optics (without the lens profile,
+/// which is looked up again when the raw opens), the profile, Glow, Lens Blur and the masks, as JSON escaped for
+/// `pcrd:Develop`; `None` while all are at rest.
+fn develop_text(p: &CameraRaw) -> Option<String> {
+    let rest = CameraRaw::default();
+    let mut lens = p.lens.clone();
+    lens.profile = None;
+    lens.ca_scale = None;
+    if lens == rest.lens && p.look == rest.look && p.glow == rest.glow && p.lens_blur == rest.lens_blur && p.masks.is_empty() {
+        return None;
+    }
+    let value = serde_json::json!({
+        "lens": serde_json::to_value(&lens).ok()?,
+        "look": serde_json::to_value(p.look).ok()?,
+        "glow": serde_json::to_value(p.glow).ok()?,
+        "lensBlur": serde_json::to_value(p.lens_blur).ok()?,
+        "masks": serde_json::to_value(&p.masks).ok()?,
+    });
+    serde_json::to_string(&value).ok().map(|json| escape(&json))
+}
+
+/// Reads [`develop_text`]'s attribute into `p`: each group that reads replaces the settings' own; true when any did.
+fn read_develop(text: &str, p: &mut CameraRaw) -> bool {
+    let Some(value) = attribute_or_element(text, "pcrd:Develop") else { return false };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&unescape(value)) else { return false };
+    let mut found = false;
+    let mut take = |key: &str, apply: &mut dyn FnMut(serde_json::Value) -> bool| {
+        if let Some(v) = map.get(key).cloned() {
+            found |= apply(v);
+        }
+    };
+    take("lens", &mut |v| serde_json::from_value(v).map(|lens| p.lens = lens).is_ok());
+    take("look", &mut |v| serde_json::from_value(v).map(|look| p.look = look).is_ok());
+    take("glow", &mut |v| serde_json::from_value(v).map(|glow| p.glow = glow).is_ok());
+    take("lensBlur", &mut |v| serde_json::from_value(v).map(|blur| p.lens_blur = blur).is_ok());
+    take("masks", &mut |v| {
+        serde_json::from_value::<Vec<craft::imaging::raw::LocalMask>>(v)
+            .map(|masks| p.masks = masks.into_iter().take(craft::imaging::raw::MAX_MASKS).collect())
+            .is_ok()
+    });
+    found
 }
 
 /// RAW Develop's crop, Straighten and quarter turns as `pcrd:` attributes (none at rest): the crop as left, top,
@@ -974,6 +1024,27 @@ mod tests {
     }
 
     /// RAW Develop's crop, Straighten and turns go to the file in PhotoCraft's namespace and come back.
+    /// Optics' settings, the profile, Glow, Lens Blur and the masks come back from a sidecar; the lens profile found
+    /// for the raw doesn't go into it.
+    #[test]
+    fn the_develop_settings_round_trip() {
+        let mut p = CameraRaw::default();
+        p.lens.profile_on = true;
+        p.lens.distortion = 12.0;
+        p.lens.profile = Some(craft::imaging::raw::LensProfile::new("Test 24mm", None, Some([0.2, 0.0, 0.0, 0.0, 0.0])));
+        p.look.profile = craft::imaging::raw::LookProfile::Vivid;
+        p.glow.amount = 30.0;
+        p.lens_blur.amount = 40.0;
+        p.masks.push(craft::imaging::raw::LocalMask::new("Sky", craft::imaging::raw::MaskShape::Sky));
+        let text = save(&p);
+        assert!(!text.contains("Test 24mm"), "the profile isn't kept");
+        let mut back = CameraRaw::default();
+        load(&mut back, text.as_bytes()).unwrap();
+        assert_eq!((back.lens.profile_on, back.lens.distortion, back.look, back.glow, back.lens_blur), (true, 12.0, p.look, p.glow, p.lens_blur));
+        assert_eq!(back.masks, p.masks);
+        assert!(back.lens.profile.is_none());
+    }
+
     #[test]
     fn the_crop_straighten_and_turns_round_trip() {
         let p = cr!(crop: [0.1, 0.2, 0.8, 0.9], straighten: -3.5, quarter_turns: 3);
