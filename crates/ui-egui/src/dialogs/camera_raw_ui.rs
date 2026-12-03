@@ -64,6 +64,10 @@ pub use sidecar::sidecar_path;
 /// The long side of the stand-in every edit develops at once: near a screen's width at fit, so the view stays
 /// sharp while a slider moves (the refinement and tiles come once the edits pause).
 const PROXY_SIDE: usize = 1400;
+/// How many times the stand-in's pixels the view must show before the full-resolution refinement and tiles start:
+/// at fit, and a little past it, the stand-in shows alone (a refinement there redrew the picture block by block for
+/// no visible gain, and every edit and switch of raw started it again).
+const REFINE_PAST: f64 = 1.5;
 /// Smallest run of proxy pixels one rayon task takes in the per-pixel passes: below it the
 /// split costs more than the work.
 #[cfg(not(target_arch = "wasm32"))]
@@ -205,7 +209,9 @@ impl RasterSource for AfterRaster {
         // The tiles develop once the view's refinement is done: until then they would take its cores
         // for the same pixels.
         if !self.viewing.load(Ordering::Relaxed) {
-            self.tiles.paint(region, factor, self.block, &self.display, out, !refining);
+            // No tiles until the view shows `REFINE_PAST` times the stand-in's pixels.
+            let coarsest = (f64::from(self.block) / REFINE_PAST).floor() as u32;
+            self.tiles.paint(region, factor, coarsest, &self.display, out, !refining);
         }
     }
 }
@@ -391,9 +397,10 @@ impl PcRawSource {
         ProxyJob { base: self.proxy_base(), params: settings.clone(), view: None }
     }
 
-    /// Whether the view shows more pixels than the proxy has, so the visible part is worth refining.
+    /// Whether the view shows enough more pixels than the proxy has ([`REFINE_PAST`] times) that the visible part is
+    /// worth refining.
     fn needs_detail(&self, request: &RawPreviewRequest) -> bool {
-        request.zoom > self.pw as f64 / self.full_w.max(1) as f64
+        request.zoom > REFINE_PAST * self.pw as f64 / self.full_w.max(1) as f64
     }
 }
 
