@@ -592,6 +592,17 @@ pub(crate) fn take_with(app: &mut PhotocraftApp, ctx: &egui::Context) -> Option<
             RawDevelopEvent::DeletePreset { name } => presets::delete(app, &name),
             RawDevelopEvent::DownloadLensDatabase => lens::start_download(app, ctx),
             RawDevelopEvent::Merge { kind, from } => filmstrip::merge(app, kind, &from),
+            RawDevelopEvent::PasteSome { to, settings, sections } => {
+                let pasted = filmstrip::paste_some(app, &to, &settings, &sections);
+                app.ui.status = crate::i18n::fmt(tl!("Pasted settings to {count} raws"), &[("count", &pasted.to_string())]);
+                app.ui.status_error = false;
+                Ok(Value::Null)
+            }
+            // Raw Preferences, or a click on the output line: Preferences opens on its RAW Defaults page.
+            RawDevelopEvent::Preferences => {
+                crate::prefs_ui::open_preferences(app, "rawDefaults");
+                Ok(Value::Null)
+            }
             // The develop is keyed by the settings, so an edit needs no answer here.
             _ => continue,
         };

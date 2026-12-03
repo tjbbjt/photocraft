@@ -7,6 +7,7 @@ use super::coming::TileRef;
 use super::open::{Target, commit_open_raw, open_raw_with, return_on_failure};
 use super::sidecar::read_sidecar;
 use super::{CameraRaw, PhotocraftApp, RawOpen, Rect, Value, hosted, image, json, workspace_demosaic};
+use craft::imaging::ui::raw_develop::{DevelopSection, paste_sections};
 use photocraft_engine::color_cmds::ColorExt;
 
 /// Long side of a filmstrip thumbnail, in pixels: sharp on the filmstrip's larger tiles.
@@ -492,6 +493,30 @@ pub(super) fn sync_settings(app: &mut PhotocraftApp, to: &[usize], settings: &Ca
         }
     }
     synced
+}
+
+/// Paste after Copy Some Settings: the filmstrip raws at `to` (the shown one never among them) take the fields of
+/// `sections` from `copied` and keep their own others: what they keep already, or what they would start with. Returns
+/// how many raws took them.
+pub(super) fn paste_some(app: &mut PhotocraftApp, to: &[usize], copied: &CameraRaw, sections: &[DevelopSection]) -> usize {
+    let order = super::coming::tile_order(app);
+    let shown = app.raw.as_ref().and_then(|s| s.raw_open.as_ref()).map(|r| r.document);
+    let mut pasted = 0;
+    for &at in to {
+        let base = match order.get(at) {
+            Some(TileRef::Ready(s)) => match app.raw_shelf.get(*s).filter(|h| Some(h.raw.document) != shown) {
+                Some(held) => match &held.kept {
+                    Some((kept, _)) => kept.clone(),
+                    None => first_settings(app, &held.raw).0,
+                },
+                None => continue,
+            },
+            Some(TileRef::Coming(t)) => app.raw_coming.tiles.get(*t).and_then(|tile| tile.synced.clone()).unwrap_or_default(),
+            None => continue,
+        };
+        pasted += sync_settings(app, &[at], &paste_sections(&base, copied, sections));
+    }
+    pasted
 }
 
 /// Open with raws in the filmstrip: the raws picked in it open (`picked`, its tile indices, ⌘/Ctrl
