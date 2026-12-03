@@ -146,6 +146,7 @@ impl Solver<'_> {
         self.reach <= 0
             || ((s.0 - t.0).abs() <= self.reach
                 && self.depth_step(t, s).abs() <= self.rows_of(t)
+                && self.depth.as_ref().is_none_or(|d| d.off_band(t, s))
                 && self.depth.as_ref().and_then(|d| d.sky.as_ref()).is_none_or(|k| k.allows(t, s, self.w)))
     }
 
@@ -528,14 +529,44 @@ impl Solver<'_> {
         // The copies are written; the picture beside the hole is put back as it was before it was
         // relit, so the fill is evened out against, and lit like, the picture it really sits in.
         relit.put_back(&mut self.img[..], self.ch);
+        // Sky copied from elsewhere takes this place's light: each copy is shifted by what the
+        // sky's surface gives between where it came from and where it lies.
+        if let Some(depth) = self.depth.as_ref().filter(|d| d.sky_model.is_some()) {
+            let ch = self.ch;
+            let img = &mut self.img[..];
+            par::chunks_mut(img, w * ch, w * h >= PAR_MIN_PATCHES, |y, row| {
+                let Some(model) = depth.sky_model.as_ref() else { return };
+                for x in 0..w {
+                    let i = y * w + x;
+                    let t = (x as i32, y as i32);
+                    if !active[i] || !depth.clear_sky(t) {
+                        continue;
+                    }
+                    let s = (t.0 + labels[i].0, t.1 + labels[i].1);
+                    if !depth.clear_sky(s) {
+                        continue;
+                    }
+                    for (c, v) in row[x * ch..(x + 1) * ch].iter_mut().enumerate().take(3) {
+                        *v += model.shift(t, s, c);
+                    }
+                }
+            });
+        }
+        // And the sky in the hole evened out to the sky's smooth light: the copies' own tone
+        // (each brings its source's light, a little off from its neighbours') made a mottled sky.
+        // The fill's weights from the picture's edge, worked out once for both evenings (two
+        // passes over the whole window each: seconds on a panorama).
+        let r = self.r.max(1) as usize;
+        let weight = self.depth.as_ref().filter(|d| d.sky_model.is_some()).map(|_| fill_weight(&active, w, h, (4 * r).max(8)));
+        let even_sky = |img: &mut [f32], when: &str| {
+            let Some(depth) = self.depth.as_ref() else { return };
+            let (Some(model), Some(weight)) = (depth.sky_model.as_ref(), weight.as_ref()) else { return };
+            let n = model.even(img, (w, h, self.ch), weight, |p| depth.skyness(p), (2 * (2 * r + 1)).max(8));
+            eprintln!("content-aware fill sky {when}: {n} px evened at {w}x{h} ({})", model.describe());
+        };
+        even_sky(&mut self.img[..], "after cutting");
         times.mark("cut");
         let dims = (w, h, self.ch);
-        // Then evened out with their neighbours and the picture over their whole size, keeping
-        // each copy's own texture.
-        if super::fuse_on() {
-            super::seams::fuse(&mut self.img[..], self.px, dims, &active, &labels);
-        }
-        times.mark("fuse");
         // Then cross-faded, so no seam is left hard.
         let f = super::seam_feather(self.r.max(1) as usize, w, h);
         super::seams::feather(&mut self.img[..], self.px, dims, &active, &labels, f);
@@ -544,13 +575,29 @@ impl Solver<'_> {
         let (radius, band, cap) = super::relight_params(self.r.max(1) as usize, w, h);
         super::seams::relight(&mut self.img[..], self.px, dims, &active, radius, band, cap);
         times.mark("relight");
+        // Relighting brings back some of the picture's light; evened out once more, fading in
+        // from where the hole meets the picture.
+        even_sky(&mut self.img[..], "after relighting");
+        // And brought to the picture where they meet, fading in over about four patches. (A
+        // fusion of the whole fill with the picture, solved over the hole, kept each copy's
+        // detail but spread the edge's differences across a large hole as soft blobs, and took
+        // the longest of these stages: it is gone.)
+        let fade = super::edge_fade(self.r.max(1) as usize);
+        super::seams::meet_picture(&mut self.img[..], self.px, dims, &active, &labels, fade);
+        times.mark("meet");
         times.report(w, h);
-        if !super::fuse_on() {
-            // Without the fusion, brought to the picture where they meet, fading in over about
-            // four patches.
-            let fade = super::edge_fade(self.r.max(1) as usize);
-            super::seams::meet_picture(&mut self.img[..], self.px, dims, &active, &labels, fade);
-        }
+    }
+
+    /// Whole clouds into wide stretches of filled sky ([`super::clouds`]), for a fill with a
+    /// horizon; kept clear of the picture by as much as the fill is brought to it.
+    pub(super) fn stamp_clouds(&mut self, seed: u64) {
+        let Some(depth) = self.depth.as_ref().filter(|d| d.has_horizon() && !super::debug::left_out(super::SkyStage::WholeClouds)) else { return };
+        let edge = super::edge_fade(self.r.max(1) as usize);
+        let (w, h, ch) = (self.w, self.h, self.ch);
+        let stamps = super::clouds::stamp(&mut self.img[..], self.px, (w, h, ch), |x| depth.horizon_at(x), edge, seed);
+        eprintln!("content-aware fill sky: {} clouds stamped at {w}x{h}", stamps.len());
+        let edges = depth.sky_model.as_ref().map(|m| m.strip_edges()).unwrap_or_default();
+        super::debug::write(&self.img[..], self.px, (w, h, ch), |x| depth.horizon_at(x), &edges, &stamps, "");
     }
 
     /// One PatchMatch pass over all target rows, in bands of the grid's rows: each band is
@@ -1139,6 +1186,49 @@ pub(super) fn least_sum(v: f32, n: f32, strict: bool) -> f32 {
 /// Where a nearby fill copies from, up and down ([`CompleteParams::nearby`](super::CompleteParams::nearby)),
 /// and a source it can always fall back on.
 ///
+/// Per pixel: 0 off `active`, else its distance from the nearest pixel off it over `fade` (at
+/// most 1), by a two-pass chamfer.
+fn fill_weight(active: &[bool], w: usize, h: usize, fade: usize) -> Vec<f32> {
+    const FAR: u32 = u32::MAX / 4;
+    let mut d: Vec<u32> = active.iter().map(|a| if *a { FAR } else { 0 }).collect();
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            if x > 0 {
+                d[i] = d[i].min(d[i - 1] + 2);
+            }
+            if y > 0 {
+                d[i] = d[i].min(d[i - w] + 2);
+                if x > 0 {
+                    d[i] = d[i].min(d[i - w - 1] + 3);
+                }
+                if x + 1 < w {
+                    d[i] = d[i].min(d[i - w + 1] + 3);
+                }
+            }
+        }
+    }
+    for y in (0..h).rev() {
+        for x in (0..w).rev() {
+            let i = y * w + x;
+            if x + 1 < w {
+                d[i] = d[i].min(d[i + 1] + 2);
+            }
+            if y + 1 < h {
+                d[i] = d[i].min(d[i + w] + 2);
+                if x + 1 < w {
+                    d[i] = d[i].min(d[i + w + 1] + 3);
+                }
+                if x > 0 {
+                    d[i] = d[i].min(d[i + w - 1] + 3);
+                }
+            }
+        }
+    }
+    let fade = (2 * fade.max(1)) as f32;
+    d.iter().map(|&v| (v.min(FAR) as f32 / fade).min(1.0)).collect()
+}
+
 /// At the same depth ([`CompleteParams::same_depth`](super::CompleteParams::same_depth)): in a
 /// landscape the distance goes with the height in the picture, so a target copies from about
 /// its own rows, and a far, finer stretch of ground never lands in a near one. How many rows
@@ -1160,6 +1250,8 @@ pub(super) struct Depth {
     bw: usize,
     /// Above the horizon: which targets copy only sky ([`super::sky::SkyRule`]).
     pub(super) sky: Option<super::sky::SkyRule>,
+    /// The sky's light and colour ([`super::sky_model::SkyModel`]).
+    pub(super) sky_model: Option<super::sky_model::SkyModel>,
 }
 
 /// The block [`Depth`] measures in, px.
@@ -1232,12 +1324,18 @@ impl Depth {
             k.0 = k.0.saturating_mul(DEPTH_BLOCK as u16);
         }
         let horizon = horizon.iter().map(|v| v.round() as i32).collect();
-        Self { least: least.max(1), per_row, horizon, to_sources, bw, sky: None }
+        Self { least: least.max(1), per_row, horizon, to_sources, bw, sky: None, sky_model: None }
     }
 
     #[inline]
     fn block(&self, t: (i32, i32)) -> Option<&(u16, (i32, i32))> {
         self.to_sources.get((t.1.max(0) as usize / DEPTH_BLOCK) * self.bw + t.0.max(0) as usize / DEPTH_BLOCK)
+    }
+
+    /// Whether a horizon was given or found.
+    #[inline]
+    pub(super) fn has_horizon(&self) -> bool {
+        !self.horizon.is_empty()
     }
 
     /// The horizon's row at column `x` (the nearest column's off the picture; 0 without one).
@@ -1247,11 +1345,45 @@ impl Depth {
     }
 
     /// Rows up or down target `t` may copy from: a few at the horizon, so its line runs on
-    /// unbroken, more the farther from it (up into the sky as down over the ground).
+    /// unbroken, more the farther from it (up into the sky as down over the ground). Below the
+    /// horizon twice as many at least: copying from only a few rows across, the ground just below
+    /// it strung the same strip along into streaks like roads ([`Self::off_band`] keeps the
+    /// horizon's own line out of them).
     #[inline]
     pub(super) fn rows(&self, t: (i32, i32)) -> i32 {
-        let off = ((t.1 - self.horizon_at(t.0)).abs() as f32 * self.per_row) as i32;
-        off.max(self.least) + 2 * i32::from(self.block(t).map_or(0, |b| b.0))
+        let below = t.1 - self.horizon_at(t.0);
+        let off = (below.abs() as f32 * self.per_row) as i32;
+        let least = if below > 0 && !self.horizon.is_empty() { 2 * self.least } else { self.least };
+        off.max(least) + 2 * i32::from(self.block(t).map_or(0, |b| b.0))
+    }
+
+    /// Whether `s` may be copied to `t` as far as the horizon's band goes: a target more than the
+    /// band ([`Self::rows`]' least, twice over) from the horizon copies only from its own side of
+    /// it and from beyond the band too, so the horizon's line (a ridge, a haze edge) is copied
+    /// only along the horizon, not repeated below it as roads or above it as smudges.
+    #[inline]
+    pub(super) fn off_band(&self, t: (i32, i32), s: (i32, i32)) -> bool {
+        if self.horizon.is_empty() {
+            return true;
+        }
+        let band = 2 * self.least;
+        let (bt, bs) = (t.1 - self.horizon_at(t.0), s.1 - self.horizon_at(s.0));
+        bt.abs() <= band || (bt.signum() == bs.signum() && bs.abs() > band)
+    }
+
+    /// How far `p` lies in the sky: 1 a few rows above where the sky is clear of the horizon
+    /// ([`clear_sky`](Self::clear_sky)), falling to 0 at that line, so what is done to the clear sky
+    /// fades out before it.
+    #[inline]
+    pub(super) fn skyness(&self, p: (i32, i32)) -> f32 {
+        let clear = self.horizon_at(p.0) - 4 * self.least;
+        ((clear - p.1) as f32 / (2 * self.least) as f32).clamp(0.0, 1.0)
+    }
+
+    /// Whether `p` lies in the sky clear of the horizon: a few patches above it.
+    #[inline]
+    pub(super) fn clear_sky(&self, p: (i32, i32)) -> bool {
+        p.1 < self.horizon_at(p.0) - 4 * self.least
     }
 
     /// A valid source within reach of `t` and within its rows, found ahead.

@@ -52,14 +52,20 @@ mod proximity_integral;
 use proximity_integral::HoleIntegral;
 
 mod cells;
+mod clouds;
 mod common;
+mod debug;
 mod horizon;
 mod levels;
 mod seams;
 mod sky;
+mod sky_edges;
+mod sky_model;
 mod solver;
 mod sources;
 mod synthesis;
+
+pub use debug::{SkyStage, leave_out_sky_stages};
 
 /// The sky rule ([`sky::SkyRule`]) lays out where cloud and sky go at the coarse levels, up to
 /// this many pixels across; the finer levels only refine that layout, free to copy what matches
@@ -75,7 +81,7 @@ pub(crate) use common::Rng;
 pub use common::{Adapt, Px};
 use common::{Level, SOURCE_MOMENTS_MAX};
 pub use horizon::{Hint, find as find_horizon};
-pub use levels::{dilate_mask, drop_fringe, seamless_levels};
+pub use levels::{dilate_mask, drop_fringe, seamless_levels, take_fringe};
 pub(crate) use solver::fit;
 #[cfg(test)]
 use solver::least_sum;
@@ -101,8 +107,8 @@ fn seam_feather(r: usize, w: usize, h: usize) -> usize {
     let relative = ((w as f32).hypot(h as f32) / 1500.0).round() as usize;
     FEATHER.get_or_init(|| std::env::var("PHOTOCRAFT_CAF_FEATHER").ok().and_then(|v| v.parse().ok())).unwrap_or(relative.min(FEATHER_MAX).max(2 * r))
 }
-/// The widest [`seam_feather`]: its cost grows with the square, and [`seams::fuse`] already evens
-/// out tone at any size.
+/// The widest [`seam_feather`]: its cost grows with the square, and [`seams::relight`] evens out
+/// tone at any size.
 const FEATHER_MAX: usize = 8;
 
 /// How far into the hole a cut fill is brought to the picture it meets ([`seams::meet_picture`]):
@@ -134,13 +140,6 @@ impl StageTimes {
         let parts: Vec<String> = self.parts.iter().map(|(s, t)| format!("{s} {t:.1} s")).collect();
         eprintln!("content-aware fill stages at {w}x{h}: {}", parts.join(", "));
     }
-}
-
-/// Whether a cut fill is fused with its neighbours and the picture ([`seams::fuse`]): on unless
-/// `PHOTOCRAFT_CAF_FUSE=off`, to compare on the quality test.
-fn fuse_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PHOTOCRAFT_CAF_FUSE").map_or(true, |v| v != "off"))
 }
 
 /// What [`seams::relight`] takes: the lighting radius and the band of picture it evens out, both a
@@ -447,6 +446,8 @@ fn complete_cow<'a>(
     let mut prev: Option<Coarser> = None;
     let total_px: usize = levels.iter().map(|l| l.w * l.h).sum();
     let mut done_px = 0usize;
+    // A stamped sky fill's horizon at full size, a row per column: its edges are met once the picture's edge is back.
+    let mut sky_top: Option<Vec<i32>> = None;
     let ri = r as i32;
     // The horizon, found once on the whole picture when not given: each level measures from it.
     let found = if p.nearby && p.same_depth && p.horizon.is_none() { solver::horizon_line(&levels[0].img, &levels[0].px, w, h, ch) } else { None };
@@ -526,8 +527,12 @@ fn complete_cow<'a>(
                 };
                 let mut d = Depth::new(&valid, lw, lh, reach, p.patch_radius as i32, SAME_DEPTH_PER_ROW, &horizon);
                 // Above the horizon: cut clouds go on, no new cloud where the edge is sky.
-                if !horizon.is_empty() && lw <= SKY_RULE_MAX_W {
+                if !horizon.is_empty() && lw <= SKY_RULE_MAX_W && !debug::left_out(SkyStage::CutClouds) {
                     d.sky = sky::SkyRule::new(&limg, &lpx, lw, lh, ch, |x| d.horizon_at(x), p.patch_radius);
+                }
+                // And the sky's light: sky may come from wherever it has the same, and takes this place's.
+                if !horizon.is_empty() && !debug::left_out(SkyStage::ToneModel) {
+                    d.sky_model = sky_model::SkyModel::fit(&limg, &lpx, lw, lh, ch, |x| d.horizon_at(x));
                 }
                 d
             } else {
@@ -613,6 +618,9 @@ fn complete_cow<'a>(
         // A stamped fill's seams, at full size: moved off the patch grid to where the copies agree.
         if li == 0 && solver.stamp && seams_on() {
             solver.cut_seams(&nnf, &relit);
+            // And whole clouds where the filled sky is wide and has none.
+            solver.stamp_clouds(p.seed);
+            sky_top = solver.depth.as_ref().filter(|d| d.has_horizon()).map(|d| (0..lw as i32).map(|x| d.horizon_at(x)).collect());
         }
         // A vote that saw the cancellation stopped part-way: never hand its pixels on.
         ctl.check()?;
@@ -631,6 +639,15 @@ fn complete_cow<'a>(
         .map(|c| {
             let mut v = c.img;
             put_back(&mut v);
+            // With the picture's own edge back: the filled sky takes its tone.
+            if let Some(top) = sky_top.as_ref().filter(|_| !debug::left_out(SkyStage::EdgeTone)) {
+                let (_, band, _) = relight_params(r, w, h);
+                let changed = sky_edges::finish(&mut v, px, (w, h, ch), top, (band / 16).max(r));
+                eprintln!("content-aware fill sky: {changed} px met to the picture's edge at {w}x{h}");
+                // The finished fill too, the picture's edge back: a line here and not in the
+                // first picture came after the stamps.
+                debug::write(&v, px, (w, h, ch), |x| top.get(x.max(0) as usize).copied().unwrap_or(0), &[], &[], "final-");
+            }
             v
         })
         .ok_or(Cow::Owned(Vec::new())))

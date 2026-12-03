@@ -721,6 +721,25 @@ fn a_same_depth_fill_copies_from_about_its_own_rows() {
     }
 }
 
+/// Near the horizon: the ground just below it may copy from more rows (from only a few it made
+/// streaks like roads), and away from it neither side copies the horizon's own line.
+#[test]
+fn the_horizons_line_stays_on_the_horizon() {
+    let (w, h, reach, least) = (64, 64, 16, 2);
+    let valid = vec![true; w * h];
+    let d = solver::Depth::new(&valid, w, h, reach, least, 0.0, &[30.0; 64]);
+    assert!(d.rows((10, 32)) > d.rows((10, 28)), "more rows just below the horizon than just above it");
+    // The band is 4 rows each way of row 30.
+    assert!(!d.off_band((10, 50), (20, 31)), "deep in the ground, not the horizon's line");
+    assert!(!d.off_band((10, 10), (20, 29)), "high in the sky, not the horizon's line");
+    assert!(!d.off_band((10, 50), (20, 10)), "nor the other side");
+    assert!(d.off_band((10, 50), (20, 45)), "the ground copies ground");
+    assert!(d.off_band((10, 31), (20, 30)), "and along the horizon, its line");
+    // Without a horizon, no band.
+    let d = solver::Depth::new(&valid, w, h, reach, least, 0.0, &[]);
+    assert!(d.off_band((10, 50), (20, 1)));
+}
+
 /// Along a tilted horizon, the same depth is the same distance from it, not the same row: a
 /// source 10 columns on, where the horizon is 5 rows lower, matches a target 5 rows higher.
 #[test]
@@ -1028,71 +1047,6 @@ fn a_lone_copy_that_disagrees_takes_its_neighbours() {
     assert!(img[2 * w..3 * w].iter().all(|v| *v == 0.5), "{:?}", &img[2 * w..3 * w]);
 }
 
-/// Fusing evens out two copies that disagree in brightness, over their whole size: a hole filled
-/// with its left half copied from a patch of the picture 6/255 brighter (a panorama's shading)
-/// than the right half's copy, beside a picture of the right half's brightness, comes out
-/// without a step at the seam or the hole's edges, and its texture (a ramp) is kept.
-#[test]
-fn fusing_evens_out_copies_of_different_brightness() {
-    let (w, h) = (100, 40);
-    // The picture: a ramp of 0.002 a column (period 10), columns 0..30 brighter by 6/255.
-    let ramp = |x: usize| 0.002 * (x % 10) as f32;
-    let mut img: Vec<f32> = (0..w * h).map(|i| ramp(i % w) + if i % w < 30 { 0.4 + 6.0 / 255.0 } else { 0.4 }).collect();
-    // The hole: columns 41..81; its left half copies from 40 px left (the bright part), its right
-    // half from 10 px right.
-    let hole: Vec<bool> = (0..w * h).map(|i| (41..81).contains(&(i % w)) && (5..35).contains(&(i / w))).collect();
-    let px: Vec<Px> = hole.iter().map(|o| if *o { Px::Hole } else { Px::Source }).collect();
-    let labels: Vec<(i32, i32)> = (0..w * h)
-        .map(|i| {
-            if !hole[i] {
-                (0, 0)
-            } else if i % w < 61 {
-                (-40, 0)
-            } else {
-                (10, 0)
-            }
-        })
-        .collect();
-    for i in (0..w * h).filter(|i| hole[*i]) {
-        let s = (i as i64 + i64::from(labels[i].0)) as usize;
-        img[i] = img[s];
-    }
-    let step = |img: &[f32], x: usize| img[20 * w + x] - img[20 * w + x - 1];
-    assert!(step(&img, 61).abs() > 0.02, "the copies differ by {}", step(&img, 61));
-    super::seams::fuse(&mut img, &px, (w, h, 1), &hole, &labels);
-    // Every step is the ramp's own again: at the seam, at both edges, inside a copy.
-    for x in [41, 52, 61, 81] {
-        assert!((step(&img, x) - 0.002).abs() < 0.004, "a step of {} at column {x}", step(&img, x));
-    }
-}
-
-/// Fusing leaves a big difference where two copies meet mostly as it is (a cloud's edge against
-/// sky): it doesn't lift or sink a whole copy to hide it.
-#[test]
-fn fusing_keeps_most_of_a_big_step_between_copies() {
-    let (w, h) = (90, 40);
-    let mut img: Vec<f32> = (0..w * h).map(|i| if i % w < 30 { 0.9 } else { 0.3 }).collect();
-    let hole: Vec<bool> = (0..w * h).map(|i| (40..80).contains(&(i % w)) && (5..35).contains(&(i / w))).collect();
-    let px: Vec<Px> = hole.iter().map(|o| if *o { Px::Hole } else { Px::Source }).collect();
-    let labels: Vec<(i32, i32)> = (0..w * h)
-        .map(|i| {
-            if !hole[i] {
-                (0, 0)
-            } else if i % w < 60 {
-                (-40, 0)
-            } else {
-                (10, 0)
-            }
-        })
-        .collect();
-    for i in (0..w * h).filter(|i| hole[*i]) {
-        img[i] = img[(i as i64 + i64::from(labels[i].0)) as usize];
-    }
-    super::seams::fuse(&mut img, &px, (w, h, 1), &hole, &labels);
-    let step = img[20 * w + 60] - img[20 * w + 59];
-    assert!(step < -0.4, "the bright copy's edge keeps most of its 0.6 step: {step}");
-}
-
 /// Relighting (before a fill) evens out a darker edge beside the hole: sky at 0.6 that darkens to 0.5 in the
 /// 15 px next to the hole (a panorama's stitched edge) is brought most of the way back up next
 /// to the hole, less farther out, and not at all past the band; a textured edge keeps its own.
@@ -1168,4 +1122,271 @@ fn a_cut_cloud_goes_on_and_a_grazing_one_gets_sky_above_it() {
         })
         .collect();
     assert!(super::sky::SkyRule::new(&overcast, &px, w, h, ch, |_| horizon as i32, 1).is_none(), "a mostly cloudy sky has no rule");
+}
+
+/// A cloud the hole cuts goes on into it as a rounded body, not a point that tapers to a wisp:
+/// the sky beside it no longer takes the cloud's sides.
+#[test]
+fn a_cut_cloud_goes_on_as_a_body_not_a_point() {
+    let (w, h, ch, horizon, r) = (160usize, 120usize, 3usize, 90usize, 3usize);
+    let (sky, cloud, ground) = ([0.2f32, 0.27, 0.42], [0.82f32, 0.82, 0.84], [0.35f32, 0.3, 0.25]);
+    let img: Vec<f32> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            if i / w >= horizon {
+                ground
+            } else if ((30.0..54.0).contains(&x) && y < 50.0) || (x - 130.0).powi(2) + (y - 45.0).powi(2) < 64.0 {
+                cloud
+            } else {
+                sky
+            }
+        })
+        .collect();
+    // A deep hole over the top 30 rows; the cloud below it is cut along 24 px.
+    let px: Vec<Px> = (0..w * h).map(|i| if i / w < 30 { Px::Hole } else { Px::Source }).collect();
+    let k = super::sky::SkyRule::new(&img, &px, w, h, ch, |_| horizon as i32, r).expect("a sky rule");
+    let (sky_src, cloud_src) = ((100, 70), (40, 45));
+    assert!(!k.allows((42, 20), sky_src, w), "well into the hole over the cut, the cloud's body goes on");
+    assert!(k.allows((42, 20), cloud_src, w), "as cloud");
+    assert!(!k.allows((120, 10), cloud_src, w), "over sky, no cloud");
+    assert!(k.allows((60, 8), sky_src, w), "beside the rounded top, sky may go");
+}
+
+/// A sky with a few clouds low down (known) and a wide hole across its top.
+fn cloudy_scene(w: usize, h: usize) -> (Vec<f32>, Vec<Px>) {
+    let mut img = vec![0.0f32; w * h * 3];
+    let blobs: [(f32, f32, f32); 5] = [(40.0, 170.0, 14.0), (120.0, 160.0, 18.0), (210.0, 175.0, 12.0), (300.0, 165.0, 16.0), (360.0, 150.0, 10.0)];
+    for y in 0..h {
+        for x in 0..w {
+            let (fx, fy) = (x as f32, y as f32);
+            let sky = [0.2 + 0.1 * fy / h as f32, 0.28 + 0.1 * fy / h as f32, 0.5];
+            let c = blobs
+                .iter()
+                .map(|&(cx, cy, r)| (1.0 - ((fx - cx).powi(2) / (1.6 * r).powi(2) + (fy - cy).powi(2) / r.powi(2)).sqrt()).clamp(0.0, 1.0))
+                .fold(0.0f32, f32::max);
+            let a = (c * 3.0).min(1.0);
+            let p = (y * w + x) * 3;
+            for k in 0..3 {
+                img[p + k] = sky[k] + (0.88 - sky[k]) * a;
+            }
+        }
+    }
+    let px: Vec<Px> = (0..w * h).map(|i| if i / w < 110 { Px::Hole } else { Px::Source }).collect();
+    // The hole starts as clear sky (as a fill without clouds left it).
+    for i in 0..w * h {
+        if px[i] == Px::Hole {
+            let y = (i / w) as f32;
+            img[i * 3..i * 3 + 3].copy_from_slice(&[0.2 + 0.1 * y / h as f32, 0.28 + 0.1 * y / h as f32, 0.5]);
+        }
+    }
+    (img, px)
+}
+/// Whole clouds go into a wide stretch of filled sky, kept off the picture, and change with the
+/// seed; a narrow hole has no room for one.
+#[test]
+fn clouds_go_into_a_wide_filled_sky_and_nowhere_else() {
+    let (w, h) = (420, 220);
+    let (mut img, px) = cloudy_scene(w, h);
+    let before = img.clone();
+    let n = super::clouds::stamp(&mut img, &px, (w, h, 3), |_| 200, 8, 7).len();
+    assert!(n >= 2, "{n} clouds");
+    let bright = (0..w * h).filter(|&i| px[i] == Px::Hole && img[i * 3] > 0.6).count();
+    assert!(bright > 200, "cloud in the hole: {bright} px");
+    assert!((0..w * h).filter(|&i| px[i] != Px::Hole).all(|i| img[i * 3..i * 3 + 3] == before[i * 3..i * 3 + 3]), "the picture stays");
+    // Kept off the picture's edge.
+    assert!((0..w).all(|x| (102..110).all(|y| (img[(y * w + x) * 3] - before[(y * w + x) * 3]).abs() < 1e-6)), "clear of the picture");
+    // The same seed, the same clouds; another, others.
+    let mut again = before.clone();
+    super::clouds::stamp(&mut again, &px, (w, h, 3), |_| 200, 8, 7);
+    assert!(again == img);
+    let mut other = before.clone();
+    super::clouds::stamp(&mut other, &px, (w, h, 3), |_| 200, 8, 8);
+    assert!(other != img);
+}
+#[test]
+fn a_narrow_hole_gets_no_stamp() {
+    let (w, h) = (420, 220);
+    let (mut img, _) = cloudy_scene(w, h);
+    let px: Vec<Px> = (0..w * h).map(|i| if i / w < 6 { Px::Hole } else { Px::Source }).collect();
+    assert!(super::clouds::stamp(&mut img, &px, (w, h, 3), |_| 200, 8, 7).is_empty());
+}
+
+/// A coloured bright blob (a lens flare) is not a cloud: none is stamped from it.
+#[test]
+fn a_lens_flare_is_not_stamped_as_a_cloud() {
+    let (w, h) = (420, 220);
+    let (mut img, px) = cloudy_scene(w, h);
+    for p in img.as_chunks_mut::<3>().0 {
+        if p[0] > 0.6 {
+            *p = [0.6, 0.8, 0.62];
+        }
+    }
+    assert!(super::clouds::stamp(&mut img, &px, (w, h, 3), |_| 200, 8, 7).is_empty());
+}
+
+/// A pale flare, near grey by its mean but tinted green over a blue sky, is not a cloud either.
+#[test]
+fn a_pale_green_flare_is_not_stamped_as_a_cloud() {
+    let (w, h) = (420, 220);
+    let (mut img, px) = cloudy_scene(w, h);
+    for p in img.as_chunks_mut::<3>().0 {
+        if p[0] > 0.6 {
+            *p = [0.55, 0.62, 0.55];
+        }
+    }
+    assert!(super::clouds::stamp(&mut img, &px, (w, h, 3), |_| 200, 8, 7).is_empty());
+}
+
+/// A panorama's margin, filled a little lighter than the picture's sky: it takes the picture's
+/// tone at the edge; farther out, the fill and the picture stay as they were.
+#[test]
+fn a_margin_takes_the_pictures_tone_at_the_edge() {
+    let (w, h, edge) = (300usize, 160usize, 150usize);
+    let sky = |y: usize| [0.2 + 0.1 * y as f32 / h as f32, 0.28 + 0.1 * y as f32 / h as f32, 0.5];
+    let blob = |x: usize, y: usize, (cx, cy, r): (f32, f32, f32)| {
+        (1.0 - ((x as f32 - cx).powi(2) / (1.6 * r).powi(2) + (y as f32 - cy).powi(2) / r.powi(2)).sqrt()).clamp(0.0, 1.0)
+    };
+    let px: Vec<Px> = (0..w * h).map(|i| if i % w < edge { Px::Hole } else { Px::Source }).collect();
+    let mut img = vec![0.0f32; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let base = sky(y);
+            let c = if x < edge {
+                base.map(|v| v + 0.06)
+            } else {
+                let a = (blob(x, y, (edge as f32, 50.0, 18.0)).max(blob(x, y, (240.0, 90.0, 14.0))) * 3.0).min(1.0);
+                [0, 1, 2].map(|k| base[k] + (0.88 - base[k]) * a)
+            };
+            img[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&c);
+        }
+    }
+    let before = img.clone();
+    let changed = super::sky_edges::finish(&mut img, &px, (w, h, 3), &vec![150; w], 2);
+    assert!(changed > 0);
+    let at = |v: &[f32], x: usize, y: usize| v[(y * w + x) * 3];
+    let step = |v: &[f32]| (at(v, edge - 2, 120) - at(v, edge + 3, 120)).abs();
+    assert!(step(&img) < step(&before) / 2.0, "the step of light at the edge: {} then {}", step(&before), step(&img));
+    assert!((at(&img, 5, 120) - at(&before, 5, 120)).abs() < 1e-4, "far out, the fill stays");
+    assert!((edge..w).all(|x| (0..h).all(|y| at(&img, x, y) == at(&before, x, y))), "the picture stays");
+}
+
+/// A fill whose tone against the picture changes faster along the edge than the edge's tone is averaged over (bands
+/// of rows a little lighter, then as light): no line is left at the edge in either band.
+#[test]
+fn a_tone_that_changes_along_the_edge_leaves_no_line() {
+    let (w, h, edge) = (300usize, 600usize, 150usize);
+    let px: Vec<Px> = (0..w * h).map(|i| if i % w < edge { Px::Hole } else { Px::Source }).collect();
+    let mut img = vec![0.0f32; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let base = [0.22, 0.3, 0.5];
+            let lift = if x < edge && (y / 40).is_multiple_of(2) { 0.06 } else { 0.0 };
+            img[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&base.map(|v| v + lift));
+        }
+    }
+    let before = img.clone();
+    super::sky_edges::finish(&mut img, &px, (w, h, 3), &vec![h as i32; w], 2);
+    let at = |v: &[f32], x: usize, y: usize| v[(y * w + x) * 3];
+    for y in [100, 140, 300, 340] {
+        let step = |v: &[f32]| (at(v, edge - 1, y) - at(v, edge, y)).abs();
+        assert!(step(&img) < 0.015, "row {y}: the step at the edge {} then {}", step(&before), step(&img));
+    }
+}
+
+/// A tall cloud on a panorama's edge leaves no line of the fill unmatched: the rows beside the
+/// cloud take the picture's tone as the clear rows do, so the fill shows no streak.
+#[test]
+fn a_cloud_on_the_edge_leaves_no_streak() {
+    let (w, h, edge) = (300usize, 220usize, 150usize);
+    let px: Vec<Px> = (0..w * h).map(|i| if i % w < edge { Px::Hole } else { Px::Source }).collect();
+    let mut img = vec![0.0f32; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let base = [0.22 + 0.05 * y as f32 / h as f32, 0.3, 0.5];
+            let c = if x < edge {
+                base.map(|v| v + 0.06)
+            } else if (30..170).contains(&y) && x < edge + 40 {
+                [0.88; 3]
+            } else {
+                base
+            };
+            img[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&c);
+        }
+    }
+    let before = img.clone();
+    super::sky_edges::finish(&mut img, &px, (w, h, 3), &vec![h as i32; w], 2);
+    let change = |y: usize| img[(y * w + edge - 3) * 3] - before[(y * w + edge - 3) * 3];
+    assert!(change(10) < -0.03, "a clear row takes the picture's tone: {}", change(10));
+    assert!((change(100) - change(10)).abs() < 0.02, "a row beside the cloud too: {} and {}", change(100), change(10));
+}
+
+/// A lens flare in the known sky is never copied into the hole; clear sky still is.
+#[test]
+fn a_lens_flare_is_never_a_source() {
+    let (w, h) = (420, 220);
+    let (mut img, px) = cloudy_scene(w, h);
+    for y in 184..197 {
+        for x in 294..307 {
+            if (x as f32 - 300.0).hypot(y as f32 - 190.0) <= 6.0 {
+                img[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&[0.55, 0.62, 0.55]);
+            }
+        }
+    }
+    let rule = super::sky::SkyRule::new(&img, &px, w, h, 3, |_| 200, 2).expect("a sky with a clear split");
+    let target = (10, 5);
+    assert!(!rule.allows(target, (300, 190), w), "the flare is not copied");
+    assert!(rule.allows(target, (400, 128), w), "clear sky is");
+}
+
+/// A cloud the picture's edge cuts along a margin goes on past the edge (a whole cloud of the
+/// picture laid over the cut), where clear sky met it before; a margin away from it gets none.
+#[test]
+fn a_cloud_cut_by_a_margin_goes_on_past_the_edge() {
+    let (w, h, edge) = (420usize, 220usize, 160usize);
+    let blob = |x: usize, y: usize, (cx, cy, r): (f32, f32, f32)| {
+        (1.0 - ((x as f32 - cx).powi(2) / (1.6 * r).powi(2) + (y as f32 - cy).powi(2) / r.powi(2)).sqrt()).clamp(0.0, 1.0)
+    };
+    let clouds = [(edge as f32, 110.0, 16.0), (300.0, 160.0, 12.0), (380.0, 120.0, 10.0), (260.0, 70.0, 10.0)];
+    let px: Vec<Px> = (0..w * h).map(|i| if i % w < edge { Px::Hole } else { Px::Source }).collect();
+    let mut img = vec![0.0f32; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let t = y as f32 / h as f32;
+            let sky = [0.2 + 0.1 * t, 0.28 + 0.1 * t, 0.5];
+            let a = if x < edge { 0.0 } else { (clouds.iter().map(|&c| blob(x, y, c)).fold(0.0, f32::max) * 3.0).min(1.0) };
+            img[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&[0, 1, 2].map(|k| sky[k] + (0.88 - sky[k]) * a));
+        }
+    }
+    let before = img.clone();
+    super::clouds::stamp(&mut img, &px, (w, h, 3), |_| 200, 8, 7);
+    let at = |v: &[f32], x: usize, y: usize| v[(y * w + x) * 3];
+    assert!(at(&img, edge - 6, 110) > at(&before, edge - 6, 110) + 0.1, "the cut cloud goes on past the edge");
+    assert!((edge..w).all(|x| (0..h).all(|y| at(&img, x, y) == at(&before, x, y))), "the picture stays");
+}
+
+/// A transparent edge's fringe beside the fill area (its alpha fading out over a few px) is taken
+/// into the fill; the opaque picture is not, nor a soft pixel away from the fill area.
+#[test]
+fn a_transparent_edges_fringe_is_taken_into_the_fill() {
+    let (w, h, ch) = (60usize, 20usize, 4usize);
+    let mut img = vec![0.5f32; w * h * ch];
+    let mut hole = vec![false; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            img[(y * w + x) * ch + 3] = if x < 20 {
+                0.0
+            } else if x < 24 {
+                (x - 19) as f32 / 5.0
+            } else {
+                1.0
+            };
+            hole[y * w + x] = x < 20;
+        }
+    }
+    img[(10 * w + 50) * ch + 3] = 0.5;
+    let mut cover: Vec<f32> = hole.iter().map(|h| if *h { 1.0 } else { 0.0 }).collect();
+    assert!(super::take_fringe(&mut hole, &mut cover, &img, (w, h, ch), 2) > 0);
+    assert!((20..24).all(|x| hole[5 * w + x] && cover[5 * w + x] == 1.0), "the fringe is filled");
+    assert!(!hole[5 * w + 40], "the opaque picture is not");
+    assert!(!hole[10 * w + 50], "a soft pixel away from the fill area is not");
 }

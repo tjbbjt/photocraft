@@ -423,6 +423,10 @@ mod tests;
 mod caf_select_all_tests;
 
 #[cfg(test)]
+#[path = "edit_menu_cmds/caf_probe.rs"]
+mod caf_probe;
+
+#[cfg(test)]
 #[path = "edit_menu_cmds/caf_new_layer_name_tests.rs"]
 mod caf_new_layer_name_tests;
 
