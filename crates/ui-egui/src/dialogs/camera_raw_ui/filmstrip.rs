@@ -9,8 +9,8 @@ use super::sidecar::read_sidecar;
 use super::{CameraRaw, PhotocraftApp, RawOpen, Rect, Value, hosted, image, json, workspace_demosaic};
 use photocraft_engine::color_cmds::ColorExt;
 
-/// Long side of a filmstrip thumbnail, in pixels.
-const THUMB_SIDE: usize = 240;
+/// Long side of a filmstrip thumbnail, in pixels: sharp on the filmstrip's larger tiles.
+const THUMB_SIDE: usize = 360;
 
 /// A raw waiting in the open-time dialog: opened (developed with the defaults) and reviewed
 /// before Open keeps it.
@@ -23,6 +23,8 @@ pub struct HeldRaw {
     pub(super) thumb: Option<egui::ColorImage>,
     // PLAN: the framework tile takes a `SizedTexture`, which does not own its texture: the handle stays here so the texture lives as long as the raw is held.
     tex: Option<egui::TextureHandle>,
+    /// The develop the thumbnail was last taken from while the raw is shown ([`follow_edits`]).
+    thumb_of: Option<u64>,
 }
 
 impl HeldRaw {
@@ -33,7 +35,7 @@ impl HeldRaw {
             super::convert::prefetch_document_proxy(app, i);
         }
         let thumb = index.and_then(|i| thumbnail(app, i));
-        HeldRaw { raw, kept: None, thumb, tex: None }
+        HeldRaw { raw, kept: None, thumb, tex: None, thumb_of: None }
     }
 }
 
@@ -86,8 +88,29 @@ fn shrink_to(px: &[[f32; 4]], w: usize, h: usize, side: usize) -> (Vec<[f32; 4]>
     (acc.iter().map(|a| if a[4] > 0.0 { [a[0] / a[4], a[1] / a[4], a[2] / a[4], a[3] / a[4]] } else { [0.0; 4] }).collect(), tw, th)
 }
 
+/// The shown raw's tile follows its edits: each develop that lands once the edits stop (none queued) makes its
+/// thumbnail again, instead of only when another raw is shown. A develop of an Alt view or a mask's overlay is not
+/// the raw, so it makes none.
+fn follow_edits(app: &mut PhotocraftApp) {
+    let Some(session) = app.raw.as_ref() else { return };
+    let Some(document) = session.raw_open.as_ref().map(|r| r.document) else { return };
+    let source = session.source.clone();
+    if source.pending() || hosted(app).is_none_or(|h| h.workspace().shows_a_view()) {
+        return;
+    }
+    let Some(developed) = source.developed() else { return };
+    let Some(held) = app.raw_shelf.iter_mut().find(|h| h.raw.document == document) else { return };
+    if held.thumb_of == Some(developed.revision) || developed.processed.is_empty() {
+        return;
+    }
+    held.thumb_of = Some(developed.revision);
+    let (px, w, h) = shrink(&developed.processed, source.pw, source.ph);
+    held.thumb = Some(image(&px, w, h, &source.display));
+}
+
 /// Hands each held raw's thumbnail to the workspace's tile, with whether the raw is edited.
 pub(super) fn sync_pictures(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    follow_edits(app);
     let current = app.raw.as_ref().and_then(|s| s.raw_open.as_ref()).map(|r| r.document);
     let Some(shown) = hosted(app) else { return };
     let current_edited = !shown.workspace().session().is_identity();
