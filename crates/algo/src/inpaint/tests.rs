@@ -1280,7 +1280,7 @@ fn a_tone_that_changes_along_the_edge_leaves_no_line() {
     for y in 0..h {
         for x in 0..w {
             let base = [0.22, 0.3, 0.5];
-            let lift = if x < edge && (y / 40) % 2 == 0 { 0.06 } else { 0.0 };
+            let lift = if x < edge && (y / 40).is_multiple_of(2) { 0.06 } else { 0.0 };
             img[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&base.map(|v| v + lift));
         }
     }

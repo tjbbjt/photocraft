@@ -290,7 +290,7 @@ impl SkyModel {
                 let mut n = 0.0f32;
                 // Over the blocks two around, the nearer weighing more: a correction that changed block by block
                 // showed each block's edge as a step in the sky's tone.
-                for (dx, dy) in (-2..=2).flat_map(|dy| (-2..=2).map(move |dx| (dx, dy))) {
+                for (dx, dy) in (-2i64..=2).flat_map(|dy| (-2i64..=2).map(move |dx| (dx, dy))) {
                     let tent = (3 - dx.abs()) as f32 * (3 - dy.abs()) as f32 / 9.0;
                     let (x, y) = (bx + dx, by + dy);
                     if x < 0 || y < 0 || x >= bw as i64 || y >= bh as i64 {
