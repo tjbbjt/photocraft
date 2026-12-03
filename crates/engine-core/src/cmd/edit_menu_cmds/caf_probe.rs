@@ -121,6 +121,12 @@ fn caf_probe() {
     };
     let (mw, mh) = size(doc.bounds());
     assert_eq!(fill.len(), (mw * mh) as usize, "the mask is the picture's size");
+    // A run with nothing to fill writes the picture back unchanged eight times: say so instead.
+    assert!(
+        fill.iter().any(|f| *f > 0.0),
+        "nothing to fill: {}",
+        if mask == "alpha" { "the picture has no transparent pixels (give the one from before the fill)" } else { "the mask has no white" }
+    );
     let mut selection = Surface::new(PixelFormat::GRAY8);
     selection.write_region(Rect::new(0, 0, mw, mh), &fill);
     let mut sheet: Vec<(Vec<[f32; 4]>, i32)> = Vec::new();
