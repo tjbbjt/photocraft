@@ -28,15 +28,21 @@ fn ways() -> Vec<(&'static str, Value, Vec<SkyStage>)> {
     ]
 }
 
+/// `r`'s width and height, as the pixel arithmetic here takes them.
+fn size(r: Rect) -> (i32, i32) {
+    (r.width() as i32, r.height() as i32)
+}
+
 /// The picture at `path` as RGBA, with its size.
 fn read(path: &str) -> (Vec<[f32; 4]>, i32, i32) {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let doc = photocraft_io::import(path, &bytes).unwrap_or_else(|e| panic!("{path}: {e}")).document;
     let rect = doc.bounds();
     let mut px = vec![[0.0; 4]; (rect.width() * rect.height()) as usize];
-    let surf = doc.layers.iter().find_map(Layer::surface).unwrap_or_else(|| panic!("{path}: no pixel layer"));
+    let surf = doc.layers.iter().find_map(|layer| layer.surface()).unwrap_or_else(|| panic!("{path}: no pixel layer"));
     surf.read_rgba_into(rect, &mut px);
-    (px, rect.width(), rect.height())
+    let (w, h) = size(rect);
+    (px, w, h)
 }
 
 /// `px` (`w` × `h`) shrunk to `th` rows, with `n` white squares along its top.
@@ -47,7 +53,7 @@ fn shrunk(px: &[[f32; 4]], (w, h): (i32, i32), th: i32, n: usize) -> (Vec<[f32; 
     for y in 0..th {
         for x in 0..tw {
             let (x0, y0) = ((x as f32 * f) as i32, (y as f32 * f) as i32);
-            let (x1, y1) = ((((x + 1) as f32 * f) as i32).clamp(x0 + 1, w), (((y + 1) as f32 * f) as i32).clamp(y0 + 1, h));
+            let (x1, y1) = ((((x + 1) as f32 * f) as i32).max(x0 + 1).min(w), (((y + 1) as f32 * f) as i32).max(y0 + 1).min(h));
             let mut sum = [0.0f32; 4];
             for sy in y0..y1.min(h) {
                 for sx in x0..x1.min(w) {
@@ -105,7 +111,7 @@ fn caf_probe() {
     let bytes = std::fs::read(&image).unwrap_or_else(|e| panic!("{image}: {e}"));
     let doc = photocraft_io::import(&image, &bytes).unwrap_or_else(|e| panic!("{image}: {e}")).document;
     let (white, mw, mh) = read(&mask);
-    assert_eq!((mw, mh), (doc.bounds().width(), doc.bounds().height()), "the mask is the picture's size");
+    assert_eq!((mw, mh), size(doc.bounds()), "the mask is the picture's size");
     let mut selection = Surface::new(PixelFormat::GRAY8);
     let fill: Vec<f32> = white.iter().map(|p| if p[0] + p[1] + p[2] > 1.5 { 1.0 } else { 0.0 }).collect();
     selection.write_region(Rect::new(0, 0, mw, mh), &fill);
@@ -134,9 +140,9 @@ fn caf_probe() {
         let st = s.active().unwrap();
         let rect = st.doc.bounds();
         let mut px = vec![[0.0; 4]; (rect.width() * rect.height()) as usize];
-        st.doc.layers.iter().find_map(Layer::surface).unwrap().read_rgba_into(rect, &mut px);
-        write(&px, (rect.width(), rect.height()), &out.join(format!("caf-{}.png", n + 1)));
-        sheet.push(shrunk(&px, (rect.width(), rect.height()), rows, n + 1));
+        st.doc.layers.iter().find_map(|layer| layer.surface()).unwrap().read_rgba_into(rect, &mut px);
+        write(&px, size(rect), &out.join(format!("caf-{}.png", n + 1)));
+        sheet.push(shrunk(&px, size(rect), rows, n + 1));
     }
     let gap = 8;
     let total: i32 = sheet.iter().map(|(_, w)| w + gap).sum::<i32>() - gap;
