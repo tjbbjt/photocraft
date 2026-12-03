@@ -3,7 +3,8 @@
 //! to the stage it comes from by which ways show it and which don't.
 //!
 //! - `PC_CAF_IMAGE`: the picture (any format PhotoCraft opens).
-//! - `PC_CAF_MASK`: a picture of the same size, white where the fill goes.
+//! - `PC_CAF_MASK`: a picture of the same size, white where the fill goes; or `alpha`: the fill goes where the picture
+//!   is transparent (a stitched panorama's empty corners), as a selection of its transparency would.
 //! - `PC_CAF_OUT`: the folder the results go in: `caf-1.png` … and `caf-sheet.png`, the results in order from the
 //!   left, each with as many white squares at its top as its number.
 //! - `PC_CAF_PARAMS` (optional): JSON merged into every fill's parameters (`{"method": "classic"}`).
@@ -15,16 +16,18 @@ use photocraft_algo::inpaint::{SkyStage, leave_out_sky_stages};
 
 /// The ways the picture is filled: a name, the parameters over the base ones, and the sky stages left out.
 fn ways() -> Vec<(&'static str, Value, Vec<SkyStage>)> {
-    let all = vec![SkyStage::ToneModel, SkyStage::CutClouds, SkyStage::WholeClouds, SkyStage::EdgeTone];
+    use SkyStage::{CutClouds, EdgeTone, ToneModel, WholeClouds};
+    // The first run: the comb-like streaks came only with the cut-cloud rule, the round tinted spots only with the
+    // tone model or the edge tone. These ways start from no cut clouds and put the others back one at a time.
     vec![
         ("every stage", json!({}), vec![]),
-        ("no edge tone", json!({}), vec![SkyStage::EdgeTone]),
-        ("no tone model", json!({}), vec![SkyStage::ToneModel]),
-        ("no cut clouds", json!({}), vec![SkyStage::CutClouds]),
-        ("no whole clouds", json!({}), vec![SkyStage::WholeClouds]),
-        ("no sky stages", json!({}), all),
-        ("classic", json!({"method": "classic"}), vec![]),
-        ("every stage, another seed", json!({"seed": 2}), vec![]),
+        ("no cut clouds", json!({}), vec![CutClouds]),
+        ("no sky stages", json!({}), vec![ToneModel, CutClouds, WholeClouds, EdgeTone]),
+        ("whole clouds only", json!({}), vec![ToneModel, CutClouds, EdgeTone]),
+        ("edge tone only", json!({}), vec![ToneModel, CutClouds, WholeClouds]),
+        ("tone model only", json!({}), vec![CutClouds, WholeClouds, EdgeTone]),
+        ("no cut clouds, another seed", json!({"seed": 2}), vec![CutClouds]),
+        ("no sky stages, another seed", json!({"seed": 2}), vec![ToneModel, CutClouds, WholeClouds, EdgeTone]),
     ]
 }
 
@@ -110,10 +113,15 @@ fn caf_probe() {
         std::env::var("PC_CAF_PARAMS").ok().filter(|p| !p.trim().is_empty()).map_or(json!({}), |p| serde_json::from_str(&p).expect("PC_CAF_PARAMS is JSON"));
     let bytes = std::fs::read(&image).unwrap_or_else(|e| panic!("{image}: {e}"));
     let doc = photocraft_io::import(&image, &bytes).unwrap_or_else(|e| panic!("{image}: {e}")).document;
-    let (white, mw, mh) = read(&mask);
-    assert_eq!((mw, mh), size(doc.bounds()), "the mask is the picture's size");
+    let fill: Vec<f32> = if mask == "alpha" {
+        // Where the picture isn't wholly there: its own soft edge is filled too.
+        read(&image).0.iter().map(|p| if p[3] < 0.99 { 1.0 } else { 0.0 }).collect()
+    } else {
+        read(&mask).0.iter().map(|p| if p[0] + p[1] + p[2] > 1.5 { 1.0 } else { 0.0 }).collect()
+    };
+    let (mw, mh) = size(doc.bounds());
+    assert_eq!(fill.len(), (mw * mh) as usize, "the mask is the picture's size");
     let mut selection = Surface::new(PixelFormat::GRAY8);
-    let fill: Vec<f32> = white.iter().map(|p| if p[0] + p[1] + p[2] > 1.5 { 1.0 } else { 0.0 }).collect();
     selection.write_region(Rect::new(0, 0, mw, mh), &fill);
     let mut sheet: Vec<(Vec<[f32; 4]>, i32)> = Vec::new();
     let rows = mh.min(1400);
