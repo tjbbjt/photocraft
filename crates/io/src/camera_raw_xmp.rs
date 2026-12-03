@@ -456,7 +456,7 @@ fn geometry_text(p: &CameraRaw) -> String {
     if p.straighten != 0.0 {
         out.push_str(&format!("\n   pcrd:Straighten=\"{:.2}\"", p.straighten));
     }
-    if p.quarter_turns % 4 != 0 {
+    if !p.quarter_turns.is_multiple_of(4) {
         out.push_str(&format!("\n   pcrd:QuarterTurns=\"{}\"", p.quarter_turns % 4));
     }
     out
