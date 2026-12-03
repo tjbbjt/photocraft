@@ -355,6 +355,9 @@ fn finish_open_raw(
 ) -> Result<Value, String> {
     app.session.set_active(index);
     app.sync_views();
+    // Opened into PhotoCraft, the raw is a document from here on: RAW Develop's tiles and preview
+    // cache of it go (it was an intermediary step).
+    crate::dialogs::camera_raw_tiles::forget_raw(raw.document, raw.path.as_deref());
     let mut result = json!({"document": index, "redeveloped": redeveloped.unwrap_or(false)});
     let mut applied = output_sharpening(d, &mut rest);
     applied.extend(raw_conversions(d));

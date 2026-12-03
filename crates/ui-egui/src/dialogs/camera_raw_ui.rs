@@ -2,7 +2,7 @@
 //! (`craft::imaging::ui::raw_develop`).
 //!
 //! The workspace keeps the settings, their history, the scope's state and the color samplers; this module gives it the
-//! develop. [`PcRawSource`] develops a CPU proxy of the layer (≤ 900 px, `pixel_scale` keeps pixel radii true to the
+//! develop. [`PcRawSource`] develops a CPU proxy of the layer (≤ 1400 px, `pixel_scale` keeps pixel radii true to the
 //! full image) on the runtime's job queue, on the GPU where the settings allow it (`camera_raw_gpu`), and refines the
 //! visible part at full resolution. A develop writes its picture and its counts into the source's result slot; the
 //! canvas reads the picture, so a landing needs no event and no new source.
@@ -41,6 +41,7 @@ use crate::PhotocraftApp;
 use crate::camera_raw_gpu::CameraRawGpu;
 use crate::dialogs::camera_raw_detail_ui::DetailPreview;
 use crate::dialogs::camera_raw_scope_ui as scope_ui;
+use crate::dialogs::camera_raw_tiles::Pyramid;
 use crate::dialogs::shared_picture::SharedPicture;
 
 mod coming;
@@ -63,7 +64,13 @@ use open::{Target, non_defaults};
 use proxy::{ProxyBase, ProxyJob};
 pub use sidecar::sidecar_path;
 
-const PROXY_SIDE: usize = 900;
+/// The long side of the stand-in every edit develops at once: near a screen's width at fit, so the view stays
+/// sharp while a slider moves (the refinement and tiles come once the edits pause).
+const PROXY_SIDE: usize = 1400;
+/// How many times the stand-in's pixels the view must show before the full-resolution refinement and tiles start:
+/// at fit, and a little past it, the stand-in shows alone (a refinement there redrew the picture block by block for
+/// no visible gain, and every edit and switch of raw started it again).
+const REFINE_PAST: f64 = 1.5;
 /// Smallest run of proxy pixels one rayon task takes in the per-pixel passes: below it the
 /// split costs more than the work.
 #[cfg(not(target_arch = "wasm32"))]
@@ -112,13 +119,54 @@ impl Drop for Running {
 struct AfterRaster {
     picture: Arc<SharedPicture>,
     detail: Arc<Mutex<DetailPreview>>,
+    /// The developed tiles at the sizes finer than the proxy ([`Pyramid`]), and the proxy's
+    /// reduction (no tiles at or past it).
+    tiles: Arc<Pyramid>,
+    block: u32,
     /// The document's display encoding, for the refinement's pixels.
     display: Arc<photocraft_engine::display_color::CanvasDisplay>,
+    /// The refinement an edit asked for, started once the edits pause.
+    settling: Arc<Mutex<Option<Settling>>>,
+    /// The stand-in shows something in place of the picture (an Alt-dragged slider's view, a mask's overlay): the
+    /// tiles stay off it.
+    viewing: Arc<std::sync::atomic::AtomicBool>,
 }
+
+/// A refinement asked for by an edit: while a slider is dragged only the proxy develops, and the
+/// refinement (and the tiles) of the settings it stops at start [`SETTLE`] after the last change.
+/// Developing every passing value kept the cores from the proxy and showed blocks landing late.
+struct Settling {
+    due: std::time::Instant,
+    ctx: egui::Context,
+    revision: u64,
+    settings: CameraRaw,
+    inputs: DevelopInputs,
+    visible: craft::ui::canvas::PixelRect,
+    zoom: f64,
+}
+
+use crate::dialogs::camera_raw_tiles::SETTLE;
 
 impl AfterRaster {
     fn detail(&self) -> MutexGuard<'_, DetailPreview> {
         self.detail.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn settling(&self) -> MutexGuard<'_, Option<Settling>> {
+        self.settling.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Starts the refinement an edit asked for once its time has come; until then looks again then.
+    fn start_settled(&self, detail: &mut DetailPreview) {
+        let mut settling = self.settling();
+        let Some(wait) = settling.as_ref() else { return };
+        if let Some(left) = wait.due.checked_duration_since(std::time::Instant::now()) {
+            wait.ctx.request_repaint_after(left);
+            return;
+        }
+        if let Some(s) = settling.take() {
+            detail.request(&s.ctx, s.revision, &s.settings, &s.inputs, s.visible, s.zoom);
+        }
     }
 }
 
@@ -128,19 +176,46 @@ impl RasterSource for AfterRaster {
     }
 
     fn revision(&self) -> Revision {
-        Revision::of(&(RasterSource::revision(&*self.picture), self.detail().ready))
+        // The canvas asks every frame: a refinement that landed since is taken here, and its
+        // generation makes the canvas read the new pixels.
+        let mut detail = self.detail();
+        detail.poll_latest();
+        self.start_settled(&mut detail);
+        Revision::of(&(RasterSource::revision(&*self.picture), detail.ready, detail.generation, self.tiles.revision()))
     }
 
     fn damage(&self, since: Revision) -> Option<PixelRect> {
-        // The refinement replaces whole regions without a damage record.
-        if self.detail().ready { None } else { RasterSource::damage(&*self.picture, since) }
+        // Tiles landing since: only their pixels are read again (a whole view's read for each tile
+        // made panning stutter). Anything else (a new refinement, the proxy) reads it all again.
+        let picture = RasterSource::revision(&*self.picture);
+        let (ready, generation) = {
+            let detail = self.detail();
+            (detail.ready, detail.generation)
+        };
+        if let Some(rect) = self.tiles.damage_since(|k| Revision::of(&(picture, ready, generation, k)) == since) {
+            return Some(PixelRect::new(rect.x0, rect.y0, rect.x1, rect.y1));
+        }
+        if ready || self.tiles.revision() > 0 { None } else { RasterSource::damage(&*self.picture, since) }
     }
 
     fn read(&self, region: PixelRect, factor: u32, out: &mut ColorImage) {
-        if self.detail().read(region, factor, &self.display, out) {
-            return;
+        // The refinement where it covers the whole region, else the proxy with the refined part
+        // over it; then the developed tiles over that (tiles not developed yet are asked for here).
+        let refining = {
+            let detail = self.detail();
+            if !detail.read(region, factor, &self.display, out) {
+                RasterSource::read(&*self.picture, region, factor, out);
+                detail.overlay(region, factor, &self.display, out);
+            }
+            detail.pending() || self.settling().is_some()
+        };
+        // The tiles develop once the view's refinement is done: until then they would take its cores
+        // for the same pixels.
+        if !self.viewing.load(Ordering::Relaxed) {
+            // No tiles until the view shows `REFINE_PAST` times the stand-in's pixels.
+            let coarsest = (f64::from(self.block) / REFINE_PAST).floor() as u32;
+            self.tiles.paint(region, factor, coarsest, &self.display, out, !refining);
         }
-        RasterSource::read(&*self.picture, region, factor, out);
     }
 }
 
@@ -159,6 +234,8 @@ pub(crate) struct SourceInit {
     pub(crate) lab_transform: Arc<craft::cms::Transform>,
     pub(crate) scope_transform: Arc<craft::cms::Transform>,
     pub(crate) detail: DetailPreview,
+    /// The developed tiles of this raw (kept from when it was shown before, if it was).
+    pub(crate) tiles: Arc<Pyramid>,
     pub(crate) ctx: egui::Context,
 }
 
@@ -190,6 +267,7 @@ pub(crate) struct PcRawSource {
     pub(crate) scope_transform: Arc<craft::cms::Transform>,
     pub(crate) before_histogram: RgbHistogram,
     pub(crate) detail: Arc<Mutex<DetailPreview>>,
+    pub(crate) tiles: Arc<Pyramid>,
     before: Arc<SharedPicture>,
     after: AfterRaster,
     /// The last develop's result; the jobs fill it before they return.
@@ -215,15 +293,41 @@ impl PcRawSource {
 
     /// A source over `init`; its pictures are empty until the first develop lands.
     pub(crate) fn new(init: SourceInit) -> Self {
-        let SourceInit { proxy, selection, proxy_size, full_size, block, float, display, gpu, encoding_gamma, lab_transform, scope_transform, detail, ctx } =
-            init;
+        let SourceInit {
+            proxy,
+            selection,
+            proxy_size,
+            full_size,
+            block,
+            float,
+            display,
+            gpu,
+            encoding_gamma,
+            lab_transform,
+            scope_transform,
+            detail,
+            tiles,
+            ctx,
+        } = init;
         let size = PixelSize::new(full_size.0 as u32, full_size.1 as u32);
         // Before (Y) is the undeveloped proxy, shown through the document's display.
         let before = SharedPicture::new(size);
         before.replace(image(&proxy, proxy_size.0, proxy_size.1, &display), block as u32);
+        let mut detail = detail;
+        detail.proxy_block = block as u32;
+        detail.display = Some(display.clone());
         let detail = Arc::new(Mutex::new(detail));
         let picture = SharedPicture::new(size);
-        let after = AfterRaster { picture, detail: detail.clone(), display: display.clone() };
+        let settling = Arc::new(Mutex::new(None));
+        let after = AfterRaster {
+            picture,
+            detail: detail.clone(),
+            tiles: tiles.clone(),
+            block: block as u32,
+            display: display.clone(),
+            settling: settling.clone(),
+            viewing: Arc::default(),
+        };
         PcRawSource {
             before_histogram: RgbHistogram::from_rgba(&proxy),
             proxy: Arc::new(proxy),
@@ -243,6 +347,7 @@ impl PcRawSource {
             before,
             after,
             detail,
+            tiles,
             developed: Arc::default(),
             running: Arc::default(),
             issued: AtomicU64::new(0),
@@ -292,12 +397,13 @@ impl PcRawSource {
 
     /// One develop of the proxy with `settings`.
     fn proxy_job(&self, settings: &CameraRaw) -> ProxyJob {
-        ProxyJob { base: self.proxy_base(), params: settings.clone() }
+        ProxyJob { base: self.proxy_base(), params: settings.clone(), view: None }
     }
 
-    /// Whether the view shows more pixels than the proxy has, so the visible part is worth refining.
+    /// Whether the view shows enough more pixels than the proxy has ([`REFINE_PAST`] times) that the visible part is
+    /// worth refining.
     fn needs_detail(&self, request: &RawPreviewRequest) -> bool {
-        request.zoom > self.pw as f64 / self.full_w.max(1) as f64
+        request.zoom > REFINE_PAST * self.pw as f64 / self.full_w.max(1) as f64
     }
 }
 
@@ -319,13 +425,37 @@ impl RawDevelopSource for PcRawSource {
     }
 
     fn develop(&self, request: &RawPreviewRequest) -> Job<PreviewDone, String> {
-        if self.needs_detail(request) {
-            self.detail.lock().unwrap_or_else(std::sync::PoisonError::into_inner).request(&self.ctx, request.revision, &request.settings, &self.inputs);
+        let curve = self.raw_curve.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        self.tiles.set_settings(&self.ctx, &request.settings, curve, &self.inputs);
+        self.after.viewing.store(request.view.is_some(), Ordering::Relaxed);
+        if request.view.is_some() {
+            // What an Alt-dragged slider acts on, or a mask's overlay, shows on the stand-in: no refinement over it.
+            self.detail.lock().unwrap_or_else(std::sync::PoisonError::into_inner).hide(request.revision, &request.settings);
+            *self.after.settling() = None;
+        } else if self.needs_detail(request) {
+            let mut detail = self.detail.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut settling = self.after.settling();
+            if detail.is_edit(request.revision, &request.settings) || settling.is_some() {
+                // An edit: the old refinement goes now, the new one waits until the edits pause.
+                detail.drop_stale(request.revision, &request.settings);
+                *settling = Some(Settling {
+                    due: std::time::Instant::now() + SETTLE,
+                    ctx: self.ctx.clone(),
+                    revision: request.revision,
+                    settings: request.settings.clone(),
+                    inputs: self.inputs,
+                    visible: request.visible,
+                    zoom: request.zoom,
+                });
+                self.ctx.request_repaint_after(SETTLE);
+            } else {
+                detail.request(&self.ctx, request.revision, &request.settings, &self.inputs, request.visible, request.zoom);
+            }
         }
         // The request's revision only counts source changes; the develops of one source are told apart by this order, so
         // an older job that finishes after a newer one does not replace its result.
         let order = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
-        let job = self.proxy_job(&request.settings);
+        let job = ProxyJob { view: proxy::develop_view(request.view), ..self.proxy_job(&request.settings) };
         let settings = request.settings.clone();
         let picture = self.after.picture.clone();
         let developed = self.developed.clone();
