@@ -64,8 +64,10 @@ fn box_average(surf: &photocraft_raster::Surface, area: Rect, k: usize) -> Vec<[
     let (w, h) = (area.width() as usize, area.height() as usize);
     let (pw, ph) = (w.div_ceil(k), h.div_ceil(k));
     let mut proxy = vec![[0.0f32; 4]; pw * ph];
-    let mut row = vec![[0.0f32; 4]; w];
-    for py in 0..ph {
+    // One proxy row from its `k` source rows; rows are independent, so they run in parallel off
+    // wasm: one thread reading a 100+ MP raw row by row took seconds.
+    let proxy_row = |py: usize, out: &mut [[f32; 4]]| {
+        let mut row = vec![[0.0f32; 4]; w];
         // f64: a weighted f32 sample near f32::MAX would overflow to infinity.
         let mut acc = vec![[0.0f64; 5]; pw];
         for sy in py * k..((py + 1) * k).min(h) {
@@ -80,11 +82,107 @@ fn box_average(surf: &photocraft_raster::Surface, area: Rect, k: usize) -> Vec<[
                 a[4] += weight;
             }
         }
-        for (x, a) in acc.iter().enumerate() {
-            proxy[py * pw + x] = [0, 1, 2, 3].map(|c| (a[c] / a[4]) as f32);
+        for (o, a) in out.iter_mut().zip(&acc) {
+            *o = [0, 1, 2, 3].map(|c| (a[c] / a[4]) as f32);
         }
+    };
+    if pw == 0 {
+        return proxy;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        proxy.par_chunks_mut(pw).enumerate().for_each(|(py, out)| proxy_row(py, out));
+    }
+    #[cfg(target_arch = "wasm32")]
+    for (py, out) in proxy.chunks_mut(pw).enumerate() {
+        proxy_row(py, out);
     }
     proxy
+}
+
+/// A proxy is named by the pixels it averages (their generation), the area and the block side.
+type ProxyKey = (u64, Rect, usize);
+
+/// Proxies made ahead, for raws waiting in the filmstrip: showing one then takes its proxy instead
+/// of averaging the whole raw on the UI thread (seconds for a 100+ MP raw). Bounded: each holds
+/// 16 bytes per proxy pixel (under 13 MB).
+#[derive(Default)]
+struct Proxies {
+    ready: Vec<(ProxyKey, Arc<Vec<[f32; 4]>>)>,
+    building: Vec<ProxyKey>,
+}
+
+/// Proxies kept at most.
+const KEPT_PROXIES: usize = 24;
+
+static PROXIES: std::sync::Mutex<Proxies> = std::sync::Mutex::new(Proxies { ready: Vec::new(), building: Vec::new() });
+static PROXY_BUILT: std::sync::Condvar = std::sync::Condvar::new();
+
+fn proxies() -> std::sync::MutexGuard<'static, Proxies> {
+    PROXIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The side of the blocks a proxy of a `w`×`h` area averages.
+fn proxy_block(w: usize, h: usize) -> usize {
+    w.max(h).div_ceil(PROXY_SIDE).max(1)
+}
+
+/// Starts making the proxy of `area` of `surf` (`w`×`h`) in the background, unless it is made or
+/// being made. Off wasm only: there it is made when the raw is shown.
+pub(super) fn prefetch_proxy(surf: &photocraft_raster::Surface, area: Rect, w: usize, h: usize) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let k = proxy_block(w, h);
+        let key = (surf.generation(), area, k);
+        {
+            let mut cache = proxies();
+            if cache.ready.iter().any(|(k, _)| *k == key) || cache.building.contains(&key) {
+                return;
+            }
+            cache.building.push(key);
+        }
+        let surf = surf.clone();
+        let spawned = std::thread::Builder::new().name("camera-raw-proxy".into()).spawn(move || {
+            let proxy = box_average(&surf, area, k);
+            let mut cache = proxies();
+            cache.building.retain(|k| *k != key);
+            cache.ready.push((key, Arc::new(proxy)));
+            let extra = cache.ready.len().saturating_sub(KEPT_PROXIES);
+            cache.ready.drain(..extra);
+            PROXY_BUILT.notify_all();
+        });
+        if spawned.is_err() {
+            proxies().building.retain(|k| *k != key);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (surf, area, w, h);
+}
+
+/// [`prefetch_proxy`] for the raw of document `index`: the pixels the open-time dialog shows.
+pub(super) fn prefetch_document_proxy(app: &PhotocraftApp, index: usize) {
+    if let Some(st) = app.session.documents().get(index)
+        && let Some(surf) = st.doc.layers.iter().find_map(|l| l.surface())
+        && let Ok((area, w, h)) = preview_area(st.doc.bounds(), surf)
+    {
+        prefetch_proxy(surf, area, w, h);
+    }
+}
+
+/// The proxy made ahead for `key`: waits for one being made (it is the same work, already under
+/// way), `None` when there is none.
+fn made_proxy(key: ProxyKey) -> Option<Vec<[f32; 4]>> {
+    let mut cache = proxies();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while cache.building.contains(&key) {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        cache = PROXY_BUILT.wait_timeout(cache, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+    }
+    cache.ready.iter().find(|(k, _)| *k == key).map(|(_, proxy)| proxy.to_vec())
 }
 
 /// What the preview develops, and its size: the engine filter domain, including pixels outside the
@@ -106,10 +204,11 @@ pub(super) fn preview_area(canvas: Rect, surf: &photocraft_raster::Surface) -> R
 
 /// `area` of `surf` (`w`×`h`) box-averaged down to at most [`PROXY_SIDE`] pixels on its long side:
 /// the proxy, its size, and the side of the blocks averaged.
+/// One made ahead ([`prefetch_proxy`]) is taken when there is one.
 pub(super) fn box_proxy(surf: &photocraft_raster::Surface, area: Rect, w: usize, h: usize) -> (Vec<[f32; 4]>, usize, usize, usize) {
-    let k = w.max(h).div_ceil(PROXY_SIDE).max(1);
+    let k = proxy_block(w, h);
     let (pw, ph) = (w.div_ceil(k), h.div_ceil(k));
-    let proxy = box_average(surf, area, k);
+    let proxy = made_proxy((surf.generation(), area, k)).filter(|p| p.len() == pw * ph).unwrap_or_else(|| box_average(surf, area, k));
     (proxy, pw, ph, k)
 }
 
