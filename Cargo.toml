@@ -12,21 +12,21 @@ rust-version = "1.95"
 [workspace.dependencies]
 # The craft framework through its facade (`craft::ui::…`). The egui `[patch]` below must match
 # `craft::egui_fork::REV` (checked by `cargo xtask ci`).
-craft = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b", default-features = false }
-craft-tracked = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-craft-ui-macros = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
+craft = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f", default-features = false }
+craft-tracked = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+craft-ui-macros = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
 # internal
 photocraft-geom = { path = "crates/geom" }
 photocraft-color = { path = "crates/color" }
 photocraft-raster = { path = "crates/raster" }
 photocraft-doc = { path = "crates/doc" }
 photocraft-ops = { path = "crates/ops" }
-craft-plist = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-craft-psd = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-photocraft-codecs = { package = "craft-image-codecs", git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-photocraft-formats = { package = "craft-file-formats", git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b", features = ["raster-codecs", "pdf", "svg", "ora", "kra", "xcf", "pdn", "raw", "psd", "affinity", "pcraft"] }
+craft-plist = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+craft-psd = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+photocraft-codecs = { package = "craft-image-codecs", git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+photocraft-formats = { package = "craft-file-formats", git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f", features = ["raster-codecs", "pdf", "svg", "ora", "kra", "xcf", "pdn", "raw", "psd", "affinity", "pcraft"] }
 photocraft-raw = { path = "crates/raw" }
-craft-affinity = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
+craft-affinity = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
 photocraft-compose = { path = "crates/compose" }
 photocraft-gpu = { path = "crates/gpu" }
 photocraft-paint = { path = "crates/paint" }
@@ -48,36 +48,36 @@ photocraft-ipp = { path = "crates/ipp" }
 
 # external
 # ICC colour management: the shared crate (replaces crates/cms; craft-libs#779).
-craft-cms = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-craft-print = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
+craft-cms = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+craft-print = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
 # HEIC/HEIF: the shared decoder (replaces crates/heif; craft-libs#784).
-craft-heif = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-craft-pdf = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b", features = ["raster", "write-raster"] }
-craft-xml = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-craft-docpath = { version = "0.1.0", git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-craft-jpeg = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-craft-pcraft-format = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-craft-pcraft-bundle = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-craft-zip = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-craft-ora = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-craft-kra = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-craft-xcf = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-craft-pdn = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
+craft-heif = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+craft-pdf = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f", features = ["raster", "write-raster"] }
+craft-xml = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+craft-docpath = { version = "0.1.0", git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+craft-jpeg = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+craft-pcraft-format = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+craft-pcraft-bundle = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+craft-zip = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+craft-ora = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+craft-kra = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+craft-xcf = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+craft-pdn = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
 # Keep the shared embedded-image validation API until the framework revision includes it.
-craft-svg = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b", features = ["tree-render", "tree-render-system-fonts"] }
-craft-raw = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-craft-tiff = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
+craft-svg = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f", features = ["tree-render", "tree-render-system-fonts"] }
+craft-raw = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+craft-tiff = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
 # Camera-field EXIF reader/writer, shared prerequisite craft-libs#1563.
-craft-metadata = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-craft-crs = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-craft-develop = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-craft-develop-model = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
+craft-metadata = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+craft-crs = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+craft-develop = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+craft-develop-model = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
 # Interface translations: lookup, fallback, CLDR plurals and language names over the craft-i18n
 # catalogs that `crates/ui-egui/build.rs` embeds from `CRAFT_I18N_DIR` (storytold/craft-i18n, at
 # the commit in `craft-i18n.rev`). Already in the tree through craft.
-craft-i18n = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
+craft-i18n = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
 # craft-update: app-specific pretend versions apply to startup and manual checks.
-craft-update = { git = "https://github.com/tjbbjt/craft-libs", version = "=0.1.0", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b", features = ["ui"] }
+craft-update = { git = "https://github.com/tjbbjt/craft-libs", version = "=0.1.0", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f", features = ["ui"] }
 thiserror = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
@@ -350,16 +350,16 @@ opt-level = 3
 # Keep the complete egui family and native event bridge on reviewed fork commits.
 
 [patch.crates-io]
-krilla = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-hayro = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-hayro-interpret = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-hayro-syntax = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-hayro-jbig2 = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-hayro-cmap = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-hayro-postscript = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-linesweeper = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-vello_common = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
-vello_cpu = { git = "https://github.com/tjbbjt/craft-libs", rev = "df4c624631df9debb7658e13be6fd32b8af6e09b" }
+krilla = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+hayro = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+hayro-interpret = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+hayro-syntax = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+hayro-jbig2 = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+hayro-cmap = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+hayro-postscript = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+linesweeper = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+vello_common = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
+vello_cpu = { git = "https://github.com/tjbbjt/craft-libs", rev = "7280376909ae9c3b2c63d7f8a0fa75423f1a1a5f" }
 ecolor = { git = "https://github.com/storytold/egui.git", rev = "b15ffe9bfc2c8e6748533b32b708e10abaf2afec" }
 emath = { git = "https://github.com/storytold/egui.git", rev = "b15ffe9bfc2c8e6748533b32b708e10abaf2afec" }
 epaint = { git = "https://github.com/storytold/egui.git", rev = "b15ffe9bfc2c8e6748533b32b708e10abaf2afec" }
