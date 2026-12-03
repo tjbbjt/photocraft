@@ -191,7 +191,7 @@ pub struct JobsUi {
 /// A background open held until a job ends: [`start_open`]'s arguments.
 pub(crate) struct WaitingOpen {
     name: String,
-    path: Option<String>,
+    pub(crate) path: Option<String>,
     source: OpenSource,
     slot: Option<usize>,
     order: Option<OpenOrder>,
@@ -301,7 +301,9 @@ pub fn start_open(
     }
     // More files than the background job cap (16 in 0.24) wait for a job to end instead of
     // failing with "too many background jobs": selecting 40 photos in File › Open opens them all.
-    if app.background_jobs && (!app.jobs.waiting_opens.is_empty() || !room_to_open(app)) {
+    // A raw of a set whose RAW Develop dialog is up waits until it is near the raw shown.
+    let not_yet = path.as_deref().is_some_and(|p| !crate::camera_raw_ui::may_open_now(app, p));
+    if app.background_jobs && (!app.jobs.waiting_opens.is_empty() || not_yet || !room_to_open(app)) {
         app.ui.status = crate::i18n::fmt(tl!("Waiting to open {name}…"), &[("name", name)]);
         app.ui.status_error = false;
         app.jobs.waiting_opens.push_back(WaitingOpen { name: name.to_string(), path, source, slot, order });
@@ -355,17 +357,22 @@ pub(crate) fn start_open_as_smart_object(app: &mut PhotocraftApp, path: &str, or
 /// fill in as they go, and the set takes no longer.
 const OPENS_AT_ONCE: usize = 4;
 
-/// Whether another file can start opening now: fewer than [`OPENS_AT_ONCE`] are opening, and the
-/// session has a background job slot free.
+/// Whether another file can start opening now: fewer than [`OPENS_AT_ONCE`] are opening (fewer
+/// still for a set of raws on its way to RAW Develop, so the raw looked at gets the machine), and
+/// the session has a background job slot free.
 fn room_to_open(app: &mut PhotocraftApp) -> bool {
-    app.jobs.opens.len() < OPENS_AT_ONCE && app.session.has_room_for_a_job()
+    let at_once = if crate::camera_raw_ui::holds_prompts(app) { crate::camera_raw_ui::SET_OPENS_AT_ONCE } else { OPENS_AT_ONCE };
+    app.jobs.opens.len() < at_once && app.session.has_room_for_a_job()
 }
 
 /// Starts the opens waiting for a job slot ([`JobsUi::waiting_opens`]), in order, while there is
-/// room. A file that fails to start is reported as File › Open reports it.
+/// room; a raw of a set whose RAW Develop dialog is up is passed over until it is near the raw
+/// shown ([`crate::camera_raw_ui::may_open_now`]). A file that fails to start is reported as
+/// File › Open reports it.
 pub(crate) fn start_waiting_opens(app: &mut PhotocraftApp) {
-    while !app.jobs.waiting_opens.is_empty() && room_to_open(app) {
-        let Some(w) = app.jobs.waiting_opens.pop_front() else { break };
+    while room_to_open(app) {
+        let next = app.jobs.waiting_opens.iter().position(|w| w.path.as_deref().is_none_or(|p| crate::camera_raw_ui::may_open_now(app, p)));
+        let Some(w) = next.and_then(|at| app.jobs.waiting_opens.remove(at)) else { break };
         start_waiting(app, w);
     }
 }
@@ -969,8 +976,9 @@ pub(crate) fn after_open(
     let opened = crate::i18n::fmt(tl!("Opened {name}"), &[("name", name)]);
     app.ui.status = opened.clone();
     app.ui.status_error = false;
-    // A raw of a set whose Camera Raw dialog closed while it was being developed: Cancel or Done
-    // closes it, Open keeps it as developed with its defaults.
+    // A raw of a set whose Camera Raw dialog closed while it was being developed: Cancel, Done,
+    // or Open without its tile picked closes it; Open with it picked keeps it as developed with
+    // its defaults.
     let after_dialog = crate::camera_raw_ui::after_dialog(app, path);
     if after_dialog == Some(crate::camera_raw_ui::AfterDialog::Close) {
         if let Some(i) = app.session.documents().iter().position(|st| st.doc.id == document) {

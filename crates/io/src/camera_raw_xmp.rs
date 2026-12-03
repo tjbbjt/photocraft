@@ -19,8 +19,13 @@
 //! document with it ([`crate::raw::RawTuning::crop`]). The settings have no crop (Camera Raw
 //! Filter has none). Without `HasCrop`, or with `HasCrop="False"`, the crop keys are stale and
 //! mean nothing. A straightened crop (`CropAngle` other than 0) isn't applied.
+//!
+//! Point Color has no `crs:` setting PhotoCraft writes: its samples are kept in PhotoCraft's own
+//! namespace ([`PC_NS`]) as `pcrd:PointColors`, each sample eight numbers (the colour's red, green
+//! and blue, 0 to 1, then its hue, saturation and luminance shifts, variance and range), samples
+//! separated by `;`. Other applications leave it alone or drop it.
 
-use craft::imaging::raw::VignetteStyle;
+use craft::imaging::raw::{MAX_POINT_COLORS, PointColorSample, VignetteStyle};
 pub use craft_crs::{CROP_KEYS, CRS_NS, Crop, MAX_XMP_BYTES};
 use craft_crs::{CropState, Settings, Value, number, points, signed, toolkit};
 use photocraft_algo::camera_raw::{CameraRaw, validate_curve};
@@ -97,6 +102,8 @@ const SCALARS: &[(&str, Field, f32, f32)] = &[
     ("LuminanceNoiseReductionDetail", |p| &mut p.noise_luminance_detail, 0.0, 100.0),
     ("ColorNoiseReduction", |p| &mut p.noise_color, 0.0, 100.0),
     ("ColorNoiseReductionDetail", |p| &mut p.noise_color_detail, 0.0, 100.0),
+    ("LuminanceNoiseReductionContrast", |p| &mut p.noise_luminance_contrast, 0.0, 100.0),
+    ("ColorNoiseReductionSmoothness", |p| &mut p.noise_color_smoothness, 0.0, 100.0),
     ("GrainAmount", |p| &mut p.grain_amount, 0.0, 100.0),
     ("GrainSize", |p| &mut p.grain_size, 0.0, 100.0),
     ("GrainFrequency", |p| &mut p.grain_roughness, 0.0, 100.0),
@@ -113,6 +120,14 @@ const SCALARS: &[(&str, Field, f32, f32)] = &[
     ("GreenSaturation", |p| &mut p.calibration_sat[1], -100.0, 100.0),
     ("BlueHue", |p| &mut p.calibration_hue[2], -100.0, 100.0),
     ("BlueSaturation", |p| &mut p.calibration_sat[2], -100.0, 100.0),
+    ("GrayMixerRed", |p| &mut p.gray_mix[0], -100.0, 100.0),
+    ("GrayMixerOrange", |p| &mut p.gray_mix[1], -100.0, 100.0),
+    ("GrayMixerYellow", |p| &mut p.gray_mix[2], -100.0, 100.0),
+    ("GrayMixerGreen", |p| &mut p.gray_mix[3], -100.0, 100.0),
+    ("GrayMixerAqua", |p| &mut p.gray_mix[4], -100.0, 100.0),
+    ("GrayMixerBlue", |p| &mut p.gray_mix[5], -100.0, 100.0),
+    ("GrayMixerPurple", |p| &mut p.gray_mix[6], -100.0, 100.0),
+    ("GrayMixerMagenta", |p| &mut p.gray_mix[7], -100.0, 100.0),
 ];
 
 type Curve = fn(&mut CameraRaw) -> &mut Vec<[f32; 2]>;
@@ -206,6 +221,15 @@ fn apply_text(params: &mut CameraRaw, report: &mut LoadReport, name: &str, value
             }
             None => report.ignored.push(name.to_string()),
         }
+    } else if name == "ConvertToGrayscale" {
+        match value.trim() {
+            v if v.eq_ignore_ascii_case("true") => {
+                params.convert_to_grayscale = true;
+                report.applied += 1;
+            }
+            v if v.eq_ignore_ascii_case("false") => params.convert_to_grayscale = false,
+            _ => report.ignored.push(name.to_string()),
+        }
     } else if name == "PostCropVignetteStyle" {
         match STYLES.iter().find(|(n, _)| *n == value.trim()) {
             Some((_, style)) => {
@@ -248,6 +272,16 @@ pub fn load(params: &mut CameraRaw, bytes: &[u8]) -> Result<LoadReport, String> 
             }
         }
     }
+    if let Some(points) = std::str::from_utf8(bytes).ok().and_then(point_colors) {
+        next.point_colors = points;
+        report.applied += 1;
+    }
+    if std::str::from_utf8(bytes).is_ok_and(|text| read_geometry(text, &mut next)) {
+        report.applied += 1;
+    }
+    if std::str::from_utf8(bytes).is_ok_and(|text| read_develop(text, &mut next)) {
+        report.applied += 1;
+    }
     match settings.crop() {
         CropState::None => {}
         CropState::Crop(c) => {
@@ -279,6 +313,11 @@ pub fn save(params: &CameraRaw) -> String {
 
 /// [`save`] with a raw file's crop, so rewriting a sidecar keeps the crop it was opened with.
 pub fn save_with_crop(params: &CameraRaw, crop: Option<Crop>) -> String {
+    save_kept(params, crop, &Keeps::default())
+}
+
+/// The `crs:` settings and the crop, without what [`save_kept`] adds beside them.
+fn settings_text(params: &CameraRaw, crop: Option<Crop>) -> String {
     let mut p = params.clone();
     let wb = if p.temperature != 0.0 || p.tint != 0.0 { "Custom" } else { "As Shot" };
     let mut settings = Settings::default();
@@ -295,6 +334,7 @@ pub fn save_with_crop(params: &CameraRaw, crop: Option<Crop>) -> String {
         };
         settings.set(name, text);
     }
+    settings.set("ConvertToGrayscale", if p.convert_to_grayscale { "True" } else { "False" });
     let style = STYLES.iter().find(|(_, s)| *s == p.vignette_style).map_or("1", |(n, _)| n);
     settings.set("PostCropVignetteStyle", style);
     if let Some(c) = crop {
@@ -309,6 +349,322 @@ pub fn save_with_crop(params: &CameraRaw, crop: Option<Crop>) -> String {
         settings.set_seq(name, items);
     }
     settings.to_xmp(TOOLKIT)
+}
+
+/// What a raw's sidecar keeps beside its settings: its rating, its colour label and its snapshots.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Keeps {
+    /// 1 to 5 stars, −1 rejected, 0 none (`xmp:Rating`).
+    pub rating: i8,
+    /// The colour label's name, as `xmp:Label` holds it ("Red" …).
+    pub label: Option<String>,
+    /// Named settings to go back to, in order (`pcrd:Snapshots`).
+    pub snapshots: Vec<(String, CameraRaw)>,
+}
+
+/// The most snapshots a sidecar keeps; later ones are left out.
+pub const MAX_SNAPSHOTS: usize = 50;
+
+/// [`save_with_crop`] with what the raw keeps beside its settings ([`Keeps`]): the rating and the label as Camera
+/// Raw and Lightroom keep them (`xmp:Rating`, `xmp:Label`; none when unrated or unlabelled), the snapshots in
+/// PhotoCraft's namespace.
+pub fn save_kept(params: &CameraRaw, crop: Option<Crop>, keeps: &Keeps) -> String {
+    let text = settings_text(params, crop);
+    let mut attributes = String::new();
+    let rating = keeps.rating.clamp(-1, 5);
+    let label = keeps.label.as_deref().map(str::trim).filter(|l| !l.is_empty());
+    if rating != 0 || label.is_some() {
+        attributes.push_str(&format!("\n    xmlns:xmp=\"{XMP_NS}\""));
+        if rating != 0 {
+            attributes.push_str(&format!("\n   xmp:Rating=\"{rating}\""));
+        }
+        if let Some(label) = label {
+            attributes.push_str(&format!("\n   xmp:Label=\"{}\"", escape(label)));
+        }
+    }
+    let points = point_colors_text(&params.point_colors);
+    let snapshots = snapshots_text(&keeps.snapshots);
+    let geometry = geometry_text(params);
+    let develop = develop_text(params);
+    if points.is_some() || snapshots.is_some() || !geometry.is_empty() || develop.is_some() {
+        attributes.push_str(&format!("\n    xmlns:pcrd=\"{PC_NS}\""));
+        attributes.push_str(&geometry);
+        if let Some(develop) = develop {
+            attributes.push_str(&format!("\n   pcrd:Develop=\"{develop}\""));
+        }
+        if let Some(points) = points {
+            attributes.push_str(&format!("\n   pcrd:PointColors=\"{points}\""));
+        }
+        if let Some(snapshots) = snapshots {
+            attributes.push_str(&format!("\n   pcrd:Snapshots=\"{snapshots}\""));
+        }
+    }
+    if attributes.is_empty() { text } else { after_crs_namespace(text, &attributes) }
+}
+
+/// The settings RAW Develop keeps that have no `crs:` setting PhotoCraft writes: Optics (without the lens profile,
+/// which is looked up again when the raw opens), the profile, Glow, Lens Blur and the masks, as JSON escaped for
+/// `pcrd:Develop`; `None` while all are at rest.
+fn develop_text(p: &CameraRaw) -> Option<String> {
+    let rest = CameraRaw::default();
+    let mut lens = p.lens.clone();
+    lens.profile = None;
+    lens.ca_scale = None;
+    if lens == rest.lens && p.look == rest.look && p.glow == rest.glow && p.lens_blur == rest.lens_blur && p.masks.is_empty() {
+        return None;
+    }
+    let value = serde_json::json!({
+        "lens": serde_json::to_value(&lens).ok()?,
+        "look": serde_json::to_value(p.look).ok()?,
+        "glow": serde_json::to_value(p.glow).ok()?,
+        "lensBlur": serde_json::to_value(p.lens_blur).ok()?,
+        "masks": serde_json::to_value(&p.masks).ok()?,
+    });
+    serde_json::to_string(&value).ok().map(|json| escape(&json))
+}
+
+/// Reads [`develop_text`]'s attribute into `p`: each group that reads replaces the settings' own; true when any did.
+fn read_develop(text: &str, p: &mut CameraRaw) -> bool {
+    let Some(value) = attribute_or_element(text, "pcrd:Develop") else { return false };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&unescape(value)) else { return false };
+    let mut found = false;
+    let mut take = |key: &str, apply: &mut dyn FnMut(serde_json::Value) -> bool| {
+        if let Some(v) = map.get(key).cloned() {
+            found |= apply(v);
+        }
+    };
+    take("lens", &mut |v| serde_json::from_value(v).map(|lens| p.lens = lens).is_ok());
+    take("look", &mut |v| serde_json::from_value(v).map(|look| p.look = look).is_ok());
+    take("glow", &mut |v| serde_json::from_value(v).map(|glow| p.glow = glow).is_ok());
+    take("lensBlur", &mut |v| serde_json::from_value(v).map(|blur| p.lens_blur = blur).is_ok());
+    take("masks", &mut |v| {
+        serde_json::from_value::<Vec<craft::imaging::raw::LocalMask>>(v)
+            .map(|masks| p.masks = masks.into_iter().take(craft::imaging::raw::MAX_MASKS).collect())
+            .is_ok()
+    });
+    found
+}
+
+/// RAW Develop's crop, Straighten and quarter turns as `pcrd:` attributes (none at rest): the crop as left, top,
+/// right and bottom fractions of the straightened frame.
+fn geometry_text(p: &CameraRaw) -> String {
+    let mut out = String::new();
+    if p.crop != craft::imaging::raw::FULL_CROP {
+        let [l, t, r, b] = p.crop;
+        out.push_str(&format!("\n   pcrd:Crop=\"{l:.5} {t:.5} {r:.5} {b:.5}\""));
+    }
+    if p.straighten != 0.0 {
+        out.push_str(&format!("\n   pcrd:Straighten=\"{:.2}\"", p.straighten));
+    }
+    if !p.quarter_turns.is_multiple_of(4) {
+        out.push_str(&format!("\n   pcrd:QuarterTurns=\"{}\"", p.quarter_turns % 4));
+    }
+    out
+}
+
+/// Reads [`geometry_text`]'s attributes into `p`, each held to its range; true when any was there.
+fn read_geometry(text: &str, p: &mut CameraRaw) -> bool {
+    let mut found = false;
+    if let Some(crop) = attribute_or_element(text, "pcrd:Crop") {
+        let n: Vec<f32> = crop.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+        if let Ok(crop) = <[f32; 4]>::try_from(n.as_slice()) {
+            p.crop = craft::imaging::raw::crop_inside(crop, 0.0, [1.0, 1.0]);
+            found = true;
+        }
+    }
+    if let Some(angle) = attribute_or_element(text, "pcrd:Straighten").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()) {
+        p.straighten = angle.clamp(-craft::imaging::raw::MAX_STRAIGHTEN, craft::imaging::raw::MAX_STRAIGHTEN);
+        found = true;
+    }
+    if let Some(turns) = attribute_or_element(text, "pcrd:QuarterTurns").and_then(|v| v.trim().parse::<u8>().ok()) {
+        p.quarter_turns = turns % 4;
+        found = true;
+    }
+    found
+}
+
+/// What the sidecar, settings file or XMP packet `bytes` keeps beside its settings ([`Keeps`]); what it lacks or
+/// can't be read is left at none.
+pub fn kept(bytes: &[u8]) -> Keeps {
+    let text = std::str::from_utf8(bytes).unwrap_or("");
+    let label = attribute_or_element(text, "xmp:Label").map(|l| unescape(l.trim())).filter(|l| !l.is_empty());
+    Keeps { rating: rating(bytes), label, snapshots: snapshots(text) }
+}
+
+/// The snapshots as `pcrd:Snapshots` holds them (JSON, escaped for the attribute); `None` for none.
+fn snapshots_text(snapshots: &[(String, CameraRaw)]) -> Option<String> {
+    let list: Vec<serde_json::Value> = snapshots
+        .iter()
+        .take(MAX_SNAPSHOTS)
+        .filter_map(|(name, settings)| Some(serde_json::json!({ "name": name, "settings": serde_json::to_value(settings).ok()? })))
+        .collect();
+    if list.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&list).ok().map(|json| escape(&json))
+}
+
+/// The snapshots of a file's `pcrd:Snapshots`; one without a name or with settings that don't read is left out.
+fn snapshots(text: &str) -> Vec<(String, CameraRaw)> {
+    let Some(value) = attribute_or_element(text, "pcrd:Snapshots") else { return Vec::new() };
+    let Ok(serde_json::Value::Array(list)) = serde_json::from_str(&unescape(value)) else { return Vec::new() };
+    list.into_iter()
+        .filter_map(|item| {
+            let name = item.get("name")?.as_str()?.trim().to_owned();
+            let settings: CameraRaw = serde_json::from_value(item.get("settings")?.clone()).ok()?;
+            (!name.is_empty()).then_some((name, settings))
+        })
+        .take(MAX_SNAPSHOTS)
+        .collect()
+}
+
+/// The raw text of the attribute `name="…"` (or `'…'`), or of the element `<name>…</name>`, first found.
+fn attribute_or_element<'t>(text: &'t str, name: &str) -> Option<&'t str> {
+    for quote in ['"', '\''] {
+        let key = format!("{name}={quote}");
+        if let Some(at) = text.find(&key) {
+            return text[at + key.len()..].split(quote).next();
+        }
+    }
+    let open = format!("<{name}>");
+    let at = text.find(&open)? + open.len();
+    text[at..].split('<').next()
+}
+
+/// `text` with the characters XML gives meaning escaped, for an attribute.
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;").replace('\'', "&apos;")
+}
+
+/// `text` with XML's escapes undone (the named ones and `&#10;`), `&amp;` last so an escaped escape stays one.
+fn unescape(text: &str) -> String {
+    text.replace("&quot;", "\"").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&#10;", "\n").replace("&amp;", "&")
+}
+
+/// PhotoCraft's namespace for RAW Develop settings that have no `crs:` setting.
+pub const PC_NS: &str = "http://ns.getartcraft.com/photocraft/raw-develop/1.0/";
+
+/// `text` with `attributes` written right after the `crs:` namespace's declaration, on the same
+/// `rdf:Description` (unchanged when it has none).
+fn after_crs_namespace(text: String, attributes: &str) -> String {
+    let crs = format!("xmlns:crs=\"{CRS_NS}\"");
+    match text.find(&crs) {
+        Some(at) => {
+            let end = at + crs.len();
+            format!("{}{attributes}{}", &text[..end], &text[end..])
+        }
+        None => text,
+    }
+}
+
+/// The Point Color samples as `pcrd:PointColors` holds them; `None` for none.
+fn point_colors_text(points: &[PointColorSample]) -> Option<String> {
+    let samples: Vec<String> = points
+        .iter()
+        .take(MAX_POINT_COLORS)
+        .map(|s| {
+            let [r, g, b] = s.rgb.map(|v| format!("{v:.4}"));
+            let shifts = [s.hue_shift, s.sat_shift, s.lum_shift, s.variance, s.range].map(|v| format!("{v:.0}"));
+            format!("{r} {g} {b} {}", shifts.join(" "))
+        })
+        .collect();
+    (!samples.is_empty()).then(|| samples.join(";"))
+}
+
+/// The Point Color samples of a settings file's `pcrd:PointColors` (an attribute), each clamped
+/// to its range; `None` when the file has none. A sample that isn't eight numbers is left out;
+/// no more than [`MAX_POINT_COLORS`] are read.
+fn point_colors(text: &str) -> Option<Vec<PointColorSample>> {
+    let key = "pcrd:PointColors=\"";
+    let at = text.find(key)? + key.len();
+    let value = text[at..].split('"').next()?;
+    let samples = value
+        .split(';')
+        .filter_map(|sample| {
+            let n: Vec<f32> = sample.split_whitespace().map(str::parse).collect::<Result<_, _>>().ok()?;
+            let numbers: [f32; 8] = n.as_slice().try_into().ok()?;
+            if !numbers.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let [r, g, b, hue, sat, lum, variance, range] = numbers;
+            let mut s = PointColorSample::new([r, g, b].map(|v| v.clamp(0.0, 1.0)));
+            let shift = |v: f32| v.clamp(-100.0, 100.0);
+            (s.hue_shift, s.sat_shift, s.lum_shift, s.variance, s.range) = (shift(hue), shift(sat), shift(lum), shift(variance), range.clamp(0.0, 100.0));
+            Some(s)
+        })
+        .take(MAX_POINT_COLORS)
+        .collect();
+    Some(samples)
+}
+
+/// The XMP namespace that holds a file's rating.
+const XMP_NS: &str = "http://ns.adobe.com/xap/1.0/";
+
+/// [`save_with_crop`] with the raw's rating (`xmp:Rating`: 1 to 5 stars, −1 rejected; 0, unrated, writes none), as
+/// Camera Raw and Lightroom keep it in a sidecar.
+pub fn save_rated(params: &CameraRaw, crop: Option<Crop>, rating: i8) -> String {
+    save_kept(params, crop, &Keeps { rating, ..Keeps::default() })
+}
+
+/// The rating (`xmp:Rating`) of a settings file, sidecar or XMP packet: 1 to 5 stars, −1 rejected, 0 when it has none
+/// or one that isn't a number in that range. Read as an attribute or an element.
+pub fn rating(bytes: &[u8]) -> i8 {
+    let Ok(text) = std::str::from_utf8(bytes) else { return 0 };
+    let value = |at: usize, end: char| text[at..].split(end).next().map(str::trim);
+    let found = text
+        .find("xmp:Rating=\"")
+        .and_then(|at| value(at + "xmp:Rating=\"".len(), '"'))
+        .or_else(|| text.find("xmp:Rating='").and_then(|at| value(at + "xmp:Rating='".len(), '\'')))
+        .or_else(|| text.find("<xmp:Rating>").and_then(|at| value(at + "<xmp:Rating>".len(), '<')));
+    found.and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).map_or(0, |v| v.round().clamp(-1.0, 5.0) as i8)
+}
+
+/// The XMP packet in the first IFD (tag 700) of a TIFF-based raw such as a DNG, where Camera Raw
+/// and Lightroom keep a DNG's settings, read by seeking so only the header, the first IFD and the
+/// packet are read, not the image. `None` for a file that isn't TIFF-based, has no packet, or has
+/// one larger than [`MAX_XMP_BYTES`]; never panics on a malformed file.
+pub fn tiff_xmp(file: &mut (impl std::io::Read + std::io::Seek)) -> Option<Vec<u8>> {
+    use std::io::SeekFrom;
+    /// The XMP tag, and the field types a packet is stored as (BYTE, UNDEFINED).
+    const XMP_TAG: u16 = 700;
+    const PACKET_TYPES: [u16; 2] = [1, 7];
+    /// More entries than any real first IFD holds: the count of a file that isn't what it says.
+    const MAX_ENTRIES: u16 = 4096;
+    let mut head = [0u8; 8];
+    file.seek(SeekFrom::Start(0)).ok()?;
+    file.read_exact(&mut head).ok()?;
+    let little = match &head[..4] {
+        b"II*\0" => true,
+        b"MM\0*" => false,
+        _ => return None,
+    };
+    let half = |b: [u8; 2]| if little { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) };
+    let word = |b: [u8; 4]| if little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) };
+    file.seek(SeekFrom::Start(u64::from(word([head[4], head[5], head[6], head[7]])))).ok()?;
+    let mut count = [0u8; 2];
+    file.read_exact(&mut count).ok()?;
+    let entries = half(count);
+    if entries > MAX_ENTRIES {
+        return None;
+    }
+    let mut table = vec![0u8; usize::from(entries) * 12];
+    file.read_exact(&mut table).ok()?;
+    let entry = table.as_chunks::<12>().0.iter().find(|e| half([e[0], e[1]]) == XMP_TAG)?;
+    if !PACKET_TYPES.contains(&half([entry[2], entry[3]])) {
+        return None;
+    }
+    let len = usize::try_from(word([entry[4], entry[5], entry[6], entry[7]])).ok()?;
+    if len == 0 || len > MAX_XMP_BYTES {
+        return None;
+    }
+    let mut packet = vec![0u8; len];
+    if len <= 4 {
+        packet.copy_from_slice(&entry[8..8 + len]);
+    } else {
+        file.seek(SeekFrom::Start(u64::from(word([entry[8], entry[9], entry[10], entry[11]])))).ok()?;
+        file.read_exact(&mut packet).ok()?;
+    }
+    Some(packet)
 }
 
 #[cfg(test)]
@@ -579,5 +935,140 @@ mod tests {
         assert_eq!((back, r.crop), (p.clone(), Some(crop)));
         assert!(r.ignored.is_empty(), "{:?}", r.ignored);
         assert_eq!(load(&mut CameraRaw::default(), save(&p).as_bytes()).unwrap().crop, None);
+    }
+    /// A little or big-endian TIFF header and first IFD holding `packet` as tag 700, after another tag.
+    fn tiff_with(packet: &[u8], little: bool) -> Vec<u8> {
+        let half = |v: u16| if little { v.to_le_bytes().to_vec() } else { v.to_be_bytes().to_vec() };
+        let word = |v: u32| if little { v.to_le_bytes().to_vec() } else { v.to_be_bytes().to_vec() };
+        let mut out = if little { b"II*\0".to_vec() } else { b"MM\0*".to_vec() };
+        out.extend(word(8));
+        out.extend(half(2));
+        // Orientation (SHORT, 1), then the packet (BYTE) stored after the table.
+        out.extend(half(274));
+        out.extend(half(3));
+        out.extend(word(1));
+        out.extend(half(1));
+        out.extend(half(0));
+        out.extend(half(700));
+        out.extend(half(1));
+        out.extend(word(packet.len() as u32));
+        out.extend(word(8 + 2 + 2 * 12 + 4));
+        out.extend(word(0));
+        out.extend_from_slice(packet);
+        out
+    }
+
+    /// A DNG's own settings are found in its first IFD, either byte order, and develop like a sidecar's.
+    #[test]
+    fn a_dngs_own_settings_are_read_from_inside_it() {
+        let xmp = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+0.75"/></rdf:RDF></x:xmpmeta>"#;
+        for little in [true, false] {
+            let packet = tiff_xmp(&mut std::io::Cursor::new(tiff_with(xmp, little))).expect("the packet");
+            let mut params = CameraRaw::default();
+            load(&mut params, &packet).unwrap();
+            assert_eq!(params.exposure, 0.75, "little-endian {little}");
+        }
+        assert!(tiff_xmp(&mut std::io::Cursor::new(b"not a tiff".to_vec())).is_none());
+        let mut cut = tiff_with(xmp, true);
+        cut.truncate(cut.len() - 10);
+        assert!(tiff_xmp(&mut std::io::Cursor::new(cut)).is_none(), "a packet running past the file's end is no packet");
+    }
+
+    /// Black and white and its mix go to the file and come back.
+    #[test]
+    fn black_and_white_round_trips() {
+        let p = cr!(convert_to_grayscale: true, gray_mix: [10.0, -20.0, 30.0, 0.0, 0.0, 40.0, 0.0, -50.0]);
+        let mut back = CameraRaw::default();
+        load(&mut back, save(&p).as_bytes()).unwrap();
+        assert_eq!((back.convert_to_grayscale, back.gray_mix), (true, p.gray_mix));
+    }
+
+    /// Point Color's samples go to the file, in PhotoCraft's namespace beside the rating, and come back; a file with
+    /// a broken sample keeps the others, and one without samples leaves them as they were.
+    #[test]
+    fn point_colors_round_trip() {
+        let mut sample = PointColorSample::new([0.8, 0.3, 0.2]);
+        (sample.hue_shift, sample.lum_shift, sample.range) = (40.0, -25.0, 70.0);
+        let p = cr!(point_colors: vec![sample, PointColorSample::new([0.1, 0.5, 0.9])]);
+        let text = save_rated(&p, None, 3);
+        let mut back = CameraRaw::default();
+        load(&mut back, text.as_bytes()).unwrap();
+        assert_eq!(back.point_colors.len(), 2);
+        assert!(back.point_colors[0].rgb.iter().zip(sample.rgb).all(|(a, b)| (a - b).abs() < 1e-3));
+        assert_eq!((back.point_colors[0].hue_shift, back.point_colors[0].lum_shift, back.point_colors[0].range), (40.0, -25.0, 70.0));
+        assert_eq!(rating(text.as_bytes()), 3, "the rating is kept beside them");
+        let broken = text.replace(";0.1000", ";nope");
+        let mut kept = CameraRaw::default();
+        load(&mut kept, broken.as_bytes()).unwrap();
+        assert_eq!(kept.point_colors.len(), 1, "the broken sample is left out");
+        load(&mut kept, save(&CameraRaw::default()).as_bytes()).unwrap();
+        assert_eq!(kept.point_colors.len(), 1, "a file without samples leaves them");
+    }
+
+    /// The rating, the colour label and the snapshots go to the sidecar beside the settings and come back, a label
+    /// with characters XML gives meaning to included; the settings still load as before.
+    #[test]
+    fn what_a_sidecar_keeps_beside_the_settings_comes_back() {
+        let shown = cr!(exposure: 0.5, point_colors: vec![PointColorSample::new([0.8, 0.3, 0.2])]);
+        let keeps = Keeps {
+            rating: 2,
+            label: Some("Red & \"best\"".to_owned()),
+            snapshots: vec![("Before".to_owned(), CameraRaw::default()), ("Warm".to_owned(), cr!(temperature: 30.0))],
+        };
+        let text = save_kept(&shown, None, &keeps);
+        assert_eq!(kept(text.as_bytes()), keeps);
+        let mut back = CameraRaw::default();
+        load(&mut back, text.as_bytes()).unwrap();
+        assert_eq!((back.exposure, back.point_colors.len()), (0.5, 1), "the settings are the shown ones, not a snapshot's");
+        assert_eq!(kept(save(&shown).as_bytes()), Keeps::default(), "a settings file keeps none of them");
+    }
+
+    /// RAW Develop's crop, Straighten and turns go to the file in PhotoCraft's namespace and come back.
+    /// Optics' settings, the profile, Glow, Lens Blur and the masks come back from a sidecar; the lens profile found
+    /// for the raw doesn't go into it.
+    #[test]
+    fn the_develop_settings_round_trip() {
+        let mut p = CameraRaw::default();
+        p.lens.profile_on = true;
+        p.lens.distortion = 12.0;
+        p.lens.profile = Some(craft::imaging::raw::LensProfile::new("Test 24mm", None, Some([0.2, 0.0, 0.0, 0.0, 0.0])));
+        p.look.profile = craft::imaging::raw::LookProfile::Vivid;
+        p.glow.amount = 30.0;
+        p.lens_blur.amount = 40.0;
+        p.masks.push(craft::imaging::raw::LocalMask::new("Sky", craft::imaging::raw::MaskShape::Sky));
+        let text = save(&p);
+        assert!(!text.contains("Test 24mm"), "the profile isn't kept");
+        let mut back = CameraRaw::default();
+        load(&mut back, text.as_bytes()).unwrap();
+        assert_eq!((back.lens.profile_on, back.lens.distortion, back.look, back.glow, back.lens_blur), (true, 12.0, p.look, p.glow, p.lens_blur));
+        assert_eq!(back.masks, p.masks);
+        assert!(back.lens.profile.is_none());
+    }
+
+    #[test]
+    fn the_crop_straighten_and_turns_round_trip() {
+        let p = cr!(crop: [0.1, 0.2, 0.8, 0.9], straighten: -3.5, quarter_turns: 3);
+        let mut back = CameraRaw::default();
+        load(&mut back, save(&p).as_bytes()).unwrap();
+        assert!(back.crop.iter().zip(p.crop).all(|(a, b)| (a - b).abs() < 1e-4), "{:?}", back.crop);
+        assert_eq!((back.straighten, back.quarter_turns), (-3.5, 3));
+        assert!(!save(&CameraRaw::default()).contains("pcrd:"), "none at rest");
+    }
+
+    /// A rating goes to the file beside the settings and comes back, attribute or element; settings files load as
+    /// before.
+    #[test]
+    fn a_rating_round_trips_beside_the_settings() {
+        let p = cr!(exposure: 0.5);
+        for r in [-1, 3, 5] {
+            let text = save_rated(&p, None, r);
+            assert_eq!(rating(text.as_bytes()), r, "{text}");
+            let mut back = CameraRaw::default();
+            load(&mut back, text.as_bytes()).unwrap();
+            assert_eq!(back.exposure, 0.5);
+        }
+        assert_eq!(save_rated(&p, None, 0), save(&p), "unrated writes none");
+        assert_eq!(rating(b"<x:xmpmeta><rdf:Description><xmp:Rating>4</xmp:Rating></rdf:Description></x:xmpmeta>"), 4);
+        assert_eq!(rating(b"<x:xmpmeta xmp:Rating=\"9\"/>"), 5, "clamped");
     }
 }

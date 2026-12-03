@@ -1,41 +1,114 @@
 use super::open::RawOpen;
 use super::{CameraRaw, PhotocraftApp, Value, hosted_mut, json, settings};
+use photocraft_io::camera_raw_xmp::Keeps;
 
 /// The sidecar beside a raw file: `IMG_0001.xmp` for `IMG_0001.CR2`, as Camera Raw names it.
+/// A DNG's is named after the whole file name, `IMG_0001.dng.xmp`: Camera Raw and Lightroom keep
+/// a DNG's settings inside it and write no sidecar, and a raw beside it with the same name (the
+/// file the DNG was made from) keeps its own `IMG_0001.xmp`.
 pub fn sidecar_path(path: &str) -> String {
+    if is_dng(path) {
+        return format!("{path}.xmp");
+    }
+    stem_sidecar_path(path)
+}
+
+/// `IMG_0001.xmp` for `IMG_0001.CR2`.
+fn stem_sidecar_path(path: &str) -> String {
     match path.rsplit_once('.') {
         Some((stem, ext)) if !ext.contains(['/', '\\']) => format!("{stem}.xmp"),
         _ => format!("{path}.xmp"),
     }
 }
 
-/// A DNG carries its settings inside the file in Camera Raw; a sidecar is read for one too,
-/// but never written beside it.
 fn is_dng(path: &str) -> bool {
     path.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("dng"))
 }
 
-/// The settings of the sidecar beside `path`, when there is one that parses: the settings, what
-/// the loader skipped, and the sidecar's file name. A sidecar that doesn't parse is ignored (the
-/// raw still opens) and reported in the log.
+/// The settings a raw at `path` keeps, when there are some that parse: the settings, what the
+/// loader skipped, and where they came from. Its sidecar's; for a DNG without one, the settings
+/// Camera Raw or Lightroom saved inside the file. (`IMG_0001.xmp` beside `IMG_0001.dng` is the
+/// sidecar of the raw the DNG was made from, not the DNG's.) A sidecar that doesn't parse is
+/// ignored (the raw still opens) and reported in the log.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn read_sidecar(path: &str) -> Option<(CameraRaw, photocraft_io::camera_raw_xmp::LoadReport, String)> {
-    let sidecar = sidecar_path(path);
-    let Some(bytes) = read_bounded(&sidecar) else {
+    read_settings_file(&sidecar_path(path)).or_else(|| if is_dng(path) { inside_dng(path) } else { None })
+}
+
+/// The settings saved inside the DNG at `path` (its XMP packet), named by the DNG's file name.
+/// Most DNGs have none: no report then.
+#[cfg(not(target_arch = "wasm32"))]
+fn inside_dng(path: &str) -> Option<(CameraRaw, photocraft_io::camera_raw_xmp::LoadReport, String)> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let packet = photocraft_io::camera_raw_xmp::tiff_xmp(&mut file)?;
+    let mut params = CameraRaw::default();
+    let report = photocraft_io::camera_raw_xmp::load(&mut params, &packet).ok()?;
+    Some((params, report, crate::file_open::display_name(path)))
+}
+
+/// The settings of the settings file `sidecar`, when there is one that parses.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_settings_file(sidecar: &str) -> Option<(CameraRaw, photocraft_io::camera_raw_xmp::LoadReport, String)> {
+    let Some(bytes) = read_bounded(sidecar) else {
         // No sidecar at all is the usual case (most raws have none), not worth a warning.
-        if std::path::Path::new(&sidecar).exists() {
+        if std::path::Path::new(sidecar).exists() {
             log::warn!("{sidecar}: not a readable sidecar of at most {} bytes, ignored", photocraft_io::camera_raw_xmp::MAX_XMP_BYTES);
         }
         return None;
     };
     let mut params = CameraRaw::default();
     match photocraft_io::camera_raw_xmp::load(&mut params, &bytes) {
-        Ok(report) => Some((params, report, crate::file_open::display_name(&sidecar))),
+        Ok(report) => Some((params, report, crate::file_open::display_name(sidecar))),
         Err(e) => {
             log::warn!("{sidecar}: sidecar ignored: {e}");
             None
         }
     }
+}
+
+/// What the raw at `path` keeps beside its settings (rating, colour label, snapshots): its sidecar's, or for a DNG
+/// without one, what is saved inside it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn read_keeps(path: &str) -> Keeps {
+    if let Some(bytes) = read_bounded(&sidecar_path(path)) {
+        return photocraft_io::camera_raw_xmp::kept(&bytes);
+    }
+    if !is_dng(path) {
+        return Keeps::default();
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return Keeps::default() };
+    photocraft_io::camera_raw_xmp::tiff_xmp(&mut file).map_or_else(Keeps::default, |packet| photocraft_io::camera_raw_xmp::kept(&packet))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn read_keeps(_: &str) -> Keeps {
+    Keeps::default()
+}
+
+/// Changes what the sidecar of the raw at `path` keeps beside its settings (`change` gets what it keeps now), with the
+/// settings it keeps (or the defaults) and their crop, as [`store_sidecar`] would; never in another application's
+/// sidecar.
+pub(super) fn store_keeps(app: &mut PhotocraftApp, path: &str, change: impl FnOnce(&mut Keeps)) -> Stored {
+    if app.automation_input || app.session.authorize.is_some() {
+        return Stored::Skipped;
+    }
+    let sidecar = sidecar_path(path);
+    let name = crate::file_open::display_name(&sidecar);
+    if existing_sidecar_is_ours(&sidecar) == Some(false) {
+        let kept = crate::i18n::fmt(tl!("Kept {name}: written by another application"), &[("name", &name)]);
+        crate::notices::post(app, kept, Vec::new(), craft::theme::variant::Tone::Neutral, None);
+        return Stored::Skipped;
+    }
+    let (params, crop) = read_sidecar(path).map(|(params, report, _)| (params, report.crop)).unwrap_or_default();
+    let mut keeps = read_keeps(path);
+    change(&mut keeps);
+    let bytes = photocraft_io::camera_raw_xmp::save_kept(&params, crop, &keeps).into_bytes();
+    let Some(write) = app.services.write.as_mut() else { return Stored::Skipped };
+    if let Err(e) = write(&sidecar, &bytes) {
+        crate::notices::error(app, crate::i18n::fmt(tl!("Could not write {name}: {error}"), &[("name", &name), ("error", &e)]));
+        return Stored::Failed;
+    }
+    Stored::Written(name)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -46,7 +119,8 @@ pub(super) fn read_sidecar(_: &str) -> Option<(CameraRaw, photocraft_io::camera_
 /// Keep the develop settings beside the raw file (Camera Raw Defaults › Write xmp sidecars):
 /// written when the settings aren't the defaults or PhotoCraft's own sidecar is there, so a
 /// file reopens as it was developed. `loaded` are the settings the open started from: nothing
-/// is written when they didn't change. Not for DNGs, never over a sidecar another application
+/// is written when they didn't change. A DNG gets one too (never written into: the file stays as
+/// it was), named after its whole file name. Never over a sidecar another application
 /// wrote (Lightroom's and Bridge's hold crops, masks, ratings and keywords PhotoCraft can't keep),
 /// never for a control or MCP request (it has no authority to write beside the user's files), and
 /// never fatal: a folder that can't be written to is reported in a notice.
@@ -64,8 +138,8 @@ pub(super) enum Stored {
     Written(String),
     /// Nothing to keep: default settings and no sidecar of ours to update.
     Defaults,
-    /// This raw can't keep a sidecar here: an automation request, a DNG or a raw without a path,
-    /// another application's sidecar, or no file writer.
+    /// This raw can't keep a sidecar here: an automation request, a raw without a path, another
+    /// application's sidecar, or no file writer.
     Skipped,
     /// The write failed (already reported in a notice).
     Failed,
@@ -74,11 +148,22 @@ pub(super) enum Stored {
 /// Writes `params` to `raw`'s sidecar under [`write_sidecar`]'s rules, whatever the preference
 /// (Done asks for it).
 pub(super) fn store_sidecar(app: &mut PhotocraftApp, raw: &RawOpen, params: &CameraRaw) -> Stored {
+    store_sidecar_at(app, &raw.name, raw.path.as_deref(), raw.crop, params)
+}
+
+/// [`store_sidecar`] for the raw at `path` that hasn't been developed yet (settings synced to it
+/// before it landed): the crop its sidecar holds stays.
+pub(super) fn store_synced(app: &mut PhotocraftApp, path: &str, params: &CameraRaw) -> Stored {
+    let crop = read_sidecar(path).and_then(|(_, report, _)| report.crop);
+    store_sidecar_at(app, &crate::file_open::display_name(path), Some(path), crop, params)
+}
+
+fn store_sidecar_at(app: &mut PhotocraftApp, name: &str, path: Option<&str>, crop: Option<photocraft_io::camera_raw_xmp::Crop>, params: &CameraRaw) -> Stored {
     if app.automation_input || app.session.authorize.is_some() {
-        log::info!("{}: sidecar not written for an automation request", raw.name);
+        log::info!("{name}: sidecar not written for an automation request");
         return Stored::Skipped;
     }
-    let Some(path) = raw.path.as_deref().filter(|p| !is_dng(p)) else { return Stored::Skipped };
+    let Some(path) = path else { return Stored::Skipped };
     let sidecar = sidecar_path(path);
     let name = crate::file_open::display_name(&sidecar);
     match existing_sidecar_is_ours(&sidecar) {
@@ -90,8 +175,9 @@ pub(super) fn store_sidecar(app: &mut PhotocraftApp, raw: &RawOpen, params: &Cam
         None if params.is_identity() => return Stored::Defaults,
         _ => {}
     }
-    // The crop it opened with stays in the file, though the dialog has no control for it.
-    let bytes = photocraft_io::camera_raw_xmp::save_with_crop(params, raw.crop).into_bytes();
+    // The crop it opened with stays in the file, though the dialog has no control for it, and so do its rating, label
+    // and snapshots.
+    let bytes = photocraft_io::camera_raw_xmp::save_kept(params, crop, &read_keeps(path)).into_bytes();
     let Some(write) = app.services.write.as_mut() else { return Stored::Skipped };
     if let Err(e) = write(&sidecar, &bytes) {
         crate::notices::error(app, crate::i18n::fmt(tl!("Could not write {name}: {error}"), &[("name", &name), ("error", &e)]));

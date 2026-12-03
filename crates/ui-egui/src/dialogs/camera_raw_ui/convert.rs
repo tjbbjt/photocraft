@@ -2,8 +2,9 @@ use photocraft_engine::color_cmds::ColorExt;
 use std::sync::Arc;
 
 use craft::behavior::PixelSize;
-use craft::imaging::ui::raw_develop::{RawDevelopOpen, RawDevelopSource, RawDevelopWorkspace, RawFilmItem, RawTarget};
+use craft::imaging::ui::raw_develop::{RawDevelopOpen, RawDevelopSource, RawDevelopWorkspace, RawFilmItem, RawPreset, RawTarget};
 use craft::ui::dialog::HostedWorkspace;
+use craft::ui::runtime::env::Label;
 
 use super::open::{Coverage, RawOpen, Target};
 use super::{CameraRaw, LayerId, PROXY_SIDE, PcRawSource, PhotocraftApp, RawSession, Rect, SourceInit, hosted_mut, to_framework};
@@ -52,6 +53,41 @@ pub(super) fn apply_raw_conversions(app: &mut PhotocraftApp, index: usize, d: &p
             _ => ("layer.smartObjects.convertToSmartObject", json!({})),
         };
         app.session.execute(id, params).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The crop, Straighten and quarter turns of `p` on the opened raw, document `index`, in RAW Develop's order:
+/// Straighten turns the picture (the canvas grows to hold it, the frame staying centred), the crop keeps its part of
+/// the frame, then the quarter turns. Each is one engine command, so the history shows them.
+pub(super) fn apply_geometry(app: &mut PhotocraftApp, index: usize, p: &CameraRaw) -> Result<(), String> {
+    if p.geometry_neutral() {
+        return Ok(());
+    }
+    app.session.set_active(index);
+    let size = |app: &PhotocraftApp| app.session.active().map(|st| (f64::from(st.doc.size.width), f64::from(st.doc.size.height))).ok_or("no document");
+    let (w, h) = size(app)?;
+    if p.straighten != 0.0 {
+        let direction = if p.straighten > 0.0 { "cw" } else { "ccw" };
+        app.session.execute("image.rotation.arbitrary", json!({"angle": p.straighten.abs(), "direction": direction})).map_err(|e| e.to_string())?;
+    }
+    if p.crop != craft::imaging::raw::FULL_CROP || p.straighten != 0.0 {
+        let (rw, rh) = size(app)?;
+        let [l, t, r, b] = p.crop.map(f64::from);
+        let (x0, y0) = ((rw - w) / 2.0 + l * w, (rh - h) / 2.0 + t * h);
+        let (x1, y1) = ((rw - w) / 2.0 + r * w, (rh - h) / 2.0 + b * h);
+        let (x, y) = (x0.round().max(0.0), y0.round().max(0.0));
+        let (width, height) = ((x1.round().min(rw) - x).max(1.0), (y1.round().min(rh) - y).max(1.0));
+        app.session.execute("image.crop", json!({"x": x as i64, "y": y as i64, "width": width as i64, "height": height as i64})).map_err(|e| e.to_string())?;
+    }
+    let turn = match p.quarter_turns % 4 {
+        1 => Some("image.imageRotation.90cw"),
+        2 => Some("image.imageRotation.180"),
+        3 => Some("image.imageRotation.90ccw"),
+        _ => None,
+    };
+    if let Some(id) = turn {
+        app.session.execute(id, json!({})).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -170,6 +206,36 @@ pub(super) fn prefetch_document_proxy(app: &PhotocraftApp, index: usize) {
     }
 }
 
+/// Whether showing the raw of document `index` can take its proxy at once: it is made, or is made
+/// within `patience` (a small raw's, for a pick: [`PROXY_PATIENCE`]), or none is being made ahead
+/// (wasm, or the thread could not start: showing makes it). Starts making it when it isn't being
+/// made.
+pub(super) fn proxy_ready(app: &PhotocraftApp, index: usize, patience: std::time::Duration) -> bool {
+    let Some(st) = app.session.documents().get(index) else { return true };
+    let Some(surf) = st.doc.layers.iter().find_map(|l| l.surface()) else { return true };
+    let Ok((area, w, h)) = preview_area(st.doc.bounds(), surf) else { return true };
+    let key = (surf.generation(), area, proxy_block(w, h));
+    if proxies().ready.iter().any(|(k, _)| *k == key) {
+        return true;
+    }
+    prefetch_proxy(surf, area, w, h);
+    let deadline = std::time::Instant::now() + patience;
+    let mut cache = proxies();
+    loop {
+        if cache.ready.iter().any(|(k, _)| *k == key) || !cache.building.contains(&key) {
+            return true;
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        cache = PROXY_BUILT.wait_timeout(cache, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+    }
+}
+
+/// How long a pick waits for a proxy being made before the raw's camera preview stands in.
+pub(super) const PROXY_PATIENCE: std::time::Duration = std::time::Duration::from_millis(150);
+
 /// The proxy made ahead for `key`: waits for one being made (it is the same work, already under
 /// way), `None` when there is none.
 fn made_proxy(key: ProxyKey) -> Option<Vec<[f32; 4]>> {
@@ -224,27 +290,108 @@ pub(super) struct RawStart {
 /// The camera tone curve a raw was developed with: Shadows / Highlights act on the raw data in linear light before it, and
 /// the full-size preview retones the whole frame with it, as Open will.
 fn tone_curve(raw: &RawOpen) -> Option<Arc<Vec<[f32; 2]>>> {
-    raw.decoded.as_ref().map(|d| Arc::new(d.tone_curve().to_vec()))
+    raw.decoded.as_ref().map(|d| Arc::new(d.tone_curve().to_vec())).or_else(|| raw.path.as_deref().and_then(super::open::known_curve))
 }
 
 /// The filmstrip tiles of the open-time dialog (one per raw of the set, developed or not, and per
-/// other queued raw) and the one shown.
-fn film_items(app: &PhotocraftApp, raw: &RawOpen) -> (Vec<RawFilmItem>, usize) {
+/// other queued raw), the one shown, and the snapshots each tile's raw keeps.
+fn film_items(app: &PhotocraftApp, raw: &RawOpen) -> (Vec<RawFilmItem>, usize, Vec<Vec<RawPreset>>) {
     use super::coming::TileRef;
     let order = super::coming::tile_order(app);
-    let name = |r: &TileRef| match *r {
-        TileRef::Ready(s) => app.raw_shelf[s].raw.name.clone(),
-        TileRef::Coming(i) => app.raw_coming.tiles[i].name.clone(),
-    };
-    let mut items: Vec<RawFilmItem> = order.iter().map(|r| RawFilmItem::new(name(r))).collect();
+    let mut items = Vec::with_capacity(order.len() + 1);
+    let mut snapshots = Vec::with_capacity(order.len() + 1);
+    for tile in &order {
+        items.push(super::filmstrip::film_item(app, tile));
+        snapshots.push(super::filmstrip::tile_snapshots(app, tile));
+    }
     let current = match order.iter().position(|r| matches!(*r, TileRef::Ready(s) if app.raw_shelf[s].raw.document == raw.document)) {
         Some(i) => i,
         None => {
-            items.push(RawFilmItem::new(raw.name.clone()));
+            let keeps = raw.path.as_deref().map(super::sidecar::read_keeps).unwrap_or_default();
+            items.push(super::filmstrip::item_of(raw.name.clone(), &keeps));
+            snapshots.push(super::filmstrip::snapshots_of(&keeps));
             items.len() - 1
         }
     };
-    (items, current)
+    (items, current, snapshots)
+}
+
+/// How much of a raw file's start the shot's settings are read from: a TIFF-based raw (DNG, CR2, NEF, ARW and the
+/// like) keeps its first IFD and its EXIF there; settings past it are left out.
+const SHOT_HEAD: usize = 1 << 20;
+
+/// The footer's line for a raw being opened at `width` × `height`: the colour space, depth, size and resolution the
+/// Camera Raw Defaults open it in.
+pub(super) fn output_line(d: &photocraft_engine::prefs::RawDefaults, width: usize, height: usize) -> String {
+    use photocraft_engine::prefs::{RawColorSpace, RawDepth};
+    let space = match d.color_space {
+        RawColorSpace::Srgb => "sRGB",
+        RawColorSpace::AdobeRgb => tl!("Adobe RGB (1998) compatible"),
+        RawColorSpace::ProPhoto => tl!("ProPhoto compatible"),
+        RawColorSpace::DisplayP3 => tl!("Display P3"),
+    };
+    let bits = if d.bit_depth == RawDepth::Eight { "8" } else { "16" };
+    let megapixels = format!("{:.1}", (width * height) as f64 / 1_000_000.0);
+    crate::i18n::fmt(
+        tl!("{space}, {bits} bits, {width} × {height} ({megapixels} MP), {ppi} ppi"),
+        &[
+            ("space", space),
+            ("bits", bits),
+            ("width", &width.to_string()),
+            ("height", &height.to_string()),
+            ("megapixels", &megapixels),
+            ("ppi", &format!("{}", d.resolution.round())),
+        ],
+    )
+}
+
+/// The shot's settings of `raw` for under the histogram: ISO, focal length, aperture, shutter speed and lens, those
+/// its EXIF has. `None` for a raw whose EXIF isn't TIFF-structured at its start (CR3, RAF, RW2 …) or has none.
+pub(super) fn shot_info(raw: &RawOpen) -> Option<String> {
+    let info = camera_info(raw)?;
+    let mut parts = Vec::new();
+    if let Some(iso) = info.iso {
+        parts.push(crate::i18n::fmt(tl!("ISO {iso}"), &[("iso", &format!("{iso:.0}"))]));
+    }
+    if let Some(mm) = info.focal_length {
+        parts.push(crate::i18n::fmt(tl!("{mm} mm"), &[("mm", &format!("{mm:.0}"))]));
+    }
+    if let Some(f) = info.f_number {
+        parts.push(crate::i18n::fmt(tl!("f/{f}"), &[("f", &format!("{f:.1}"))]));
+    }
+    if let Some(t) = info.exposure_time.filter(|t| *t > 0.0) {
+        let shutter = if t < 1.0 { format!("1/{:.0}", 1.0 / t) } else { format!("{t:.1}") };
+        parts.push(crate::i18n::fmt(tl!("{t} s"), &[("t", &shutter)]));
+    }
+    if let Some(lens) = info.lens {
+        parts.push(lens);
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// What the EXIF of `raw` says of the camera, the lens and the shot; `None` for a raw whose EXIF isn't
+/// TIFF-structured at its start, or without a file to read.
+pub(super) fn camera_info(raw: &RawOpen) -> Option<photocraft_algo::exif::CameraInfo> {
+    let head = match (&raw.bytes, &raw.path) {
+        (Some(bytes), _) => bytes[..bytes.len().min(SHOT_HEAD)].to_vec(),
+        (None, Some(path)) => read_head(path)?,
+        (None, None) => return None,
+    };
+    Some(photocraft_algo::exif::read(&head))
+}
+
+/// The first [`SHOT_HEAD`] bytes of the file at `path`.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_head(path: &str) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut head = Vec::new();
+    std::fs::File::open(path).ok()?.take(SHOT_HEAD as u64).read_to_end(&mut head).ok()?;
+    Some(head)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn read_head(_: &str) -> Option<Vec<u8>> {
+    None
 }
 
 /// Opens RAW Develop as a filter (`target` is [`Target::NewFilter`] or [`Target::SmartFilter`]) on `surf`.
@@ -368,11 +515,16 @@ fn open_session(
         Target::OpenRaw => RawTarget::OpenRaw,
     };
     let dyn_source: Arc<dyn RawDevelopSource> = source.clone();
+    // What the raw opens as, for the footer: only a raw being opened has one.
+    let output = (target == Target::OpenRaw).then(|| output_line(&app.session.prefs().raw_defaults, w, h));
     if showing_another {
-        let (_, current) = film.unwrap_or_default();
+        let (_, current, _) = film.unwrap_or_default();
+        let shot = raw_open.as_ref().and_then(shot_info);
         if let Some(hosted) = hosted_mut(app) {
             hosted.set_source(dyn_source);
-            hosted.workspace_mut().show_item(current, settings, original.clone(), demosaic);
+            hosted.workspace_mut().show_item_of(current, PixelSize::new(w as u32, h as u32), settings, original.clone(), demosaic);
+            hosted.workspace_mut().set_shot_info(shot.map(Label::from));
+            hosted.workspace_mut().set_output_line(output.map(Label::from));
         }
     } else {
         let mut open = RawDevelopOpen::new(subject, PixelSize::new(w as u32, h as u32), raw_target, settings).original(original.clone()).navigation(navigation);
@@ -382,11 +534,20 @@ fn open_session(
         if let Some(demosaic) = demosaic {
             open = open.demosaic(demosaic);
         }
-        if let Some((items, current)) = film {
+        let mut kept_snapshots = Vec::new();
+        if let Some((items, current, snapshots)) = film {
             open = open.filmstrip(items, current);
+            kept_snapshots = snapshots;
         }
         // OK is held: a failed filter command keeps the workspace open with its settings.
-        app.framework.dialogs.open(HostedWorkspace::new(RawDevelopWorkspace::new(open), dyn_source).held_ok());
+        let mut workspace = RawDevelopWorkspace::new(open);
+        for (at, snapshots) in kept_snapshots.into_iter().enumerate() {
+            workspace.set_item_snapshots(at, snapshots);
+        }
+        workspace.set_presets(super::presets::listed(app));
+        workspace.set_shot_info(raw_open.as_ref().and_then(shot_info).map(Label::from));
+        workspace.set_output_line(output.map(Label::from));
+        app.framework.dialogs.open(HostedWorkspace::new(workspace, dyn_source).held_ok());
     }
     app.raw = Some(RawSession {
         layer,
@@ -400,6 +561,8 @@ fn open_session(
     if target == Target::OpenRaw {
         super::filmstrip::sync_pictures(app, ctx);
     }
+    // The shown raw's lens and white balance, for Optics and the presets.
+    super::lens::tell(app);
     Ok(())
 }
 

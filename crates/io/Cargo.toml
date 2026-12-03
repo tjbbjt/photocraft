@@ -29,7 +29,7 @@ photocraft-doc = { workspace = true }
 photocraft-compose = { workspace = true }
 photocraft-algo = { workspace = true }
 craft-psd = { workspace = true }
-craft = { workspace = true, features = ["imaging"] }
+craft = { workspace = true, features = ["imaging", "raw-denoise"] }
 photocraft-codecs = { workspace = true }
 photocraft-formats = { workspace = true }
 photocraft-raw = { workspace = true }
@@ -58,6 +58,8 @@ flate2 = { workspace = true }
 # craft-image-codecs already links; naming it adds no crate to the graph.
 png = "0.18"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# A denoise model the user installs runs on the processor, with threads of its own (not in the browser).
+craft = { workspace = true, features = ["raw-denoise-runtime"] }
 # The SVG fallback font search keeps each font file's character map (already in the tree through usvg).
 ttf-parser = { version = "0.25", default-features = false }
 # PDF import (pdf_import.rs): craft-pdf rasterizes pages in pure Rust; no shared library ships.

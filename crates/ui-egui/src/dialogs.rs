@@ -564,8 +564,29 @@ pub fn run(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     crate::filter_dialog::reconcile_match_color(app);
     filter_preview_ui::feed(app, ui.ctx());
     crate::prefs_ui::feed(app);
+    let started = web_time::Instant::now();
     app.framework.dialogs.run(ui);
+    let shown = started.elapsed();
     take_results(app, &ui.ctx().clone());
+    if app.raw.is_some() {
+        slow_raw_pass(shown, started.elapsed() - shown);
+    }
+}
+
+/// A RAW Develop pass slower than a frame at 20 frames a second goes to the log, at most once a second: how long the
+/// workspace took to show, and how long the app took with its answers (the filmstrip, the stand-in, the lens and
+/// denoise model state). The log's slow frames say only that the frame was slow.
+fn slow_raw_pass(shown: std::time::Duration, taken: std::time::Duration) {
+    static LAST: std::sync::Mutex<Option<web_time::Instant>> = std::sync::Mutex::new(None);
+    if (shown + taken).as_millis() < 50 {
+        return;
+    }
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if last.is_some_and(|at| at.elapsed().as_secs() < 1) {
+        return;
+    }
+    *last = Some(web_time::Instant::now());
+    log::info!("RAW Develop: a slow pass: the workspace showed in {} ms, its answers took {} ms", shown.as_millis(), taken.as_millis());
 }
 
 /// Answers dialog `id` with OK, as its default button would, and runs what OK does. A held OK is answered at once by the

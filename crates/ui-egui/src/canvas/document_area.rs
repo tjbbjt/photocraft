@@ -150,6 +150,15 @@ fn documents(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     // band of a tab's height at the top of the area, where the strip would be.
     let area = ui.max_rect();
     app.dock_drop_rect = Some(Rect::from_min_size(area.min, egui::vec2(area.width(), DOCK_BAND.min(area.height()))));
+    if app.raw.as_ref().is_some_and(|raw| raw.raw_open.is_some()) {
+        // RAW Develop covers the window while raws are opened in it, and each raw it shows becomes
+        // the active document: compositing that document here, unseen, took seconds a switch for
+        // a large raw. The canvas comes back when RAW Develop closes.
+        ui.centered_and_justified(|ui| {
+            Text::new(tl!("RAW Develop is open")).show(ui);
+        });
+        return;
+    }
     retain_gpu_documents(app);
     publish_shown(app);
     crate::cas_transform::tick(app, ui.ctx());
