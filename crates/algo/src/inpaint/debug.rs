@@ -9,6 +9,35 @@
 
 use super::Px;
 use std::io::Write as _;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// A stage of a sky fill that a probe can leave out ([`leave_out_sky_stages`]), to see which one a flaw comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SkyStage {
+    /// The sky's light as a smooth surface: copies shifted to the light where they land ([`super::sky_model`]).
+    ToneModel = 1,
+    /// Clouds the hole's edge cuts go on into it, and no new cloud where the edge is sky ([`super::sky`]).
+    CutClouds = 2,
+    /// Whole clouds stamped into wide stretches of filled sky ([`super::clouds`]).
+    WholeClouds = 4,
+    /// The filled sky takes the picture's tone where it meets it ([`super::sky_edges`]).
+    EdgeTone = 8,
+}
+
+/// The stages left out, as [`SkyStage`] bits.
+static LEFT_OUT: AtomicU8 = AtomicU8::new(0);
+
+/// Leaves `stages` out of every sky fill from now on (none: every stage runs, as always). For a probe that fills the
+/// same picture several ways to find which stage a flaw comes from; the app never calls it.
+pub fn leave_out_sky_stages(stages: &[SkyStage]) {
+    LEFT_OUT.store(stages.iter().fold(0, |bits, stage| bits | *stage as u8), Ordering::Relaxed);
+}
+
+/// Whether `stage` is left out.
+pub(super) fn left_out(stage: SkyStage) -> bool {
+    LEFT_OUT.load(Ordering::Relaxed) & stage as u8 != 0
+}
 
 /// The widest the picture is written, px.
 const SIDE: usize = 2400;

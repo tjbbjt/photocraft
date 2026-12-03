@@ -591,7 +591,7 @@ impl Solver<'_> {
     /// Whole clouds into wide stretches of filled sky ([`super::clouds`]), for a fill with a
     /// horizon; kept clear of the picture by as much as the fill is brought to it.
     pub(super) fn stamp_clouds(&mut self, seed: u64) {
-        let Some(depth) = self.depth.as_ref().filter(|d| d.has_horizon()) else { return };
+        let Some(depth) = self.depth.as_ref().filter(|d| d.has_horizon() && !super::debug::left_out(super::SkyStage::WholeClouds)) else { return };
         let edge = super::edge_fade(self.r.max(1) as usize);
         let (w, h, ch) = (self.w, self.h, self.ch);
         let stamps = super::clouds::stamp(&mut self.img[..], self.px, (w, h, ch), |x| depth.horizon_at(x), edge, seed);

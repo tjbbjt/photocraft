@@ -1,0 +1,155 @@
+//! A probe for the sky fill, run by hand (`pc-check.sh caf`), never by the test suite: it fills one picture with
+//! Content-Aware Fill several ways and writes each result, and a sheet of them side by side, so a flaw can be traced
+//! to the stage it comes from by which ways show it and which don't.
+//!
+//! - `PC_CAF_IMAGE`: the picture (any format PhotoCraft opens).
+//! - `PC_CAF_MASK`: a picture of the same size, white where the fill goes.
+//! - `PC_CAF_OUT`: the folder the results go in: `caf-1.png` … and `caf-sheet.png`, the results in order from the
+//!   left, each with as many white squares at its top as its number.
+//! - `PC_CAF_PARAMS` (optional): JSON merged into every fill's parameters (`{"method": "classic"}`).
+//!
+//! Without the three paths it does nothing.
+
+use super::*;
+use photocraft_algo::inpaint::{SkyStage, leave_out_sky_stages};
+
+/// The ways the picture is filled: a name, the parameters over the base ones, and the sky stages left out.
+fn ways() -> Vec<(&'static str, Value, Vec<SkyStage>)> {
+    let all = vec![SkyStage::ToneModel, SkyStage::CutClouds, SkyStage::WholeClouds, SkyStage::EdgeTone];
+    vec![
+        ("every stage", json!({}), vec![]),
+        ("no edge tone", json!({}), vec![SkyStage::EdgeTone]),
+        ("no tone model", json!({}), vec![SkyStage::ToneModel]),
+        ("no cut clouds", json!({}), vec![SkyStage::CutClouds]),
+        ("no whole clouds", json!({}), vec![SkyStage::WholeClouds]),
+        ("no sky stages", json!({}), all),
+        ("classic", json!({"method": "classic"}), vec![]),
+        ("every stage, another seed", json!({"seed": 2}), vec![]),
+    ]
+}
+
+/// The picture at `path` as RGBA, with its size.
+fn read(path: &str) -> (Vec<[f32; 4]>, i32, i32) {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let doc = photocraft_io::import(path, &bytes).unwrap_or_else(|e| panic!("{path}: {e}")).document;
+    let rect = doc.bounds();
+    let mut px = vec![[0.0; 4]; (rect.width() * rect.height()) as usize];
+    let surf = doc.layers.iter().find_map(Layer::surface).unwrap_or_else(|| panic!("{path}: no pixel layer"));
+    surf.read_rgba_into(rect, &mut px);
+    (px, rect.width(), rect.height())
+}
+
+/// `px` (`w` × `h`) shrunk to `th` rows, with `n` white squares along its top.
+fn shrunk(px: &[[f32; 4]], (w, h): (i32, i32), th: i32, n: usize) -> (Vec<[f32; 4]>, i32) {
+    let f = (h as f32 / th as f32).max(1.0);
+    let tw = ((w as f32 / f).round() as i32).max(1);
+    let mut out = vec![[0.0; 4]; (tw * th) as usize];
+    for y in 0..th {
+        for x in 0..tw {
+            let (x0, y0) = ((x as f32 * f) as i32, (y as f32 * f) as i32);
+            let (x1, y1) = ((((x + 1) as f32 * f) as i32).clamp(x0 + 1, w), (((y + 1) as f32 * f) as i32).clamp(y0 + 1, h));
+            let mut sum = [0.0f32; 4];
+            for sy in y0..y1.min(h) {
+                for sx in x0..x1.min(w) {
+                    let p = px[(sy * w + sx) as usize];
+                    for (total, v) in sum.iter_mut().zip(p) {
+                        *total += v;
+                    }
+                }
+            }
+            let count = ((y1.min(h) - y0) * (x1.min(w) - x0)).max(1) as f32;
+            out[(y * tw + x) as usize] = [sum[0] / count, sum[1] / count, sum[2] / count, 1.0];
+        }
+    }
+    let side = (th / 40).max(6);
+    for k in 0..n as i32 {
+        for y in side..2 * side {
+            for x in side + k * 2 * side..2 * side + k * 2 * side {
+                if x < tw {
+                    out[(y * tw + x) as usize] = [1.0, 1.0, 1.0, 1.0];
+                }
+            }
+        }
+    }
+    (out, tw)
+}
+
+/// A one-layer document of `px` (`w` × `h`) written as a PNG to `path`.
+fn write(px: &[[f32; 4]], (w, h): (i32, i32), path: &std::path::Path) {
+    let mut s = crate::session();
+    s.execute("file.new", json!({"width": w, "height": h, "depth": 8, "background": "white"})).unwrap();
+    s.edit("probe", |doc, active| {
+        let surf = doc.layer_mut(active.ok_or(EngineError::NoDocument)?).and_then(Layer::surface_mut).ok_or(EngineError::NoDocument)?;
+        let format = surf.format();
+        let mut data = vec![0.0; px.len() * format.channels()];
+        for (p, out) in px.iter().zip(data.chunks_exact_mut(format.channels())) {
+            from_rgba_into(&format, *p, out);
+        }
+        surf.write_region(Rect::new(0, 0, w, h), &data);
+        Ok(())
+    })
+    .unwrap();
+    let bytes = photocraft_io::export(&s.active().unwrap().doc, "png", &photocraft_io::ExportOptions::default()).unwrap().bytes;
+    std::fs::write(path, bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+}
+
+#[test]
+#[ignore = "a probe run by hand: pc-check.sh caf"]
+fn caf_probe() {
+    let (Ok(image), Ok(mask), Ok(out)) = (std::env::var("PC_CAF_IMAGE"), std::env::var("PC_CAF_MASK"), std::env::var("PC_CAF_OUT")) else {
+        return;
+    };
+    let out = std::path::PathBuf::from(out);
+    let extra: Value =
+        std::env::var("PC_CAF_PARAMS").ok().filter(|p| !p.trim().is_empty()).map_or(json!({}), |p| serde_json::from_str(&p).expect("PC_CAF_PARAMS is JSON"));
+    let bytes = std::fs::read(&image).unwrap_or_else(|e| panic!("{image}: {e}"));
+    let doc = photocraft_io::import(&image, &bytes).unwrap_or_else(|e| panic!("{image}: {e}")).document;
+    let (white, mw, mh) = read(&mask);
+    assert_eq!((mw, mh), (doc.bounds().width(), doc.bounds().height()), "the mask is the picture's size");
+    let mut selection = Surface::new(PixelFormat::GRAY8);
+    let fill: Vec<f32> = white.iter().map(|p| if p[0] + p[1] + p[2] > 1.5 { 1.0 } else { 0.0 }).collect();
+    selection.write_region(Rect::new(0, 0, mw, mh), &fill);
+    let mut sheet: Vec<(Vec<[f32; 4]>, i32)> = Vec::new();
+    let rows = mh.min(1400);
+    for (n, (name, over, left_out)) in ways().into_iter().enumerate() {
+        let mut params = json!({"method": "classicDepth"});
+        for source in [&over, &extra] {
+            if let (Value::Object(base), Value::Object(more)) = (&mut params, source) {
+                base.extend(more.clone());
+            }
+        }
+        leave_out_sky_stages(&left_out);
+        let mut s = crate::session();
+        s.add_document(doc.clone(), None);
+        let picked = selection.clone();
+        s.edit("probe mask", |d, _| {
+            d.selection = Some(picked);
+            Ok(())
+        })
+        .unwrap();
+        let started = std::time::Instant::now();
+        let result = s.execute("edit.contentAwareFill", params.clone());
+        leave_out_sky_stages(&[]);
+        eprintln!("caf probe {}: {name} {params} in {:.1} s: {result:?}", n + 1, started.elapsed().as_secs_f32());
+        let st = s.active().unwrap();
+        let rect = st.doc.bounds();
+        let mut px = vec![[0.0; 4]; (rect.width() * rect.height()) as usize];
+        st.doc.layers.iter().find_map(Layer::surface).unwrap().read_rgba_into(rect, &mut px);
+        write(&px, (rect.width(), rect.height()), &out.join(format!("caf-{}.png", n + 1)));
+        sheet.push(shrunk(&px, (rect.width(), rect.height()), rows, n + 1));
+    }
+    let gap = 8;
+    let total: i32 = sheet.iter().map(|(_, w)| w + gap).sum::<i32>() - gap;
+    let mut all = vec![[0.15, 0.15, 0.15, 1.0]; (total * rows) as usize];
+    let mut x0 = 0;
+    for (px, w) in &sheet {
+        for y in 0..rows {
+            let row = (y * w) as usize;
+            let at = (y * total + x0) as usize;
+            all[at..at + *w as usize].copy_from_slice(&px[row..row + *w as usize]);
+        }
+        x0 += w + gap;
+    }
+    write(&all, (total, rows), &out.join("caf-sheet.png"));
+    eprintln!("caf probe: {} ways written to {}", sheet.len(), out.display());
+}

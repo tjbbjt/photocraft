@@ -65,6 +65,8 @@ mod solver;
 mod sources;
 mod synthesis;
 
+pub use debug::{SkyStage, leave_out_sky_stages};
+
 /// The sky rule ([`sky::SkyRule`]) lays out where cloud and sky go at the coarse levels, up to
 /// this many pixels across; the finer levels only refine that layout, free to copy what matches
 /// best. Held at every level, a full-size panorama ran out of cloud to copy where a cloud is
@@ -525,11 +527,11 @@ fn complete_cow<'a>(
                 };
                 let mut d = Depth::new(&valid, lw, lh, reach, p.patch_radius as i32, SAME_DEPTH_PER_ROW, &horizon);
                 // Above the horizon: cut clouds go on, no new cloud where the edge is sky.
-                if !horizon.is_empty() && lw <= SKY_RULE_MAX_W {
+                if !horizon.is_empty() && lw <= SKY_RULE_MAX_W && !debug::left_out(SkyStage::CutClouds) {
                     d.sky = sky::SkyRule::new(&limg, &lpx, lw, lh, ch, |x| d.horizon_at(x), p.patch_radius);
                 }
                 // And the sky's light: sky may come from wherever it has the same, and takes this place's.
-                if !horizon.is_empty() {
+                if !horizon.is_empty() && !debug::left_out(SkyStage::ToneModel) {
                     d.sky_model = sky_model::SkyModel::fit(&limg, &lpx, lw, lh, ch, |x| d.horizon_at(x));
                 }
                 d
@@ -638,7 +640,7 @@ fn complete_cow<'a>(
             let mut v = c.img;
             put_back(&mut v);
             // With the picture's own edge back: the filled sky takes its tone.
-            if let Some(top) = &sky_top {
+            if let Some(top) = sky_top.as_ref().filter(|_| !debug::left_out(SkyStage::EdgeTone)) {
                 let (_, band, _) = relight_params(r, w, h);
                 let changed = sky_edges::finish(&mut v, px, (w, h, ch), top, (band / 16).max(r));
                 eprintln!("content-aware fill sky: {changed} px met to the picture's edge at {w}x{h}");
