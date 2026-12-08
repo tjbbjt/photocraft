@@ -725,6 +725,27 @@ pub fn try_cancel(app: &mut PhotocraftApp, id: JobId) -> Result<(), CancelRefuse
     r
 }
 
+/// A job that failed says so; a failed print no longer closes the app after saving ([`on_event`]).
+fn job_failed(app: &mut PhotocraftApp, command: &str, label: &str, err: &str) {
+    if matches!(command, "file.print" | "file.printOneCopy") {
+        app.jobs.close_after_saves = false;
+    }
+    app.sync_views();
+    notices::error(app, format!("{label}: {err}"));
+}
+
+/// A background save's end ([`on_event`]): save `i` of the running saves is finished.
+fn finish_save_job(app: &mut PhotocraftApp, ctx: &egui::Context, i: usize, e: JobEvent) {
+    // A cancelled save's worker may still be running: keep it counted until it returns.
+    let save = if app.jobs.saves[i].state.finished() {
+        app.jobs.saves.remove(i)
+    } else {
+        app.jobs.saves[i].ended = true;
+        app.jobs.saves[i].clone()
+    };
+    finish_save(app, ctx, save, &e.label, e.outcome);
+}
+
 /// A background open's end: its tab goes, the document lands or its failure is said, and a raw's
 /// open is over ([`on_event`]).
 fn finish_open_job(app: &mut PhotocraftApp, e: JobEvent) {
@@ -805,14 +826,7 @@ fn on_event(app: &mut PhotocraftApp, ctx: &egui::Context, e: JobEvent) {
     if e.command == SAVE_JOB
         && let Some(i) = app.jobs.saves.iter().position(|s| s.job == e.id)
     {
-        // A cancelled save's worker may still be running: keep it counted until it returns.
-        let save = if app.jobs.saves[i].state.finished() {
-            app.jobs.saves.remove(i)
-        } else {
-            app.jobs.saves[i].ended = true;
-            app.jobs.saves[i].clone()
-        };
-        finish_save(app, ctx, save, &e.label, e.outcome);
+        finish_save_job(app, ctx, i, e);
         return;
     }
     if e.command == OPEN_JOB || app.jobs.opens.iter().any(|o| o.job == e.id) {
@@ -854,13 +868,7 @@ fn on_event(app: &mut PhotocraftApp, ctx: &egui::Context, e: JobEvent) {
             app.ui.status = e.label;
             app.ui.status_error = false;
         }
-        JobOutcome::Failed(err) => {
-            if matches!(e.command.as_str(), "file.print" | "file.printOneCopy") {
-                app.jobs.close_after_saves = false;
-            }
-            app.sync_views();
-            notices::error(app, format!("{}: {err}", e.label));
-        }
+        JobOutcome::Failed(err) => job_failed(app, &e.command, &e.label, &err),
         JobOutcome::Cancelled => {
             app.ui.status = crate::i18n::fmt(tl!("Canceled {label}"), &[("label", &e.label)]);
             app.ui.status_error = false;
