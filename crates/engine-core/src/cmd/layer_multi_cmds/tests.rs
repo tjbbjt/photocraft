@@ -599,7 +599,8 @@ fn merges_run_as_background_jobs() {
     let c = rect_layer(&mut s, Rect::new(10, 10, 12, 12));
     select_all(&mut s, &[a, c]);
     let merged = LayerId(start(&mut s, "layer.mergeLayers", json!({}))["layer"].as_u64().unwrap());
-    assert!(doc(&s).layer(a).is_none() && doc(&s).layer(c).is_none() && doc(&s).layer(b).is_some());
+    assert!(doc(&s).layer(a).is_none() && doc(&s).layer(b).is_some());
+    assert_eq!(merged, c, "a plain merge keeps the top layer's id, as main's inline merge does (#17802)");
     assert_eq!(bounds(&s, merged), Rect::new(0, 0, 12, 12));
     assert_eq!(sel(&s), [merged]);
     // A group.
