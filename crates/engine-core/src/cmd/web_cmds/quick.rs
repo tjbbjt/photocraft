@@ -95,7 +95,7 @@ pub(super) fn quick_export(s: &mut Session, p: &Value) -> Result<Value> {
         false,
         move |ctx| {
             ctx.progress(0.0, "Quick Export");
-            export_quick(&doc, &path, &fmt, &prefs, cmd, working.as_deref())
+            export_quick(&doc, &path, &fmt, &prefs, cmd, working.as_ref())
         },
         |s, out| {
             crate::automate_cmds::fire_event(s, "export");
@@ -106,7 +106,7 @@ pub(super) fn quick_export(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The working RGB profile an untagged RGB document's WebP embeds, read from the session before an
 /// export runs on a worker: the regular WebP writer embeds ICC by default and must not guess sRGB.
-fn working_rgb(s: &Session, doc: &photocraft_doc::Document) -> Result<Option<Vec<u8>>> {
+fn working_rgb(s: &Session, doc: &photocraft_doc::Document) -> Result<Option<std::sync::Arc<Vec<u8>>>> {
     if doc.mode != photocraft_doc::ColorMode::Rgb || doc.icc_profile.is_some() {
         return Ok(None);
     }
@@ -115,7 +115,14 @@ fn working_rgb(s: &Session, doc: &photocraft_doc::Document) -> Result<Option<Vec
 
 /// One Quick Export file: `doc` written to `path` as `fmt` with Export Preferences `prefs`.
 /// `working_rgb`: the RGB working profile an untagged RGB WebP embeds ([`working_rgb`]).
-fn export_quick(doc: &photocraft_doc::Document, path: &str, fmt: &str, prefs: &crate::prefs::Export, cmd: &str, working_rgb: Option<&[u8]>) -> Result<Value> {
+fn export_quick(
+    doc: &photocraft_doc::Document,
+    path: &str,
+    fmt: &str,
+    prefs: &crate::prefs::Export,
+    cmd: &str,
+    working_rgb: Option<&std::sync::Arc<Vec<u8>>>,
+) -> Result<Value> {
     if fmt == "exr" {
         // EXR keeps floating-point scene values. The ordinary exporter converts to linear
         // light; the web/sRGB pipeline would instead clamp HDR and negative values.
@@ -158,7 +165,7 @@ fn export_quick(doc: &photocraft_doc::Document, path: &str, fmt: &str, prefs: &c
             let (mut wdoc, _, _) = web_document(doc, &json!({}), &st)?;
             if !st.convert_to_srgb && doc.icc_profile.is_none() && doc.mode == photocraft_doc::ColorMode::Rgb {
                 // The regular WebP writer embeds ICC by default; do not let it guess sRGB.
-                wdoc.icc_profile = working_rgb.map(<[u8]>::to_vec);
+                wdoc.icc_profile = working_rgb.cloned();
             }
             // The regular exporter embeds the document's XMP and EXIF as they are: give it only
             // what the metadata choice keeps, as the Save for Web formats get.
@@ -266,7 +273,7 @@ fn quick_export_artboards(s: &mut Session, p: &Value) -> Result<Value> {
             for (i, (board, path)) in boards.iter().zip(&paths).enumerate() {
                 ctx.check()?;
                 ctx.progress(i as f32 / n as f32, &format!("Artboard {} of {n}", i + 1));
-                files.push(export_quick(board, path, &fmt, &prefs, cmd, working.as_deref())?);
+                files.push(export_quick(board, path, &fmt, &prefs, cmd, working.as_ref())?);
             }
             Ok(json!({"files": files, "format": fmt}))
         },
