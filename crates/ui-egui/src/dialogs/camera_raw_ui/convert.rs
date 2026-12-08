@@ -339,7 +339,7 @@ pub(super) fn output_line(d: &photocraft_engine::prefs::RawDefaults, width: usiz
             ("width", &width.to_string()),
             ("height", &height.to_string()),
             ("megapixels", &megapixels),
-            ("ppi", &format!("{}", d.resolution.round())),
+            ("ppi", &d.resolution.to_string()),
         ],
     )
 }

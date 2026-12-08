@@ -86,7 +86,8 @@ pub fn queue_open_dialog(
     let mut held = super::filmstrip::HeldRaw::new(app, raw);
     // Settings synced to its tile while it was being developed are its settings now.
     if let Some(synced) = path.and_then(|p| super::coming::synced_to(app, p)) {
-        held.kept = Some((synced, super::filmstrip::started_from(&held.raw)));
+        let original = super::filmstrip::started_from(app, &held.raw);
+        held.kept = Some((synced, original));
     }
     // Its thumbnail as developed, for the next time this file is opened.
     if let (Some(img), Some(path)) = (&held.thumb, &held.raw.path) {
