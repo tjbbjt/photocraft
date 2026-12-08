@@ -725,6 +725,39 @@ pub fn try_cancel(app: &mut PhotocraftApp, id: JobId) -> Result<(), CancelRefuse
     r
 }
 
+/// A background open's end: its tab goes, the document lands or its failure is said, and a raw's
+/// open is over ([`on_event`]).
+fn finish_open_job(app: &mut PhotocraftApp, e: JobEvent) {
+    // Every end of the job frees its kept bytes, even when the tab is already gone (a cancelled
+    // open prompt clears the tabs).
+    let kept = app.jobs.open_bytes.remove(&e.id);
+    let Some(i) = app.jobs.opens.iter().position(|o| o.job == e.id) else {
+        return;
+    };
+    let tab = app.jobs.opens.remove(i);
+    let source = tab.path.as_deref().or(tab.error_source.as_deref()).unwrap_or(&tab.name);
+    match e.outcome {
+        JobOutcome::Done(v) => {
+            if let Err(err) = finish_open_tab_with(app, &tab, &v, kept) {
+                app.open_failed(source, &err);
+            }
+        }
+        JobOutcome::Failed(err) => {
+            // A template's worker name is Untitled-N, while its alert names the read source.
+            let reason = if tab.name != crate::file_open::display_name(source) { err.strip_prefix(&format!("{}: ", tab.name)).unwrap_or(&err) } else { &err };
+            app.open_failed(source, reason);
+        }
+        JobOutcome::Cancelled => {
+            app.ui.status = crate::i18n::fmt(tl!("Canceled opening {name}"), &[("name", &tab.name)]);
+            app.ui.status_error = false;
+        }
+    }
+    if let Some(p) = &tab.path {
+        crate::camera_raw_ui::open_ended(app, p);
+    }
+    end_batch(app);
+}
+
 /// Handles one finished job: optional completion beep, waiting control replies, and the
 /// command-specific open, save, transform and recovery paths.
 fn on_event(app: &mut PhotocraftApp, ctx: &egui::Context, e: JobEvent) {
@@ -783,35 +816,7 @@ fn on_event(app: &mut PhotocraftApp, ctx: &egui::Context, e: JobEvent) {
         return;
     }
     if e.command == OPEN_JOB || app.jobs.opens.iter().any(|o| o.job == e.id) {
-        // Every end of the job frees its kept bytes, even when the tab is already gone (a cancelled
-        // open prompt clears the tabs).
-        let kept = app.jobs.open_bytes.remove(&e.id);
-        let Some(i) = app.jobs.opens.iter().position(|o| o.job == e.id) else {
-            return;
-        };
-        let tab = app.jobs.opens.remove(i);
-        let source = tab.path.as_deref().or(tab.error_source.as_deref()).unwrap_or(&tab.name);
-        match e.outcome {
-            JobOutcome::Done(v) => {
-                if let Err(err) = finish_open_tab_with(app, &tab, &v, kept) {
-                    app.open_failed(source, &err);
-                }
-            }
-            JobOutcome::Failed(err) => {
-                // A template's worker name is Untitled-N, while its alert names the read source.
-                let reason =
-                    if tab.name != crate::file_open::display_name(source) { err.strip_prefix(&format!("{}: ", tab.name)).unwrap_or(&err) } else { &err };
-                app.open_failed(source, reason);
-            }
-            JobOutcome::Cancelled => {
-                app.ui.status = crate::i18n::fmt(tl!("Canceled opening {name}"), &[("name", &tab.name)]);
-                app.ui.status_error = false;
-            }
-        }
-        if let Some(p) = &tab.path {
-            crate::camera_raw_ui::open_ended(app, p);
-        }
-        end_batch(app);
+        finish_open_job(app, e);
         return;
     }
     // A removal that wrote its fill to a new layer above a Smart Object explains that layer when the
