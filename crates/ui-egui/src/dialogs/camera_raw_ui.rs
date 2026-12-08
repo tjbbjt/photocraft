@@ -96,6 +96,9 @@ pub(crate) struct Developed {
     pub(crate) scope: crate::dialogs::camera_raw_scope_ui::ScopeData,
 }
 
+/// What one develop of the proxy is of: the source revision, the settings, the demosaic and the view.
+type ProxyKey = (u64, CameraRaw, Option<FrameworkDemosaic>, Option<craft::imaging::ui::raw_develop::RawView>);
+
 /// Counts the develop jobs that are queued or running; a job that is dropped unrun counts down too.
 struct Running(Arc<AtomicUsize>);
 
@@ -272,6 +275,10 @@ pub(crate) struct PcRawSource {
     running: Arc<AtomicUsize>,
     /// Develops started so far: the order of the results.
     issued: AtomicU64,
+    /// What the proxy's last develop to land was of: the source revision, the settings, the demosaic and the view. A
+    /// request that differs from it only in the part of the picture shown or the zoom (a pan) starts no develop: the
+    /// whole proxy developed again for every pan step, and each landing read the whole view again.
+    landed: Arc<Mutex<Option<ProxyKey>>>,
     /// Tests can hold one real job after its cancellation check, before the revision guard.
     #[cfg(test)]
     before_preview_publish: Mutex<Option<BeforePreviewPublish>>,
@@ -348,6 +355,7 @@ impl PcRawSource {
             developed: Arc::default(),
             running: Arc::default(),
             issued: AtomicU64::new(0),
+            landed: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             before_preview_publish: Mutex::new(None),
             block: block as u32,
@@ -449,6 +457,17 @@ impl RawDevelopSource for PcRawSource {
                 detail.request(&self.ctx, request.revision, &request.settings, &self.inputs, request.visible, request.zoom);
             }
         }
+        // A pan or a zoom: the proxy already shows these settings, and the tiles and the refinement above follow the
+        // view. Done at once, with the last develop's time.
+        let key: ProxyKey = (request.revision, request.settings.clone(), request.demosaic, request.view);
+        if self.landed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() == Some(&key)
+            && let Some(done) = self.developed()
+        {
+            let timing = Duration::from_secs_f64(done.render_ms.max(0.0) / 1000.0);
+            let label = if done.backend == "gpu" { "GPU" } else { "CPU" };
+            return Job::new(move |_progress, _cancel| Ok(PreviewDone::new(timing).backend(label)));
+        }
+        let landed = self.landed.clone();
         // The request's revision only counts source changes; the develops of one source are told apart by this order, so
         // an older job that finishes after a newer one does not replace its result.
         let order = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
@@ -503,6 +522,7 @@ impl RawDevelopSource for PcRawSource {
             if slot.as_ref().is_none_or(|current| current.revision <= result.revision) {
                 picture.replace(frame.image, block);
                 *slot = Some(Arc::new(result));
+                *landed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(key);
             }
             Ok(PreviewDone::new(timing).backend(label))
         })

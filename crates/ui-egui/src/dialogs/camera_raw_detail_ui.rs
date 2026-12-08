@@ -318,6 +318,12 @@ impl DetailPreview {
             if shown || running || failed {
                 return;
             }
+            // The view moved or zoomed over the same settings: the tiles follow it, kept as they are made, so a place
+            // shown once shows again at once. A refinement chasing each pan step replaced the last one before it
+            // landed, held the tiles back meanwhile, and each one that landed read the whole view again.
+            if self.result.is_some() || self.pending.is_some() {
+                return;
+            }
         } else {
             // Other settings: the shown refinement is of the old ones.
             self.settings = Some((revision, params.clone()));
