@@ -1492,8 +1492,11 @@ fn artboards_to_pdf(s: &mut Session, p: &Value) -> Result<Value> {
         None if path.is_empty() => return Err(bad(cmd, "choose a destination folder (`dir`), or supply a full `path`")),
         None => folder_of(&path),
     };
-    // A mistyped folder (or a file in its place) fails before any board is flattened.
-    check_folder(&dir)?;
+    // A mistyped folder (or a file in its place) fails before any board is flattened. A full path
+    // (checked by `pdf_destination`) takes precedence over the folder, which then goes unused.
+    if per_artboard || path.is_empty() {
+        check_folder(&dir)?;
+    }
     let prefix = match p.get("prefix").and_then(Value::as_str) {
         Some(prefix) => prefix.to_string(),
         None if path.is_empty() => stem(&doc.name),
