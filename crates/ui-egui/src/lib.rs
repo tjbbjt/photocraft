@@ -831,6 +831,7 @@ mod paths_scroll_tests;
 mod pencil_pressure_toggles_tests;
 #[cfg(test)]
 mod quick_export_artboards_tests;
+#[cfg(test)]
 mod smart_objects_edit_contents_hint_tests;
 #[cfg(test)]
 mod smudge_alt_finger_tests;
