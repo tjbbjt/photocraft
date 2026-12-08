@@ -26,14 +26,15 @@ fn harness() -> H {
     h
 }
 
-/// Opens the dialog from its menu entry with File set to `path`.
-fn open(h: &mut H, path: &str) -> DialogId {
+/// Opens the dialog from its menu entry with Destination set to `dir` and the prefix `boards`.
+fn open(h: &mut H, dir: &str) -> DialogId {
     let ctx = h.ctx.clone();
     let reply = crate::menus::invoke(h.state_mut(), &ctx, COMMAND, json!({})).unwrap();
     let want = reply["dialog"].as_str().unwrap().to_owned();
     let dialog = h.state().framework.dialogs.open_dialogs().into_iter().map(|d| d.id).find(|d| d.value().to_string() == want).unwrap();
     h.run_steps(4);
-    h.state_mut().framework.dialogs.set_json_field(&ctx, dialog, "path", json!(path)).unwrap();
+    h.state_mut().framework.dialogs.set_json_field(&ctx, dialog, "dir", json!(dir)).unwrap();
+    h.state_mut().framework.dialogs.set_json_field(&ctx, dialog, "prefix", json!("boards")).unwrap();
     h.run_steps(4);
     dialog
 }
@@ -56,9 +57,9 @@ fn alert_message(h: &H) -> Option<String> {
 #[test]
 fn a_missing_destination_keeps_the_dialog_open() {
     let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("nodir").join("boards.pdf").to_string_lossy().into_owned();
+    let missing = root.path().join("nodir").to_string_lossy().into_owned();
     let mut h = harness();
-    let d = open(&mut h, &path);
+    let d = open(&mut h, &missing);
     confirm(&mut h, d);
     assert!(is_open(&h, d), "the dialog stays open");
     assert_eq!(alert_message(&h), None, "nothing was exported");
@@ -68,9 +69,10 @@ fn a_missing_destination_keeps_the_dialog_open() {
 #[test]
 fn a_finished_export_says_it_was_successful_with_the_path() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("boards.pdf").to_string_lossy().into_owned();
+    let folder = dir.path().to_string_lossy().into_owned();
+    let path = format!("{folder}/boards.pdf");
     let mut h = harness();
-    let d = open(&mut h, &path);
+    let d = open(&mut h, &folder);
     confirm(&mut h, d);
     assert!(!is_open(&h, d), "the dialog closes");
     assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF"));
