@@ -137,7 +137,7 @@ impl Compositor {
         self.check_fx(doc, &plan)?;
         let plan_ms = timing::cpu_ms(planning);
         timing::take_wait();
-        self.pattern_mode = doc.pixel_format().mode;
+        self.pattern_space = photocraft_compose::pattern::PatternSpace::of(doc);
         self.pattern_doc = doc.id;
         let mut stats = Stats { passes: plan.passes.len(), slots: plan.slots, plan_ms, ..Default::default() };
         if region.is_empty() {
