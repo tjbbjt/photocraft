@@ -464,12 +464,12 @@ fn split_csv(line: &str, delim: u8) -> Vec<String> {
     out
 }
 
-/// Apply each data set in turn and export the flattened document, restoring the original after.
-/// `{dir, format?("png"), dataSets?[names]}` → `{files:[…],count}`. From the desktop app
-/// ([`Session::start`]) the files are made and written on a worker, with progress ("Exporting Data
-/// Set 2 of 40: Spring") and Cancel between data sets (#13768); the files written before a cancel
-/// stay, and none is left half written (each is written whole, then moved into place). Each one is
-/// a flattened export of the whole document, seconds each on a large one, and the window froze
+/// Apply each data set to a copy of the document and export it, as a layered PSD by default.
+/// Returns the files and encoder warnings, with optional skip/stop results for missing images. From
+/// the desktop app ([`Session::start`]) the files are made and written on a worker, with progress
+/// ("Exporting Data Set 2 of 40: Spring") and Cancel between data sets (#13768); the files written
+/// before a cancel stay, and none is left half written (each is written whole, then moved into
+/// place). Each one is a whole-document export, seconds each on a large one, and the window froze
 /// for all of them.
 fn export_as_files(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = p.get("dir").and_then(Value::as_str).ok_or_else(|| bad("file.export.dataSetsAsFiles", "need `dir`"))?.to_string();
@@ -487,7 +487,7 @@ fn export_as_files(s: &mut Session, p: &Value) -> Result<Value> {
             // The directory appears only once the batch has been planned, as it always did, so a
             // batch rejected for colliding names still leaves no directory behind.
             let mut made_dir = false;
-            let names = export.run(
+            let report = export.run(
                 |i, name| {
                     ctx.check()?;
                     ctx.progress(i as f32 / n.max(1) as f32, &format!("Exporting Data Set {} of {n}: {name}", i + 1));
@@ -501,21 +501,84 @@ fn export_as_files(s: &mut Session, p: &Value) -> Result<Value> {
                     crate::file_cmds::write_file(&format!("{dir}/{name}"), bytes)
                 },
             )?;
-            let files: Vec<String> = names.iter().map(|name| format!("{dir}/{name}")).collect();
-            let count = files.len();
-            Ok(json!({"files": files, "count": count}))
+            let files: Vec<String> = report.files.iter().map(|name| format!("{dir}/{name}")).collect();
+            Ok(report.json(files))
         },
         |_, v| Ok(v),
     )
 }
 
+/// What a data-set export with a `missingImage` mode does when a set's Pixel Replacement image
+/// does not exist (#13767).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MissingImage {
+    /// The export ends with the missing-file error; the files written before it stay (the default).
+    Error,
+    /// The set is left out, listed in `skipped`, and the export goes on.
+    Skip,
+    /// The export ends without an error at that set; the result names it in `stopped`.
+    Stop,
+}
+
+/// The data set a `missingImage: "stop"` export stopped at: its name, its 0-based position in the
+/// batch (the `start` that resumes after it is `index + 1`), how many sets come after it and the
+/// missing-file error it would have ended with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoppedDataSet {
+    pub name: String,
+    pub index: usize,
+    pub remaining: usize,
+    pub error: String,
+}
+
+/// What a data-set export did: the filenames written, in order, the sets left out for a missing
+/// replacement image (`missingImage: "skip"`) and the set a `"stop"` export stopped at.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DataSetsExportReport {
+    pub files: Vec<String>,
+    pub skipped: Vec<String>,
+    pub warnings: Vec<String>,
+    pub stopped: Option<StoppedDataSet>,
+}
+
+impl DataSetsExportReport {
+    /// The command's result, with `files` as the caller names them (joined to its folder).
+    pub fn json(&self, files: Vec<String>) -> Value {
+        let count = files.len();
+        let mut out = json!({"files": files, "count": count, "warnings": self.warnings});
+        // Listed only when a set was left out, so an export without a missing image reads as before.
+        if !self.skipped.is_empty() {
+            out["skipped"] = json!(self.skipped);
+        }
+        if let Some(stop) = &self.stopped {
+            out["stopped"] = json!({"name": stop.name, "index": stop.index, "remaining": stop.remaining, "error": stop.error});
+        }
+        out
+    }
+}
+
 /// The bodies of `file.export.dataSetsAsFiles`, streamed to `write` as a single-component
-/// filename plus its bytes: one flattened file per data set. The whole batch is planned first,
+/// filename plus its bytes: one layered PSD per data set by default (`extension` only changes the
+/// case of `.psd`), or one file in another `format`. The whole batch is planned first,
 /// so colliding names are rejected before any file is written, and automation writes exactly
 /// these bytes beneath its write root (#3216) — the two paths cannot drift. Returns the
 /// filenames written, in order.
 pub fn export_data_sets_with(s: &Session, p: &Value, write: impl FnMut(&str, &[u8]) -> Result<()>) -> Result<Vec<String>> {
-    DataSetExport::plan(s, p)?.run(|_, _| Ok(()), write)
+    export_data_sets_report_with(s, p, write).map(|report| report.files)
+}
+
+/// [`export_data_sets_with`] that also says which sets a missing replacement image left out or
+/// stopped at (`missingImage`, #13767). `start` resumes a batch at that 0-based position: the
+/// sets before it are not written, and `{index}` keeps counting from the first set.
+pub fn export_data_sets_report_with(s: &Session, p: &Value, write: impl FnMut(&str, &[u8]) -> Result<()>) -> Result<DataSetsExportReport> {
+    let st = s.active().ok_or(EngineError::NoDocument)?;
+    let export = DataSetExport::plan(s, p)?;
+    // Callers outside `Session::execute` (headless workspace exports) carry the session's gate
+    // and the document's path into `encode` and `apply_to_doc`: a PSD embeds no file a linked
+    // smart object names, and stored relative paths resolve as they do through the command.
+    let _authorization = crate::jobs::render_authorization_scope(s.authorize);
+    let _document = crate::doc_path::scope(st.path.as_deref().map(std::path::Path::new));
+    export.run(|_, _| Ok(()), write)
 }
 
 /// A planned `file.export.dataSetsAsFiles`: the data sets to export from a snapshot of the
@@ -527,13 +590,29 @@ struct DataSetExport {
     sets: Vec<DataSet>,
     names: Vec<String>,
     format: String,
-    /// An untrusted session's PSD export embeds no file a linked smart object names.
-    read_linked_files: bool,
+    save: crate::file_cmds::SaveOpts,
+    missing: MissingImage,
+    /// The 0-based position the batch resumes at (`start`).
+    start: usize,
 }
 
 impl DataSetExport {
     fn plan(s: &Session, p: &Value) -> Result<Self> {
-        let format = p.get("format").and_then(Value::as_str).unwrap_or("png").to_string();
+        let missing = match p.get("missingImage") {
+            None | Some(Value::Null) => MissingImage::Error,
+            Some(v) => match v.as_str() {
+                Some("error") => MissingImage::Error,
+                Some("skip") => MissingImage::Skip,
+                Some("stop") => MissingImage::Stop,
+                _ => return Err(bad("file.export.dataSetsAsFiles", "`missingImage` must be \"error\", \"skip\" or \"stop\"")),
+            },
+        };
+        let start = match p.get("start") {
+            None | Some(Value::Null) => 0,
+            Some(v) => {
+                v.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| bad("file.export.dataSetsAsFiles", "`start` must be a whole number from 0"))?
+            }
+        };
         let st = s.active().ok_or(EngineError::NoDocument)?;
         let original = st.doc.clone();
         let vars = original.variables.clone();
@@ -543,10 +622,48 @@ impl DataSetExport {
         if sets.is_empty() {
             return Err(bad("file.export.dataSetsAsFiles", "no data sets to export"));
         }
+        if start >= sets.len() {
+            return Err(bad("file.export.dataSetsAsFiles", format!("`start` {start} is past the last of {} data sets", sets.len())));
+        }
         // Judge every image path before anything is written, as Apply Data Set does.
         for set in &sets {
             authorize_pixel_paths(s, set)?;
         }
+        // The dialog writes only PSD (#13754); the command's `format` keeps every other format for
+        // agents and scripts. Omitted or null means a layered PSD. Checked after the image paths so a
+        // refused path keeps its error. A value that is not a string is an error, never silently
+        // ignored. The format becomes each file's extension, so it is a bare name (`png`, `.jpg`), as
+        // in Export Layers to Files: a separator or `..` in it would place files outside `dir`.
+        let format: String = match p.get("format") {
+            None | Some(Value::Null) => "psd".into(),
+            Some(Value::String(f)) => crate::file_cmds::bare_format(f)
+                .ok_or_else(|| bad("file.export.dataSetsAsFiles", format!("`format` is a format name such as `psd` or `png`, not `{f}`")))?,
+            Some(other) => return Err(bad("file.export.dataSetsAsFiles", format!("`format` is a format name, not {other}"))),
+        };
+        let is_psd = format == "psd";
+        // A PSD's extension is `.psd` (default) or `.PSD`: only the case changes (#13754). Another
+        // format names its files after the format; `extension` is PSD-only.
+        let extension = match p.get("extension") {
+            None | Some(Value::Null) => format.as_str(),
+            Some(other) if !is_psd => {
+                return Err(bad("file.export.dataSetsAsFiles", format!("`extension` applies to PSD only, not to format `{format}` (got {other})")));
+            }
+            Some(Value::String(e)) if matches!(e.as_str(), ".psd" | "psd") => "psd",
+            Some(Value::String(e)) if matches!(e.as_str(), ".PSD" | "PSD") => "PSD",
+            Some(other) => return Err(bad("file.export.dataSetsAsFiles", format!("`extension` is `.psd` or `.PSD`, not {other}"))),
+        };
+        // Every format is written through the shared save path as Save As writes it: the document's
+        // own encoding (a JPEG at its quality, a WebP lossy or lossless as it was opened), with the
+        // File Handling preferences that apply to PSD/PSB (image previews, Maximize Compatibility)
+        // and .pcraft (full-size composite). Ask When Saving has no dialog here, so it saves them,
+        // as Save As does. The command takes no other save params.
+        let file_handling = &s.prefs().file_handling;
+        let save = crate::file_cmds::SaveOpts {
+            image_previews: file_handling.image_previews != crate::prefs::Ask::Never,
+            psd_maximize_compatibility: file_handling.maximize_psd_compatibility != crate::prefs::Ask::Never,
+            pcraft_full_composite: file_handling.pcraft_full_composite,
+            ..Default::default()
+        };
         // Filename template: `{name}` (sanitised data-set name), `{index}` (1-based). Default `{name}`.
         let template = p.get("naming").and_then(Value::as_str).unwrap_or("{name}");
         // A document name is not a path: a separator in it, or a stem of `.` / `..` before a `/` in
@@ -568,7 +685,7 @@ impl DataSetExport {
             let stem = template.replace("{name}", &safe).replace("{index}", &format!("{:03}", n + 1)).replace("{document}", &doc_stem);
             // Each folder the template makes is checked too: `{document}/{name}` of `nul.psd` would
             // otherwise write into the `nul` device.
-            let name: String = format!("{stem}.{format}")
+            let name: String = format!("{stem}.{extension}")
                 .split_inclusive(['/', '\\'])
                 .map(|part| {
                     let sep = ["/", "\\"].into_iter().find(|s| part.ends_with(s)).unwrap_or("");
@@ -586,29 +703,49 @@ impl DataSetExport {
             }
             names.push(name);
         }
-        Ok(Self { original, vars, sets, names, format, read_linked_files: s.authorize.is_none() })
+        Ok(Self { original, vars, sets, names, format, save, missing, start })
     }
 
-    /// How many files the export writes.
+    /// How many files the export writes at most (the sets from `start` on).
     fn len(&self) -> usize {
-        self.sets.len()
+        self.sets.len() - self.start
     }
 
-    /// Exports each data set in turn: `before_each` gets its index and name first (a job checks
-    /// for a cancel and reports progress there), then `write` its file name and bytes.
-    fn run(&self, mut before_each: impl FnMut(usize, &str) -> Result<()>, mut write: impl FnMut(&str, &[u8]) -> Result<()>) -> Result<Vec<String>> {
-        let mut written = Vec::new();
-        for (i, (set, name)) in self.sets.iter().zip(&self.names).enumerate() {
-            before_each(i, &set.name)?;
+    /// Exports each data set from `start` in turn: `before_each` gets its place in the export and
+    /// its name first (a job checks for a cancel and reports progress there), then `write` its file
+    /// name and bytes.
+    fn run(&self, mut before_each: impl FnMut(usize, &str) -> Result<()>, mut write: impl FnMut(&str, &[u8]) -> Result<()>) -> Result<DataSetsExportReport> {
+        let prefix = format!("{}: ", self.format);
+        let mut report = DataSetsExportReport::default();
+        for (n, (set, name)) in self.sets.iter().zip(&self.names).enumerate().skip(self.start) {
+            before_each(n - self.start, &set.name)?;
             let mut doc = (*self.original).clone();
-            apply_to_doc(&mut doc, &self.vars, set)?;
-            let opts = photocraft_io::ExportOptions { read_linked_files: self.read_linked_files, ..Default::default() };
-            let bytes =
-                photocraft_io::export(&doc, &self.format, &opts).map(|r| r.bytes).map_err(|e| EngineError::Other(format!("export `{}`: {e}", set.name)))?;
+            match apply_to_doc(&mut doc, &self.vars, set) {
+                Ok(()) => {}
+                // Only a replacement file that does not exist: one that can't be read or decoded is
+                // still an error in every mode.
+                Err(EngineError::Other(m)) if self.missing != MissingImage::Error && m.starts_with(DATA_SET_FILE_MISSING) => {
+                    if self.missing == MissingImage::Skip {
+                        report.skipped.push(set.name.clone());
+                        continue;
+                    }
+                    report.stopped = Some(StoppedDataSet { name: set.name.clone(), index: n, remaining: self.sets.len() - n - 1, error: m });
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+            // The shared encoder: linked-file resolution against the document, the encoder's
+            // warnings and the allocation checkpoint apply as in Save As. `encode` names its format
+            // (`psd: …`); the data set's name replaces it. Other errors (memory) keep their kind.
+            let (bytes, warnings) = crate::file_cmds::encode(&doc, &self.format, self.save).map_err(|e| match e {
+                EngineError::Other(m) => EngineError::Other(format!("export `{}`: {}", set.name, m.strip_prefix(prefix.as_str()).unwrap_or(&m))),
+                other => other,
+            })?;
             write(name, &bytes)?;
-            written.push(name.clone());
+            report.files.push(name.clone());
+            report.warnings.extend(warnings.into_iter().map(|w| format!("{}: {w}", set.name)));
         }
-        Ok(written)
+        Ok(report)
     }
 }
 
@@ -673,7 +810,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "file.export.dataSetsAsFiles",
             "Data Sets as Files…",
             &["File", "Export"],
-            "{dir, format?:png, dataSets?[names], naming?:\"{name}|{index}|{document}\"} → {files,count}: apply each data set and export the flattened document; colliding filenames are rejected before writing (include {index} to disambiguate)",
+            "{dir, format?:psd|png|jpg|tif|webp|psb|… (a bare format name), extension?:\".psd\"|\".PSD\" (PSD only), dataSets?[names], missingImage?:error|skip|stop, start?:n, naming?:\"{name}|{index}|{document}\"} → {files,count,warnings,skipped?,stopped?:{name,index,remaining,error}}: apply each data set and write it as a layered PSD (default) or in another `format`, as Save As writes that format; colliding filenames are rejected before writing (include {index} to disambiguate). Missing replacements error by default, or can be skipped or stop the batch; start resumes from its 0-based index without renumbering files",
             has_data_sets,
             |s, p| export_as_files(s, p)
         ),
