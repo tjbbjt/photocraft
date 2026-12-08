@@ -1,12 +1,36 @@
 use super::{
-    Document, EngineError, Layer, LayerId, PixelFormat, Rect, Result, Session, Surface, Value, bad, bool_or, from_rgba_into, int, json, pixel_layer,
-    pixel_layer_id, str_or, to_rgba, writable_surface,
+    Document, EngineError, Layer, LayerId, PixelFormat, Rect, Result, Session, Surface, Value, any_pixel_layer_id, bad, bool_or, from_rgba_into, int, json,
+    pixel_layer, pixel_layer_id, str_or, to_rgba, writable_surface,
 };
 
 // ------------------------------------------------------------------ Content-Aware Fill
 
+/// Why Content-Aware Fill is refused on a locked layer: a layer locked on its own (Lock All or lock
+/// pixels) takes no output at all, Current Layer, New Layer and Duplicate Layer alike (#20831), and
+/// a locked group's layer takes no Current Layer or Duplicate Layer fill either.
+pub const CAF_LOCKED_OUTPUT: &str = "the layer is locked, so Content-Aware Fill cannot fill it";
+/// The refusal of Output To New Layer when the layer's group is locked: the new layer would land inside it.
+pub const CAF_LOCKED_GROUP: &str = "the layer's group is locked, so Content-Aware Fill cannot add a layer to it";
+
+/// Delete and Fill Selection: a selection on an unlocked pixel layer, which it fills in place.
 pub(super) fn can_caf(s: &Session) -> std::result::Result<(), String> {
     pixel_layer(s)?;
+    has_fill_area(s)
+}
+
+/// Content-Aware Fill (#20560): a selection on a pixel layer that is not locked on its own, which
+/// takes no output at all (#20831). A group's lock leaves the row live: the run refuses its
+/// outputs, keeping the new layer out of the group.
+pub(super) fn can_caf_workspace(s: &Session) -> std::result::Result<(), String> {
+    let d = s.active().ok_or("no document open")?;
+    let id = any_pixel_layer_id(s, d.active_layer.ok_or("no active layer")?)?;
+    if d.doc.layer(id).is_some_and(|l| l.locks.all || l.locks.pixels) {
+        return Err(CAF_LOCKED_OUTPUT.into());
+    }
+    has_fill_area(s)
+}
+
+fn has_fill_area(s: &Session) -> std::result::Result<(), String> {
     let d = s.active().ok_or("no document open")?;
     if d.doc.selection.as_ref().is_none_or(|m| m.content_bounds().is_empty()) {
         return Err("make a selection around what to remove".into());
@@ -47,7 +71,7 @@ pub(super) fn content_aware_fill(s: &mut Session, p: &Value) -> Result<Value> {
 /// context menu. Content-Aware Fill into the layer, no dialog, sampling as Edit › Fill does (the
 /// whole window, measured on Photoshop 25.4) with the default colour adaptation.
 pub(super) fn delete_and_fill(s: &mut Session, _: &Value) -> Result<Value> {
-    content_aware_fill_as(s, &json!({"sampling": "rectangular"}), "edit.deleteAndFillSelection", "Delete and Fill Selection")
+    content_aware_fill_as(s, &json!({"sampling": "rectangular"}), "edit.deleteAndFillSelection", "Delete and fill Selection")
 }
 
 /// Everything one Content-Aware Fill needs, worked out from the document and the command's
@@ -525,15 +549,37 @@ pub fn content_aware_plan_with(doc: &Document, id: LayerId, p: &Value, cmd: &str
 fn content_aware_fill_as(s: &mut Session, p: &Value, cmd: &'static str, label: &'static str) -> Result<Value> {
     // The workspace names the layer it opened on: after an Apply to a new layer that one is
     // active, but the fill still samples the original.
+    // Content-Aware Fill samples the layer and checks its locks against the chosen output below
+    // (#20560, #20831); Delete and Fill Selection always fills in place.
+    let source = if cmd == "edit.contentAwareFill" { any_pixel_layer_id } else { pixel_layer_id };
     let id = match crate::commands::explicit_layer(s, p)? {
-        Some(layer) => pixel_layer_id(s, layer),
-        None => pixel_layer(s),
+        Some(layer) => source(s, layer),
+        None => match s.active() {
+            None => Err("no document open".into()),
+            Some(d) => d.active_layer.ok_or_else(|| "no active layer".to_string()).and_then(|layer| source(s, layer)),
+        },
     }
     .map_err(EngineError::Other)?;
     let st = s.active().ok_or(EngineError::NoDocument)?;
     let doc = st.doc.clone();
     // Check the params before the job starts.
-    caf_params(&doc, id, p, cmd)?;
+    let CafParams { output, .. } = caf_params(&doc, id, p, cmd)?;
+    let locks = doc.effective_locks(id);
+    // A layer locked on its own refuses every output, Output To New Layer too (#20831): only a
+    // group's lock leaves the new layer to the group check below.
+    let own = doc.layer(id).is_some_and(|l| l.locks.all || l.locks.pixels);
+    if own || (output != "new" && (locks.all || locks.pixels)) {
+        return Err(EngineError::Other(CAF_LOCKED_OUTPUT.into()));
+    }
+    // The new layer goes in the source's group, which a lock there keeps closed, as other insertions do.
+    let parent = doc.path_of(id).map(|mut path| {
+        path.pop();
+        path
+    });
+    let group = doc.locks_at(&parent.unwrap_or_default());
+    if output == "new" && (group.all || group.pixels) {
+        return Err(EngineError::Other(CAF_LOCKED_GROUP.into()));
+    }
     let p = p.clone();
     // A background job when started with `Session::start` (#210): working out the fill area and
     // the sampling area, reading the pixels and the PatchMatch fill run on a worker against the
@@ -549,8 +595,33 @@ fn content_aware_fill_as(s: &mut Session, p: &Value, cmd: &'static str, label: &
             let method = str_or(&p, "method", "classic").to_string();
             let mut memory = Memory::start();
             let cancel = || ctx.cancelled();
-            let plan = content_aware_plan_with(&doc, id, &p, cmd, &photocraft_raster::Interrupt::cancel_only(&cancel))?;
+            let mut plan = content_aware_plan_with(&doc, id, &p, cmd, &photocraft_raster::Interrupt::cancel_only(&cancel))?;
             memory.note("window read");
+            let deselect = cmd == "edit.deleteAndFillSelection";
+            if deselect && plan.fmt.alpha {
+                // Empty space on this layer is not surrounding content to copy into the hole.
+                // Keep partial alpha as a usable sample, and leave the CAF workspace unchanged.
+                let alpha = plan.fmt.mode.color_channels();
+                let n = plan.fmt.channels().max(1);
+                let CafPlan { source, img, .. } = &mut plan;
+                source.par_iter_mut().zip(img.par_chunks(n)).for_each(|(allowed, pixel)| {
+                    *allowed &= pixel.get(alpha).is_some_and(|a| *a != 0.0);
+                });
+            }
+            // Colour adaptation also adjusts alpha. When every usable sample has the same
+            // coverage, copying those samples must retain that coverage (opaque or partial).
+            // Mixed-alpha sources keep the existing synthesis behavior.
+            let source_alpha = if deselect && plan.fmt.alpha {
+                let alpha = plan.fmt.mode.color_channels();
+                let mut samples = plan
+                    .source
+                    .iter()
+                    .zip(plan.img.chunks(plan.fmt.channels().max(1)))
+                    .filter_map(|(allowed, pixel)| allowed.then(|| pixel.get(alpha).copied()).flatten());
+                samples.next().filter(|first| first.is_finite() && samples.all(|sample| sample == *first))
+            } else {
+                None
+            };
             // A fill model works first, on the window shrunk to its working size.
             let model_share = if plan.model.is_some() && plan.source.iter().any(|s| *s) { 0.7 } else { 0.05 };
             let guide = ctx.stage(0.0, model_share, label, |ctl| model_guide(&plan, ctl))?;
@@ -589,6 +660,13 @@ fn content_aware_fill_as(s: &mut Session, p: &Value, cmd: &'static str, label: &
             let mut filled =
                 ctx.stage(model_share, 1.0, label, |ctl| caf_fill(w, h, &fmt, img, &hole, &source, &opts, with, ctl)).map_err(|_| EngineError::Cancelled)?;
             memory.note("filled");
+            if let Some(alpha) = source_alpha {
+                filled.par_chunks_mut(n.max(1)).zip(hole.par_iter()).for_each(|(pixel, selected)| {
+                    if *selected && let Some(value) = pixel.get_mut(fmt.mode.color_channels()) {
+                        *value = alpha;
+                    }
+                });
+            }
             // Sampled from all layers: outside the fill area the window keeps the layer's pixels.
             if let Some(own) = layer_px {
                 filled.par_chunks_mut(n.max(1)).zip(own.par_chunks(n.max(1))).zip(hole.par_iter()).for_each(|((f, o), h)| {
@@ -599,7 +677,7 @@ fn content_aware_fill_as(s: &mut Session, p: &Value, cmd: &'static str, label: &
             }
             let ms = started.elapsed().as_millis() as u64;
             memory.note("copied back");
-            Ok(Some((layer, rect, fmt, output, FilledWindow { filled, selected, original, bounds: (bx0, by0, bx1, by1), ms, method, memory })))
+            Ok(Some((layer, rect, fmt, output, FilledWindow { filled, selected, original, bounds: (bx0, by0, bx1, by1), ms, method, memory, deselect })))
         },
         move |s, done| match done {
             Some((layer, rect, fmt, output, done)) => apply_content_aware_fill(s, label, layer, &output, fmt, rect, done),
@@ -768,6 +846,8 @@ struct FilledWindow {
     /// The fill's `method`, for the log.
     method: String,
     memory: Memory,
+    /// Delete and Fill Selection: the selection goes with the fill, in the same step.
+    deselect: bool,
 }
 
 /// The process's memory at each stage of a fill, for the log: a whole-image fill grew the
@@ -835,7 +915,7 @@ fn mask_bounds(w: usize, h: usize, m: &[bool]) -> (usize, usize, usize, usize) {
 fn apply_content_aware_fill(s: &mut Session, label: &str, id: LayerId, output: &str, fmt: PixelFormat, window: Rect, done: FilledWindow) -> Result<Value> {
     let n = fmt.channels();
     let (w, h) = (window.width() as usize, window.height() as usize);
-    let FilledWindow { mut filled, selected, original, bounds: (bx0, by0, bx1, by1), ms, method, mut memory } = done;
+    let FilledWindow { mut filled, selected, original, bounds: (bx0, by0, bx1, by1), ms, method, mut memory, deselect } = done;
     let n_hole = selected.len();
     let layer = s.edit(label, |doc, active| {
         let target = match output {
@@ -869,15 +949,20 @@ fn apply_content_aware_fill(s: &mut Session, label: &str, id: LayerId, output: &
             }
             _ => id,
         };
+        let keep_alpha = deselect && fmt.alpha && doc.effective_locks(target).transparency;
         let surf = writable_surface(doc, target)?;
         // The fill blended in by the coverage (elsewhere it is the original).
         for (k, &(i, c)) in selected.iter().enumerate() {
             for ch in 0..n {
                 let (j, o) = (i * n + ch, k * n + ch);
-                filled[j] = original[o] + (filled[j] - original[o]) * c;
+                filled[j] = if keep_alpha && ch == fmt.mode.color_channels() { original[o] } else { original[o] + (filled[j] - original[o]) * c };
             }
         }
         surf.write_region(window, &filled);
+        if deselect {
+            // Pixels and selection belong to the same History transaction, including undo.
+            doc.selection = None;
+        }
         Ok(target)
     })?;
     memory.note("written");
@@ -891,3 +976,7 @@ fn apply_content_aware_fill(s: &mut Session, label: &str, id: LayerId, output: &
         "memory": memory.json(),
     }))
 }
+
+#[cfg(test)]
+#[path = "delete_and_fill_result_tests.rs"]
+mod delete_and_fill_result_tests;
