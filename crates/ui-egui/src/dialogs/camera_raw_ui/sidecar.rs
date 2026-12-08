@@ -89,7 +89,7 @@ pub(super) fn read_keeps(_: &str) -> Keeps {
 /// settings it keeps (or the defaults) and their crop, as [`store_sidecar`] would; never in another application's
 /// sidecar.
 pub(super) fn store_keeps(app: &mut PhotocraftApp, path: &str, change: impl FnOnce(&mut Keeps)) -> Stored {
-    if app.automation_input || app.session.authorize.is_some() {
+    if app.automation_input || app.session.authorize.is_some() || app.session.prefs().raw_defaults.ignore_xmp_sidecars {
         return Stored::Skipped;
     }
     let sidecar = sidecar_path(path);
@@ -116,6 +116,12 @@ pub(super) fn read_sidecar(_: &str) -> Option<(CameraRaw, photocraft_io::camera_
     None
 }
 
+/// Read a sidecar for the app's automatic open and filmstrip paths, unless the user chose to
+/// ignore adjacent XMP files. Explicit Load Settings remains a separate file-picker action.
+pub(super) fn read_configured_sidecar(app: &PhotocraftApp, path: &str) -> Option<(CameraRaw, photocraft_io::camera_raw_xmp::LoadReport, String)> {
+    if app.session.prefs().raw_defaults.ignore_xmp_sidecars { None } else { read_sidecar(path) }
+}
+
 /// Keep the develop settings beside the raw file (Camera Raw Defaults › Write xmp sidecars):
 /// written when the settings aren't the defaults or PhotoCraft's own sidecar is there, so a
 /// file reopens as it was developed. `loaded` are the settings the open started from: nothing
@@ -125,7 +131,8 @@ pub(super) fn read_sidecar(_: &str) -> Option<(CameraRaw, photocraft_io::camera_
 /// never for a control or MCP request (it has no authority to write beside the user's files), and
 /// never fatal: a folder that can't be written to is reported in a notice.
 pub(super) fn write_sidecar(app: &mut PhotocraftApp, raw: &RawOpen, params: &CameraRaw, loaded: Option<&CameraRaw>) {
-    if !app.session.prefs().raw_defaults.write_xmp_sidecars || loaded == Some(params) {
+    let defaults = &app.session.prefs().raw_defaults;
+    if defaults.ignore_xmp_sidecars || !defaults.write_xmp_sidecars || loaded == Some(params) {
         return;
     }
     store_sidecar(app, raw, params);
@@ -145,8 +152,8 @@ pub(super) enum Stored {
     Failed,
 }
 
-/// Writes `params` to `raw`'s sidecar under [`write_sidecar`]'s rules, whatever the preference
-/// (Done asks for it).
+/// Writes `params` to `raw`'s sidecar for the explicit Done action, even when automatic writing is
+/// off. Automation and Ignore remain hard stops.
 pub(super) fn store_sidecar(app: &mut PhotocraftApp, raw: &RawOpen, params: &CameraRaw) -> Stored {
     store_sidecar_at(app, &raw.name, raw.path.as_deref(), raw.crop, params)
 }
@@ -163,6 +170,12 @@ fn store_sidecar_at(app: &mut PhotocraftApp, name: &str, path: Option<&str>, cro
         log::info!("{name}: sidecar not written for an automation request");
         return Stored::Skipped;
     }
+    if app.session.prefs().raw_defaults.ignore_xmp_sidecars {
+        log::info!("{name}: sidecar not written because sidecars are ignored");
+        return Stored::Skipped;
+    }
+    // A DNG's sidecar is `IMG_0001.dng.xmp` ([`sidecar_path`]), so it never takes the place of the sidecar of the raw
+    // the DNG was made from.
     let Some(path) = path else { return Stored::Skipped };
     let sidecar = sidecar_path(path);
     let name = crate::file_open::display_name(&sidecar);

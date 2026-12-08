@@ -5,7 +5,7 @@
 
 use super::coming::TileRef;
 use super::open::{Target, commit_open_raw, open_raw_with, return_on_failure};
-use super::sidecar::read_sidecar;
+use super::sidecar::read_configured_sidecar;
 use super::{CameraRaw, PhotocraftApp, RawOpen, Rect, Value, hosted, image, json, workspace_demosaic};
 use craft::imaging::ui::raw_develop::{DevelopSection, paste_sections};
 use photocraft_engine::color_cmds::ColorExt;
@@ -441,8 +441,9 @@ pub(super) fn keep(app: &mut PhotocraftApp, settings: &CameraRaw, demosaic: phot
 
 /// The settings Open develops a never-shown filmstrip raw with, and what they started from:
 /// its sidecar's, else the Camera Raw Defaults' Auto when that is on, else the defaults.
-pub(super) fn first_settings(app: &PhotocraftApp, raw: &RawOpen) -> (CameraRaw, Option<CameraRaw>) {
-    if let Some((loaded, _, _)) = raw.path.as_deref().and_then(read_sidecar) {
+pub(super) fn first_settings(app: &PhotocraftApp, raw: &mut RawOpen) -> (CameraRaw, Option<CameraRaw>) {
+    if let Some((loaded, report, _)) = raw.path.as_deref().and_then(|path| read_configured_sidecar(app, path)) {
+        raw.crop = report.crop;
         return (loaded.clone(), Some(loaded));
     }
     let mut p = CameraRaw::default();
@@ -460,8 +461,8 @@ pub(super) fn first_settings(app: &PhotocraftApp, raw: &RawOpen) -> (CameraRaw, 
 
 /// The settings a raw started from, for one given settings without being shown: its sidecar's, else
 /// the defaults (Auto isn't worked out for it, as that means reading its whole picture).
-pub(super) fn started_from(raw: &RawOpen) -> CameraRaw {
-    raw.path.as_deref().and_then(read_sidecar).map(|(loaded, _, _)| loaded).unwrap_or_default()
+pub(super) fn started_from(app: &PhotocraftApp, raw: &RawOpen) -> CameraRaw {
+    raw.path.as_deref().and_then(|path| read_configured_sidecar(app, path)).map(|(loaded, _, _)| loaded).unwrap_or_default()
 }
 
 /// Sync: the filmstrip raws at `to` (tile indices; the shown one is never among them) take
@@ -474,11 +475,12 @@ pub(super) fn sync_settings(app: &mut PhotocraftApp, to: &[usize], settings: &Ca
     for &at in to {
         match order.get(at) {
             Some(TileRef::Ready(s)) => {
-                let Some(held) = app.raw_shelf.get_mut(*s).filter(|h| Some(h.raw.document) != shown) else { continue };
-                let original = match held.kept.take() {
-                    Some((_, original)) => original,
-                    None => started_from(&held.raw),
+                let Some(held) = app.raw_shelf.get(*s).filter(|h| Some(h.raw.document) != shown) else { continue };
+                let original = match &held.kept {
+                    Some((_, original)) => original.clone(),
+                    None => started_from(app, &held.raw),
                 };
+                let Some(held) = app.raw_shelf.get_mut(*s) else { continue };
                 held.kept = Some((settings.clone(), original));
                 // Its thumbnail shows its old settings until it is shown again.
                 synced += 1;
@@ -507,7 +509,7 @@ pub(super) fn paste_some(app: &mut PhotocraftApp, to: &[usize], copied: &CameraR
             Some(TileRef::Ready(s)) => match app.raw_shelf.get(*s).filter(|h| Some(h.raw.document) != shown) {
                 Some(held) => match &held.kept {
                     Some((kept, _)) => kept.clone(),
-                    None => first_settings(app, &held.raw).0,
+                    None => first_settings(app, &mut held.raw.clone()).0,
                 },
                 None => continue,
             },
@@ -548,11 +550,14 @@ pub(super) fn open_picked(app: &mut PhotocraftApp, params: &CameraRaw, raw: &Raw
     // Each held raw but the shown one, with the settings it opens or is saved with, and whether it opens.
     let mut others: Vec<(RawOpen, CameraRaw, Option<CameraRaw>, bool)> = Vec::new();
     for held in app.raw_shelf.iter().filter(|h| h.raw.document != raw.document) {
+        // A raw never shown opens with its sidecar's crop too.
+        let mut held_raw = held.raw.clone();
         let (p, loaded) = match &held.kept {
             Some((p, original)) => (p.clone(), Some(original.clone())),
-            None => first_settings(app, &held.raw),
+            None => first_settings(app, &mut held_raw),
         };
-        others.push((held.raw.clone(), p, loaded, picked_docs.contains(&held.raw.document)));
+        let opens = picked_docs.contains(&held_raw.document);
+        others.push((held_raw, p, loaded, opens));
     }
     let first = commit_open_raw(app, params, raw, Some(original))?;
     return_on_failure(app, &first, original);
@@ -620,11 +625,12 @@ pub(super) fn done(app: &mut PhotocraftApp, settings: &CameraRaw) -> Value {
     let Some(raw) = app.raw.as_ref().and_then(|s| s.raw_open.clone()) else { return Value::Null };
     let mut raws = vec![(raw.clone(), settings.clone())];
     for held in app.raw_shelf.iter().filter(|h| h.raw.document != raw.document) {
+        let mut held_raw = held.raw.clone();
         let p = match &held.kept {
             Some((p, _)) => p.clone(),
-            None => first_settings(app, &held.raw).0,
+            None => first_settings(app, &mut held_raw).0,
         };
-        raws.push((held.raw.clone(), p));
+        raws.push((held_raw, p));
     }
     let mut stored: Vec<Stored> = raws.iter().map(|(raw, p)| super::sidecar::store_sidecar(app, raw, p)).collect();
     // The raws still on their way that settings were synced to keep them in their sidecars.

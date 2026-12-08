@@ -399,7 +399,7 @@ pub(super) enum Look {
 
 /// The settings the raw at `path` opens with, as a [`Look`].
 pub(super) fn look_of(app: &PhotocraftApp, path: &str) -> Look {
-    if let Some((loaded, _, _)) = super::sidecar::read_sidecar(path) {
+    if let Some((loaded, _, _)) = super::sidecar::read_configured_sidecar(app, path) {
         return Look::Settings(Box::new(loaded));
     }
     if app.session.prefs().raw_defaults.apply_auto_tone { Look::Auto } else { Look::Settings(Box::default()) }
