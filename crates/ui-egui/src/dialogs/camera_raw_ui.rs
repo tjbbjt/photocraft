@@ -633,7 +633,8 @@ pub(crate) fn describe(app: &PhotocraftApp) -> Value {
             "samples": h.samples, "transparent": h.transparent, "invalid": h.invalid, "underflow": h.underflow, "overflow": h.overflow, "shadows": h.shadows,
             "highlights": h.highlights})
     });
-    let detail = source.detail.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut detail = source.detail.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    detail.poll_latest();
     let mut result = json!({
         "layer": session.layer.0,
         "params": serde_json::to_value(hosted.workspace().session()).unwrap_or(Value::Null),
