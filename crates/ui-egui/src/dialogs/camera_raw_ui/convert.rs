@@ -323,18 +323,23 @@ const SHOT_HEAD: usize = 1 << 20;
 /// Camera Raw Defaults open it in.
 pub(super) fn output_line(d: &photocraft_engine::prefs::RawDefaults, width: usize, height: usize) -> String {
     use photocraft_engine::prefs::{RawColorSpace, RawDepth};
-    let space = match d.color_space {
-        RawColorSpace::Srgb => "sRGB",
-        RawColorSpace::AdobeRgb => tl!("Adobe RGB (1998) compatible"),
-        RawColorSpace::ProPhoto => tl!("ProPhoto compatible"),
-        RawColorSpace::DisplayP3 => tl!("Display P3"),
+    let space = match &d.color_space {
+        RawColorSpace::Srgb => "sRGB".into(),
+        RawColorSpace::AdobeRgb => tl!("Adobe RGB (1998) compatible").into(),
+        RawColorSpace::ProPhoto => tl!("ProPhoto compatible").into(),
+        RawColorSpace::DisplayP3 => tl!("Display P3").into(),
+        RawColorSpace::Rec2020 => tl!("Rec. 2020").into(),
+        RawColorSpace::Lab => tl!("Lab Color").into(),
+        // An installed RGB profile, by its file's name: the line is drawn every frame, and reading the
+        // profile's own description means opening it.
+        RawColorSpace::Installed(path) => std::path::Path::new(path).file_stem().map_or_else(|| path.clone(), |stem| stem.to_string_lossy().into_owned()),
     };
     let bits = if d.bit_depth == RawDepth::Eight { "8" } else { "16" };
     let megapixels = format!("{:.1}", (width * height) as f64 / 1_000_000.0);
     crate::i18n::fmt(
         tl!("{space}, {bits} bits, {width} × {height} ({megapixels} MP), {ppi} ppi"),
         &[
-            ("space", space),
+            ("space", &space),
             ("bits", bits),
             ("width", &width.to_string()),
             ("height", &height.to_string()),
