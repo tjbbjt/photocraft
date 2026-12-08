@@ -762,9 +762,8 @@ fn merge_channels_waits_for_three_grayscale_documents() {
 
 #[test]
 fn loading_a_layers_transparency_reads_only_its_tiles_with_the_same_result() {
-    // A layer's own transparency is read from its tiles alone (`transparency_band`) where that is
-    // the result; every operation must match the full-canvas path (`planes` + `combine_scaled`,
-    // the channel arithmetic a load uses) for the same source.
+    // A layer's own transparency is read from its tiles alone (`transparency_band`); the
+    // selection must match the full-canvas path (`planes` + `combine_scaled`) for the same source.
     let cmd = "select.loadSelection";
     let mut s = crate::session();
     s.execute("file.new", json!({"width": 600, "height": 300, "background": "transparent"})).unwrap();

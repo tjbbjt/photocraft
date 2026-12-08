@@ -40,7 +40,7 @@ fn has_mask(s: &Session) -> std::result::Result<(), String> {
 /// Paste Into and Paste Outside are enabled with something copied and a selection.
 fn has_clip_and_selection(s: &Session) -> std::result::Result<(), String> {
     let d = s.active().ok_or("no document open")?;
-    s.clipboard.as_ref().ok_or("the clipboard is empty")?;
+    crate::edit_cmds::clip_ready(s)?;
     d.doc.selection.as_ref().map(|_| ()).ok_or_else(|| "Paste Into needs a selection".into())
 }
 
