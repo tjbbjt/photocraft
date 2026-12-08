@@ -619,7 +619,17 @@ pub(crate) fn develop_at(
             let (w, h) = (area.width() as usize, area.height() as usize);
             let mut px = vec![[0.0f32; 4]; w * h];
             source.read_rgba_into(area, &mut px);
-            photocraft_io::raw::retone(&mut px, w, h, curve, tone);
+            // A part of the picture (a tile, the visible part) takes the whole picture's tone: retoned on its own it
+            // measured only itself and showed as a block of another brightness beside its neighbours.
+            match tone_field(placed.doc, curve, tone) {
+                Some((field, bounds)) if !(placed.at == (0, 0, 1) && area == bounds) => {
+                    let s = f64::from(placed.at.2.max(1));
+                    let x0 = f64::from(placed.at.0 - bounds.x0) + f64::from(area.x0) * s;
+                    let y0 = f64::from(placed.at.1 - bounds.y0) + f64::from(area.y0) * s;
+                    photocraft_io::raw::retone_part(&mut px, w, h, curve, &field, (x0, y0, s));
+                }
+                _ => photocraft_io::raw::retone(&mut px, w, h, curve, tone),
+            }
             let fmt = source.format();
             let n = fmt.channels();
             // Written back in bands of rows, so only one band-sized buffer lives next to `px`
@@ -779,6 +789,107 @@ impl LensSource {
         let bottom = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * tx;
         top + (bottom - top) * ty
     }
+}
+
+/// The long side of the copy of a document its tone field is made from: the copies `retone` measures the whole
+/// picture at.
+const FIELD_SIDE: u32 = photocraft_io::raw::FIELD_SIDE as u32;
+
+/// A document's reduced copy (its pixels, width and height) and the bounds it covers.
+type ReducedCopy = Arc<(Vec<[f32; 4]>, usize, usize, PixelRect)>;
+
+/// A field kept: the document's key, the sliders' bits, the curve's key, and the field (none when they change nothing).
+type KeptField = (u64, [u32; 5], u64, Option<Arc<photocraft_io::raw::ToneField>>);
+
+/// The documents' reduced copies and the tone fields made from them, newest last.
+#[derive(Default)]
+struct Fields {
+    copies: Vec<(u64, ReducedCopy)>,
+    fields: Vec<KeptField>,
+}
+
+/// Copies and fields kept: a few raws shown in turn, and a few settings of each.
+const COPIES_KEPT: usize = 4;
+const FIELDS_KEPT: usize = 16;
+
+/// The whole of `doc`'s tone field for the raw-stage sliders `tone` with the profile `curve`, and the document's
+/// bounds the field covers. Made once per document (its reduced copy, the slow part) and once per settings (the
+/// field), then shared by every tile and refinement of the picture. Nothing is made while the lock is held: the
+/// tiles' threads ask together, and one making a copy in parallel while the others waited on the lock could starve
+/// the pool it runs on. Two threads may make the same field once; the first kept serves after.
+fn tone_field(doc: &Surface, curve: &[[f32; 2]], tone: photocraft_io::raw::Tone) -> Option<(Arc<photocraft_io::raw::ToneField>, PixelRect)> {
+    static FIELDS: std::sync::Mutex<Option<Fields>> = std::sync::Mutex::new(None);
+    let lock = || FIELDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = doc_key(doc);
+    let bits = [tone.shadows, tone.highlights, tone.clarity, tone.texture, tone.dehaze].map(f32::to_bits);
+    let curve_key = {
+        let mut h = std::hash::DefaultHasher::new();
+        for knot in curve {
+            std::hash::Hash::hash(&knot.map(f32::to_bits), &mut h);
+        }
+        std::hash::Hasher::finish(&h)
+    };
+    let kept_copy = lock().get_or_insert_with(Fields::default).copies.iter().find(|(k, _)| *k == key).map(|(_, copy)| copy.clone());
+    let copy = match kept_copy {
+        Some(copy) => copy,
+        None => {
+            let bounds = doc.content_bounds();
+            if bounds.is_empty() {
+                return None;
+            }
+            let k = bounds.width().max(bounds.height()).div_ceil(FIELD_SIDE).max(1);
+            let reduced = reduce(doc, bounds, k);
+            let (cw, ch) = (bounds.width().div_ceil(k) as usize, bounds.height().div_ceil(k) as usize);
+            let mut px = vec![[0.0f32; 4]; cw * ch];
+            reduced.read_rgba_into(PixelRect::new(0, 0, cw as i32, ch as i32), &mut px);
+            let copy = Arc::new((px, cw, ch, bounds));
+            let mut guard = lock();
+            let fields = guard.get_or_insert_with(Fields::default);
+            fields.copies.push((key, copy.clone()));
+            if fields.copies.len() > COPIES_KEPT {
+                fields.copies.remove(0);
+            }
+            copy
+        }
+    };
+    let (px, cw, ch, bounds) = &*copy;
+    let kept_field = lock()
+        .get_or_insert_with(Fields::default)
+        .fields
+        .iter()
+        .find(|(k, b, c, _)| *k == key && *b == bits && *c == curve_key)
+        .map(|(_, _, _, field)| field.clone());
+    let field = match kept_field {
+        Some(field) => field,
+        None => {
+            let whole = (bounds.width() as usize, bounds.height() as usize);
+            let field = photocraft_io::raw::ToneField::new(px, (*cw, *ch), whole, curve, tone).map(Arc::new);
+            let mut guard = lock();
+            let fields = guard.get_or_insert_with(Fields::default);
+            fields.fields.push((key, bits, curve_key, field.clone()));
+            if fields.fields.len() > FIELDS_KEPT {
+                fields.fields.remove(0);
+            }
+            field
+        }
+    };
+    field.map(|field| (field, *bounds))
+}
+
+/// A document's key for its tone field: its size and a grid of its pixels (a raw's pixels never change while it is
+/// shown; another raw differs in them).
+fn doc_key(doc: &Surface) -> u64 {
+    let size = doc.tile_bounds();
+    let mut h = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(&(size.x0, size.y0, size.x1, size.y1, doc.channels()), &mut h);
+    for j in 0..8 {
+        for i in 0..8 {
+            let x = size.x0 + (i64::from(size.width()) * (2 * i + 1) / 16) as i32;
+            let y = size.y0 + (i64::from(size.height()) * (2 * j + 1) / 16) as i32;
+            std::hash::Hash::hash(&doc.rgba(x, y).map(f32::to_bits), &mut h);
+        }
+    }
+    std::hash::Hasher::finish(&h)
 }
 
 /// A copy of the whole document at most 384 pixels on its long side, for finding its subject and sky.

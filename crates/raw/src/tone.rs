@@ -44,6 +44,7 @@
 //!   `I (1 − w) + A w`, `w` 0.22. The black point stays the default rendering's.
 
 use crate::par;
+use std::sync::Arc;
 
 mod tables;
 
@@ -139,15 +140,19 @@ const PRO_TO_P3: [[f32; 3]; 3] = [[1.632638, -0.379816, -0.252821], [-0.153846, 
 /// own edges (guided upsampling): a local linear model `change = a · log₂ Y + b` per reduced pixel.
 struct Upsampled {
     grid: Grid,
-    /// `[a, b]` per reduced pixel (one cache line serves both lookups).
-    ab: Vec<[f32; 2]>,
+    /// The reduced plane's size.
+    sw: usize,
+    sh: usize,
+    /// `[a, b]` per reduced pixel (one cache line serves both lookups), shared with the parts a
+    /// [`ToneField`] serves.
+    ab: Arc<Vec<[f32; 2]>>,
     /// log₂ luminance floor (the reduced copy's 0.1th percentile).
     floor: f32,
 }
 
 impl Upsampled {
     fn new(sw: usize, sh: usize, w: usize, h: usize, a: &[f32], b: &[f32], floor: f32) -> Self {
-        Upsampled { grid: Grid::new(sw, sh, w, h), ab: a.iter().zip(b).map(|(a, b)| [*a, *b]).collect(), floor }
+        Upsampled { grid: Grid::new(sw, sh, w, h), sw, sh, ab: Arc::new(a.iter().zip(b).map(|(a, b)| [*a, *b]).collect()), floor }
     }
 
     /// The change at full-size pixel (`x`, `y`) whose linear luminance has the log₂ `log` (`None`: not above 0).
@@ -189,6 +194,25 @@ impl Grid {
                 .collect()
         };
         Grid { sw, cols: axis(sw, w), rows: axis(sh, h) }
+    }
+
+    /// The lookup of a reduced `sw × sh` plane of a whole `whole.0 × whole.1` picture at the pixels of a `w × h` part
+    /// of it, whose pixel (`x`, `y`) stands for the whole picture's pixels from (`at.0 + x · at.2`, `at.1 + y · at.2`)
+    /// on (`at.2` of them each way): the part reads the plane where the whole picture does.
+    fn placed(sw: usize, sh: usize, whole: (usize, usize), at: (f64, f64, f64), (w, h): (usize, usize)) -> Self {
+        let axis = |s: usize, n: usize, from: f64, whole: usize| -> Vec<Tap> {
+            let per = s as f64 / whole.max(1) as f64;
+            (0..n)
+                .map(|i| {
+                    let centre = from + (i as f64 + 0.5) * at.2;
+                    let p = ((centre * per - 0.5) as f32).clamp(0.0, (s - 1) as f32);
+                    let i0 = p as usize;
+                    let f = p - i0 as f32;
+                    Tap { i0: i0 as u32, i1: (i0 + 1).min(s - 1) as u32, f, g: 1.0 - f }
+                })
+                .collect()
+        };
+        Grid { sw, cols: axis(sw, w, at.0, whole.0), rows: axis(sh, h, at.1, whole.1) }
     }
 
     /// `v` (the reduced plane) at full-size pixel (`x`, `y`), bilinearly.
@@ -512,8 +536,12 @@ fn min_filter(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
 /// Camera Raw's Dehaze on linear ProPhoto RGB (see the module docs).
 pub(crate) struct Haze {
     grid: Grid,
-    /// Transmission per work-copy pixel (Dehaze > 0); empty for the veil of Dehaze < 0.
-    t: Vec<f32>,
+    /// The work copy's size.
+    sw: usize,
+    sh: usize,
+    /// Transmission per work-copy pixel (Dehaze > 0); empty for the veil of Dehaze < 0. Shared with the parts a
+    /// [`ToneField`] serves.
+    t: Arc<Vec<f32>>,
     /// Airlight, linear ProPhoto.
     air: [f32; 3],
     /// Weight of the uniform veil (Dehaze < 0).
@@ -543,7 +571,7 @@ impl Haze {
         }
         let air = air.map(|v| v.max(1e-6));
         if amount < 0.0 {
-            return Some(Haze { grid: Grid::new(sw, sh, w, h), t: Vec::new(), air, veil: HAZE_DOWN * -amount });
+            return Some(Haze { grid: Grid::new(sw, sh, w, h), sw, sh, t: Arc::new(Vec::new()), air, veil: HAZE_DOWN * -amount });
         }
         let air_p3 = p3(&air).map(|v| v.max(1e-6));
         let scale = sw.max(sh) as f32 / WORK_SIDE as f32;
@@ -556,7 +584,7 @@ impl Haze {
         let smooth = guided(&guide, &dark, sw, sh, ((HAZE_SMOOTH * scale).round() as usize).max(1), HAZE_EPS);
         let wgt = HAZE_UP * amount;
         let t = smooth.iter().map(|d| (1.0 - wgt * d).max(HAZE_T0)).collect();
-        Some(Haze { grid: Grid::new(sw, sh, w, h), t, air, veil: 0.0 })
+        Some(Haze { grid: Grid::new(sw, sh, w, h), sw, sh, t: Arc::new(t), air, veil: 0.0 })
     }
 
     /// Dehaze at full-size pixel (`x`, `y`) of linear ProPhoto `v`.
@@ -682,6 +710,64 @@ fn guided(i: &[f32], p: &[f32], w: usize, h: usize, r: usize, eps: f32) -> Vec<f
     a.iter().zip(&b).zip(i).map(|((a, b), i)| a * i + b).collect()
 }
 
+/// The profile tone `curve`'s encoding (linear light to gamma-1.8 ProPhoto through the curve) and its inverse, from
+/// a table over √v (the encoding is steep near 0).
+fn encoding(curve: &[[f32; 2]]) -> (impl Fn(f32) -> f32 + Sync + '_, impl Fn(f32) -> f32 + Sync) {
+    const N: usize = 4096;
+    let forward = move |v: f32| crate::develop::tone(curve, v.clamp(0.0, 1.0)).clamp(0.0, 1.0).powf(1.0 / 1.8);
+    let table: Vec<f32> = (0..=N).map(|i| forward((i as f32 / N as f32).powi(2))).collect();
+    let inverse = move |e: f32| {
+        let i = table.partition_point(|t| *t < e).clamp(1, N);
+        let (a, b) = (table[i - 1], table[i]);
+        let f = if b > a { ((e - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 };
+        (((i - 1) as f32 + f) / N as f32).powi(2)
+    };
+    (forward, inverse)
+}
+
+/// The linear luminance of each pixel of `px` (`w × h`, encoded) after `haze`, rows in parallel.
+fn luminances(px: &[[f32; 4]], (w, h): (usize, usize), inverse: &(impl Fn(f32) -> f32 + Sync), haze: Option<&Haze>) -> Vec<f32> {
+    let y = crate::color::rgb_to_xyz(crate::color::ROMM, crate::color::D50_XY)[1].map(|v| v as f32);
+    let rows = crate::par::band_rows(w);
+    crate::par::map(h.div_ceil(rows), |band| {
+        let (y0, y1) = (band * rows, ((band + 1) * rows).min(h));
+        (y0 * w..y1 * w)
+            .map(|i| {
+                let p = &px[i];
+                let l = [inverse(p[0]), inverse(p[1]), inverse(p[2])];
+                let l = haze.map_or(l, |hz| hz.apply(i % w, i / w, l));
+                y[0] * l[0] + y[1] * l[1] + y[2] * l[2]
+            })
+            .collect::<Vec<_>>()
+    })
+    .concat()
+}
+
+/// Puts the change of `map` and `haze` on `px` (`w × h`, encoded), whose luminances are `lum`: undone to linear, the
+/// haze taken out, the gain applied, encoded again. Rows in parallel.
+fn apply(
+    px: &mut [[f32; 4]],
+    w: usize,
+    (forward, inverse): (&(impl Fn(f32) -> f32 + Sync), &(impl Fn(f32) -> f32 + Sync)),
+    (haze, map): (Option<&Haze>, Option<&ToneMap>),
+    lum: &[f32],
+) {
+    let rows = crate::par::band_rows(w);
+    crate::par::chunks_mut(px, rows * w, |band, chunk| {
+        for (j, p) in chunk.iter_mut().enumerate() {
+            let i = band * rows * w + j;
+            let mut l = [inverse(p[0]), inverse(p[1]), inverse(p[2])];
+            if let Some(hz) = haze {
+                l = hz.apply(i % w, i / w, l);
+            }
+            let g = map.map_or(1.0, |m| m.gain(i % w, i / w, lum[i]));
+            for k in 0..3 {
+                p[k] = forward(l[k] * g);
+            }
+        }
+    });
+}
+
 /// The raw-stage sliders ([`Tone`]) on an image [`develop`](crate::develop) already made (gamma-1.8 ProPhoto
 /// RGBA, 0…1) with the profile tone `curve`, for a preview of the open-time setting: the curve is
 /// undone, the change applied in linear light and the curve redone. The developed pixels already
@@ -692,47 +778,76 @@ pub fn retone(px: &mut [[f32; 4]], w: usize, h: usize, curve: &[[f32; 2]], tone:
     if tone.is_neutral() || w == 0 || h == 0 || w.checked_mul(h).is_none_or(|n| px.len() < n) {
         return;
     }
-    let forward = |v: f32| crate::develop::tone(curve, v.clamp(0.0, 1.0)).clamp(0.0, 1.0).powf(1.0 / 1.8);
-    // The inverse from a table over s = √v (the encoding is steep near 0).
-    const N: usize = 4096;
-    let table: Vec<f32> = (0..=N).map(|i| forward((i as f32 / N as f32).powi(2))).collect();
-    let inverse = |e: f32| {
-        let i = table.partition_point(|t| *t < e).clamp(1, N);
-        let (a, b) = (table[i - 1], table[i]);
-        let f = if b > a { ((e - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 };
-        (((i - 1) as f32 + f) / N as f32).powi(2)
-    };
-    let linear = |p: &[f32; 4]| [inverse(p[0]), inverse(p[1]), inverse(p[2])];
+    let (forward, inverse) = encoding(curve);
     // Full-size images (the detail preview develops 16–45 MP): rows in parallel, and the linear
     // colours recomputed where needed instead of kept as a second copy of the image.
-    let haze = Haze::new(w, h, |i| linear(&px[i]), tone.dehaze);
-    let y = crate::color::rgb_to_xyz(crate::color::ROMM, crate::color::D50_XY)[1].map(|v| v as f32);
-    let lum_of = |c: &[f32; 3]| y[0] * c[0] + y[1] * c[1] + y[2] * c[2];
-    let dehazed = |i: usize| {
-        let l = linear(&px[i]);
-        haze.as_ref().map_or(l, |hz| hz.apply(i % w, i / w, l))
-    };
-    let rows = crate::par::band_rows(w);
-    let lum: Vec<f32> = crate::par::map(h.div_ceil(rows), |band| {
-        let (y0, y1) = (band * rows, ((band + 1) * rows).min(h));
-        (y0 * w..y1 * w).map(|i| lum_of(&dehazed(i))).collect::<Vec<_>>()
-    })
-    .concat();
+    let haze = Haze::new(w, h, |i| [inverse(px[i][0]), inverse(px[i][1]), inverse(px[i][2])], tone.dehaze);
+    let lum = luminances(px, (w, h), &inverse, haze.as_ref());
     let map = ToneMap::new(w, h, |i| lum[i], tone, 0.0);
-    let haze = haze.as_ref();
-    crate::par::chunks_mut(&mut px[..w * h], rows * w, |band, chunk| {
-        for (j, p) in chunk.iter_mut().enumerate() {
-            let i = band * rows * w + j;
-            let mut l = [inverse(p[0]), inverse(p[1]), inverse(p[2])];
-            if let Some(hz) = haze {
-                l = hz.apply(i % w, i / w, l);
-            }
-            let g = map.as_ref().map_or(1.0, |m| m.gain(i % w, i / w, lum[i]));
-            for k in 0..3 {
-                p[k] = forward(l[k] * g);
-            }
+    apply(&mut px[..w * h], w, (&forward, &inverse), (haze.as_ref(), map.as_ref()), &lum);
+}
+
+/// What the raw-stage sliders do to one whole picture, worked out once from a reduced copy of it, for its parts to take:
+/// Shadows, Highlights and Clarity measure their tone and their large neighbourhoods over the whole picture, Texture
+/// its bands, and Dehaze its airlight and transmission, so a part [`retone_part`] changes shows what the whole
+/// picture's [`retone`] shows there. A part retoned on its own measured only itself, and the preview's tiles showed as
+/// blocks of different brightness.
+pub struct ToneField {
+    /// The whole picture's size, in the pixels parts are placed in.
+    whole: (usize, usize),
+    /// The Shadows, Highlights and Clarity change, and Texture's: each reduced plane's size, its `[a, b]` and its
+    /// luminance floor.
+    work: Option<Plane>,
+    texture: Option<Plane>,
+    /// Dehaze: the work copy's size, its transmission (empty for a veil), the airlight and the veil.
+    haze: Option<(usize, usize, Arc<Vec<f32>>, [f32; 3], f32)>,
+}
+
+/// A reduced plane of a [`ToneField`]: its size, `[a, b]` per pixel, and the log₂ luminance floor.
+type Plane = (usize, usize, Arc<Vec<[f32; 2]>>, f32);
+
+/// The long side of the copy a [`ToneField`] is best made from: Texture's copy, which Shadows, Highlights, Clarity and
+/// Dehaze reduce again to theirs.
+pub const FIELD_SIDE: usize = TEXTURE_SIDE;
+
+impl ToneField {
+    /// The field of `tone` over a whole picture `whole` pixels in size, from `copy` (`cw × ch`, encoded with `curve`, a
+    /// reduction of it, [`FIELD_SIDE`] on its long side or the picture's own size when that is less). `None` when the
+    /// sliders change nothing.
+    pub fn new(copy: &[[f32; 4]], (cw, ch): (usize, usize), whole: (usize, usize), curve: &[[f32; 2]], tone: Tone) -> Option<Self> {
+        if tone.is_neutral() || cw == 0 || ch == 0 || cw.checked_mul(ch).is_none_or(|n| copy.len() < n) || whole.0 == 0 || whole.1 == 0 {
+            return None;
         }
-    });
+        let (_, inverse) = encoding(curve);
+        let haze = Haze::new(cw, ch, |i| [inverse(copy[i][0]), inverse(copy[i][1]), inverse(copy[i][2])], tone.dehaze);
+        let lum = luminances(copy, (cw, ch), &inverse, haze.as_ref());
+        let plane = |u: Upsampled| (u.sw, u.sh, u.ab, u.floor);
+        let (work, texture) = match ToneMap::new(cw, ch, |i| lum[i], tone, 0.0) {
+            Some(map) => (map.work.map(plane), map.texture.map(plane)),
+            None => (None, None),
+        };
+        let haze = haze.map(|hz| (hz.sw, hz.sh, hz.t, hz.air, hz.veil));
+        Some(ToneField { whole, work, texture, haze })
+    }
+}
+
+/// [`retone`] of a part of a picture by the whole picture's `field`: `px` is `w × h` pixels (encoded with `curve`) whose
+/// pixel (`x`, `y`) stands for the whole picture's pixels from (`at.0 + x · at.2`, `at.1 + y · at.2`), `at.2` of them
+/// each way.
+pub fn retone_part(px: &mut [[f32; 4]], w: usize, h: usize, curve: &[[f32; 2]], field: &ToneField, at: (f64, f64, f64)) {
+    if w == 0 || h == 0 || w.checked_mul(h).is_none_or(|n| px.len() < n) || at.2 <= 0.0 {
+        return;
+    }
+    let (forward, inverse) = encoding(curve);
+    let grid = |sw: usize, sh: usize| Grid::placed(sw, sh, field.whole, at, (w, h));
+    let haze = field.haze.as_ref().map(|(sw, sh, t, air, veil)| Haze { grid: grid(*sw, *sh), sw: *sw, sh: *sh, t: Arc::clone(t), air: *air, veil: *veil });
+    let lum = luminances(px, (w, h), &inverse, haze.as_ref());
+    let upsampled = |plane: &Option<Plane>| {
+        plane.as_ref().map(|(sw, sh, ab, floor)| Upsampled { grid: grid(*sw, *sh), sw: *sw, sh: *sh, ab: Arc::clone(ab), floor: *floor })
+    };
+    let (work, texture) = (upsampled(&field.work), upsampled(&field.texture));
+    let map = (work.is_some() || texture.is_some()).then_some(ToneMap { work, texture, black: 0.0 });
+    apply(&mut px[..w * h], w, (&forward, &inverse), (haze.as_ref(), map.as_ref()), &lum);
 }
 
 #[cfg(test)]
@@ -750,6 +865,33 @@ mod tests {
     fn gains(y: &[f32], w: usize, h: usize, tone: Tone) -> Vec<f32> {
         let Some(m) = ToneMap::new(w, h, |i| y[i], tone, 0.0) else { return vec![1.0; w * h] };
         (0..w * h).map(|i| m.gain(i % w, i / w, y[i])).collect()
+    }
+
+    /// A part retoned by the whole picture's field comes out as the same pixels of the whole picture retoned: the
+    /// preview's tiles meet without blocks.
+    #[test]
+    fn a_part_develops_as_the_whole_picture_by_its_tone_field() {
+        let (w, h) = (240, 160);
+        let curve = [[0.0, 0.0], [1.0, 1.0]];
+        let px: Vec<[f32; 4]> = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as f32 / w as f32, (i / w) as f32 / h as f32);
+                let v = 0.05 + 0.6 * x * y + if (i % w) / 20 % 2 == 0 { 0.2 } else { 0.0 };
+                [v, v * 0.9, v * 0.8 + 0.1 * y, 1.0]
+            })
+            .collect();
+        let tone = Tone { shadows: 60.0, highlights: -40.0, clarity: 30.0, texture: 25.0, dehaze: 35.0 };
+        let mut whole = px.clone();
+        retone(&mut whole, w, h, &curve, tone);
+        let field = ToneField::new(&px, (w, h), (w, h), &curve, tone).expect("the sliders change something");
+        let (x0, y0, pw, ph) = (70, 30, 90, 80);
+        let mut part: Vec<[f32; 4]> = (0..pw * ph).map(|i| px[(y0 + i / pw) * w + x0 + i % pw]).collect();
+        retone_part(&mut part, pw, ph, &curve, &field, (x0 as f64, y0 as f64, 1.0));
+        let worst = (0..pw * ph)
+            .flat_map(|i| (0..3).map(move |c| (i, c)))
+            .map(|(i, c)| (part[i][c] - whole[(y0 + i / pw) * w + x0 + i % pw][c]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 1e-3, "the part differs from the whole by {worst}");
     }
 
     #[test]
