@@ -119,7 +119,7 @@ fn import_raw_tuned_inner(name: &str, bytes: &[u8], tuning: &RawTuning, decode: 
     // The colour rendering the default open used (a look fitted to the camera's JPEG for files
     // without colour calibration), so re-developing changes only what the sliders change.
     let camera_look = decode.look.clone();
-    let mut opts = DevelopOptions { limits: limits(), exposure, demosaic: tuning.demosaic, tone, camera_look, ..Default::default() };
+    let mut opts = DevelopOptions { limits: limits(), exposure, demosaic: tuning.demosaic, tone, camera_look, denoiser: DENOISER, ..Default::default() };
     let wb_applied = match sensor.camera_wb {
         Some(m) => {
             let g = wb_gains(tuning.temperature, tuning.tint);
@@ -218,6 +218,143 @@ impl RawDecode {
     /// `true` if this was decoded from `bytes`.
     fn is_of(&self, bytes: &[u8]) -> bool {
         self.fingerprint == Fingerprint::of(bytes)
+    }
+}
+
+/// What [`Demosaic::Denoise`] cleans the mosaic with: the denoise model the app set ([`set_denoise_model`]), else the
+/// built-in denoiser (block-matching on the photo's own measured noise), which needs no model or download.
+const DENOISER: Option<photocraft_raw::Denoiser> = Some(photocraft_raw::Denoiser(denoise_mosaic));
+
+/// The denoise model [`Demosaic::Denoise`] runs, when the app found one.
+#[cfg(not(target_arch = "wasm32"))]
+static DENOISE_MODEL: Mutex<Option<Arc<craft::raw_denoise::runtime::CpuRunner>>> = Mutex::new(None);
+
+/// Sets the denoise model [`Demosaic::Denoise`] runs (`None`: the built-in denoiser). Raws developed from now on use it.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_denoise_model(model: Option<Arc<craft::raw_denoise::runtime::CpuRunner>>) {
+    *DENOISE_MODEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = model;
+}
+
+/// The model set with [`set_denoise_model`].
+#[cfg(not(target_arch = "wasm32"))]
+fn denoise_model() -> Option<Arc<craft::raw_denoise::runtime::CpuRunner>> {
+    DENOISE_MODEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
+/// The mosaic `mosaic` (`width × height`, white 1, before white balance) with its colour cell `cell`, cleaned and
+/// demosaiced: the camera's colours at every pixel. A model that fails says why, by its name: the develop then
+/// demosaics without denoise and warns.
+fn denoise_mosaic(mosaic: &[f32], width: usize, height: usize, cell: [u8; 4]) -> Result<Vec<[f32; 3]>, String> {
+    let layout = craft::raw_denoise::bayer::Layout::from_cell(cell).ok_or_else(|| "not a Bayer mosaic".to_string())?;
+    let control = craft::raw_denoise::Control::default();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let model = denoise_model();
+        let denoiser = model.as_ref().map_or_else(
+            || format!("{}/{}", craft::raw_denoise::builtin::ID, craft::raw_denoise::builtin::VERSION),
+            |m| format!("{}/{}", m.manifest().id, m.manifest().version),
+        );
+        let kept = denoise_cache::Kept::of(mosaic, (width, height), cell, &denoiser);
+        if let Some(found) = kept.as_ref().and_then(|k| k.read(width * height)) {
+            return Ok(found);
+        }
+        let out = match &model {
+            Some(model) => craft::raw_denoise::denoise_with_model(mosaic, width, height, layout, Some(1.0), model, &control)
+                .map_err(|e| format!("{}: {e}", model.manifest().name))?,
+            None => craft::raw_denoise::denoise_builtin(mosaic, width, height, layout, Some(1.0), &control).map_err(|e| e.to_string())?,
+        };
+        if let Some(kept) = kept {
+            kept.keep(|path, key| craft::raw_denoise::product::write(path, &out, key).is_ok());
+        }
+        Ok(out.data)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let out = craft::raw_denoise::denoise_builtin(mosaic, width, height, layout, Some(1.0), &control).map_err(|e| e.to_string())?;
+        Ok(out.data)
+    }
+}
+
+/// Denoised raws kept on the scratch disk, beside the scratch folder, so a raw opened again with Denoise reads its
+/// denoised picture back instead of denoising it again (seconds for the built-in denoiser, much longer for a model).
+/// Each is kept under its mosaic and what denoised it; the oldest go when they pass [`denoise_cache::BUDGET`].
+#[cfg(not(target_arch = "wasm32"))]
+mod denoise_cache {
+    use std::path::{Path, PathBuf};
+
+    /// The most bytes the kept pictures take together.
+    pub(super) const BUDGET: u64 = 4 << 30;
+    /// Their files' extension.
+    const EXT: &str = "pcdn";
+
+    /// The folder: `raw-denoise` beside the scratch folder; `None` without a scratch disk.
+    fn folder() -> Option<PathBuf> {
+        Some(photocraft_raster::spill::stats().dir?.parent()?.join("raw-denoise"))
+    }
+
+    /// A picture's place in the cache and the key it is checked by.
+    pub(super) struct Kept {
+        path: PathBuf,
+        key: String,
+    }
+
+    impl Kept {
+        /// Where the mosaic `mosaic` (`width × height`, its colour cell `cell`) denoised by `denoiser` is kept.
+        pub(super) fn of(mosaic: &[f32], (width, height): (usize, usize), cell: [u8; 4], denoiser: &str) -> Option<Self> {
+            let dir = folder()?;
+            // Two lanes of a multiply-xor hash over every sample's bits: a new mosaic, crop or white level is a new key.
+            let mut lanes = [0x9e37_79b9_7f4a_7c15u64 ^ width as u64, 0xc2b2_ae3d_27d4_eb4fu64 ^ height as u64];
+            for (k, v) in mosaic.iter().enumerate() {
+                let lane = &mut lanes[k & 1];
+                *lane = (*lane ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01b3).rotate_left(29);
+            }
+            let key =
+                format!("{:016x}{:016x}-{}-{}", lanes[0], lanes[1], cell.iter().map(u8::to_string).collect::<String>(), craft::raw_denoise::product::ALGORITHM);
+            let name: String = format!("{key}-{denoiser}").chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+            Some(Self { path: dir.join(format!("{name}.{EXT}")), key: format!("{key}|{denoiser}") })
+        }
+
+        /// The kept picture of `pixels` pixels, when there is one for this key: the camera's colours at every pixel.
+        pub(super) fn read(&self, pixels: usize) -> Option<Vec<[f32; 3]>> {
+            let picture = craft::raw_denoise::product::read(&self.path, &self.key, 1).ok().filter(|p| p.data.len() == pixels)?;
+            // Read: it is the newest again, the last to go.
+            let _ = std::fs::File::options().append(true).open(&self.path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+            Some(picture.data)
+        }
+
+        /// Keeps the picture `write` writes to a path under a key, then lets the oldest go past the budget. A picture
+        /// that can't be kept is denoised again next time; nothing else changes.
+        pub(super) fn keep(&self, write: impl FnOnce(&Path, &str) -> bool) {
+            if let Some(dir) = self.path.parent()
+                && std::fs::create_dir_all(dir).is_ok()
+                && write(&self.path, &self.key)
+            {
+                prune(dir, BUDGET);
+            }
+        }
+    }
+
+    /// Deletes the oldest kept pictures in `dir` until they take no more than `budget` bytes.
+    fn prune(dir: &Path, budget: u64) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let mut kept: Vec<(PathBuf, u64, std::time::SystemTime)> = entries
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == EXT))
+            .filter_map(|e| {
+                let meta = e.metadata().ok()?;
+                Some((e.path(), meta.len(), meta.modified().ok()?))
+            })
+            .collect();
+        kept.sort_by_key(|(_, _, changed)| *changed);
+        let mut total: u64 = kept.iter().map(|(_, len, _)| len).sum();
+        for (path, len, _) in kept {
+            if total <= budget {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(len);
+            }
+        }
     }
 }
 
@@ -344,13 +481,13 @@ pub fn import_raw(name: &str, bytes: &[u8]) -> Result<ImportResult, IoError> {
 
 /// Develops a raw file with the default settings and the `demosaic` method.
 pub fn import_raw_demosaic(name: &str, bytes: &[u8], demosaic: Demosaic) -> Result<ImportResult, IoError> {
-    import_raw_with(name, bytes, &DevelopOptions { limits: limits(), demosaic, ..Default::default() })
+    import_raw_with(name, bytes, &DevelopOptions { limits: limits(), demosaic, denoiser: DENOISER, ..Default::default() })
 }
 
 /// [`import_raw_demosaic`] that also keeps the sensor data and the fitted look for the file's
 /// Camera Raw dialog ([`take_kept_decode`]).
 pub fn import_raw_demosaic_keeping(name: &str, bytes: &[u8], demosaic: Demosaic) -> Result<ImportResult, IoError> {
-    import_raw_with_inner(name, bytes, &DevelopOptions { limits: limits(), demosaic, ..Default::default() }, true)
+    import_raw_with_inner(name, bytes, &DevelopOptions { limits: limits(), demosaic, denoiser: DENOISER, ..Default::default() }, true)
 }
 
 /// Smallest preview long edge preferred for the colour fit (a smaller preview decodes faster;

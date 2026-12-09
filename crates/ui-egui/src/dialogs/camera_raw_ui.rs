@@ -45,6 +45,7 @@ use crate::dialogs::camera_raw_scope_ui as scope_ui;
 use crate::dialogs::shared_picture::SharedPicture;
 
 mod convert;
+mod denoise_model;
 mod filmstrip;
 mod menu;
 mod open;
@@ -618,6 +619,7 @@ pub(crate) fn to_framework(d: photocraft_io::raw::Demosaic) -> FrameworkDemosaic
         Demosaic::Ahd => FrameworkDemosaic::Ahd,
         Demosaic::Mhc => FrameworkDemosaic::Mhc,
         Demosaic::Bilinear => FrameworkDemosaic::Bilinear,
+        Demosaic::Denoise => FrameworkDemosaic::Denoise,
     }
 }
 
@@ -627,6 +629,7 @@ pub(crate) fn from_framework(d: FrameworkDemosaic) -> photocraft_io::raw::Demosa
     match d {
         FrameworkDemosaic::Mhc => Demosaic::Mhc,
         FrameworkDemosaic::Bilinear => Demosaic::Bilinear,
+        FrameworkDemosaic::Denoise => Demosaic::Denoise,
         _ => Demosaic::Ahd,
     }
 }
@@ -738,6 +741,8 @@ pub(crate) fn take_with(app: &mut PhotocraftApp, ctx: &egui::Context) -> Option<
         };
         sidecar::report_file_error(app, outcome);
     }
+    // What Denoise runs: the model installed in the settings folder, once read, or the built-in denoiser.
+    denoise_model::tell(app, ctx);
     let mut reply = None;
     // PLAN: raws queued with `queue_open_dialog` after the workspace opened are not in its filmstrip: the workspace has no call to add a tile
     // (owner: dialogs-w17).
