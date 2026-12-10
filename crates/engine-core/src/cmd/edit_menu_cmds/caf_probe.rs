@@ -83,6 +83,25 @@ fn shrunk(px: &[[f32; 4]], (w, h): (i32, i32), th: i32, n: usize) -> (Vec<[f32; 
     (out, tw)
 }
 
+/// With `PHOTOCRAFT_CAF_DEBUG`, each fill writes its marked pictures as `caf-debug-*.ppm` beside the scratch folder (else
+/// in the temporary folder), named by size only, so the next way's overwrite them: way `n`'s go to `out` as
+/// `caf-<n>-debug-*.ppm`.
+fn keep_debug_pictures(out: &std::path::Path, n: usize) {
+    let scratch = photocraft_raster::spill::stats().dir.and_then(|d| d.parent().map(std::path::Path::to_path_buf));
+    for dir in scratch.into_iter().chain([std::env::temp_dir()]) {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(rest) = name.strip_prefix("caf-debug-").filter(|_| name.ends_with(".ppm")) {
+                let to = out.join(format!("caf-{n}-debug-{rest}"));
+                if std::fs::rename(entry.path(), &to).is_err() {
+                    let _ = std::fs::copy(entry.path(), &to).and_then(|_| std::fs::remove_file(entry.path()));
+                }
+            }
+        }
+    }
+}
+
 /// A one-layer document of `px` (`w` × `h`) written as a PNG to `path`.
 fn write(px: &[[f32; 4]], (w, h): (i32, i32), path: &std::path::Path) {
     let mut s = crate::session();
@@ -156,6 +175,7 @@ fn caf_probe() {
         let mut px = vec![[0.0; 4]; (rect.width() * rect.height()) as usize];
         st.doc.layers.iter().find_map(|layer| layer.surface()).unwrap().read_rgba_into(rect, &mut px);
         write(&px, size(rect), &out.join(format!("caf-{}.png", n + 1)));
+        keep_debug_pictures(&out, n + 1);
         sheet.push(shrunk(&px, size(rect), rows, n + 1));
     }
     let gap = 8;
