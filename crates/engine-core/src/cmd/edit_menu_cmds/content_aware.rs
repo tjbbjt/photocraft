@@ -498,7 +498,10 @@ pub fn content_aware_plan_with(doc: &Document, id: LayerId, p: &Value, cmd: &str
     // its transparent area leaves out and which showed as a line along the filled edge.
     if opts.nearby && fmt.alpha {
         stop()?;
-        photocraft_algo::inpaint::take_fringe(&mut hole, &mut cover, &img, (w, h, n), CAF_FRINGE);
+        // The frayed band a stitch leaves beside an empty edge: about 0.2% of the picture's longer side (16 px on a
+        // 9000 px panorama), never less than the fringe.
+        let edge_band = CAF_FRINGE.max((w.max(h) as f32 * 0.002).round() as usize);
+        photocraft_algo::inpaint::take_fringe(&mut hole, &mut cover, &img, (w, h, n), CAF_FRINGE, edge_band);
     }
     // The sampling option's area: Auto keeps what looks like the surroundings within the window,
     // Rectangular the whole window, Custom the given area (or nothing, for the brush to add to).

@@ -141,8 +141,12 @@ const ALPHA_SOLID: f32 = 0.999;
 /// out beside the transparent area selected to fill), and those within `fringe` px of them. Left
 /// out, the fringe stayed beside the fill as a light or dark line along the edge. Their coverage
 /// in `cover` becomes whole. None is taken when the soft pixels so reached are more than half the
-/// fill area (not a fringe). The alpha is the last of `ch` channels. Returns how many were taken.
-pub fn take_fringe(hole: &mut [bool], cover: &mut [f32], img: &[f32], (w, h, ch): (usize, usize, usize), fringe: usize) -> usize {
+/// fill area (not a fringe). With `edge_band`, the fill area's clear pixels (alpha near 0) that
+/// reach the picture's border (a stitched panorama's empty edge) take the opaque pixels within
+/// `edge_band` px of them too: the stitch leaves a frayed, darkened band there whose alpha is
+/// already whole, which stayed beside the fill as a dotted line. The alpha is the last of `ch`
+/// channels. Returns how many were taken.
+pub fn take_fringe(hole: &mut [bool], cover: &mut [f32], img: &[f32], (w, h, ch): (usize, usize, usize), fringe: usize, edge_band: usize) -> usize {
     if ch == 0 || hole.len() < w * h || cover.len() < w * h || img.len() < w * h * ch {
         return 0;
     }
@@ -161,10 +165,11 @@ pub fn take_fringe(hole: &mut [bool], cover: &mut [f32], img: &[f32], (w, h, ch)
     // A fringe is a thin band beside the fill area; a layer soft all over (a lowered opacity)
     // has none to take.
     let (count, holes) = (reached.iter().filter(|r| **r).count(), hole.iter().filter(|h| **h).count());
-    if count == 0 || count > holes / 2 {
-        return 0;
+    let mut take = if count == 0 || count > holes / 2 { vec![false; w * h] } else { dilate_mask(&reached, w, h, fringe) };
+    if edge_band > 0 {
+        let band = dilate_mask(&clear_edge(hole, img, (w, h, ch)), w, h, edge_band);
+        take.iter_mut().zip(&band).for_each(|(t, b)| *t |= *b);
     }
-    let take = dilate_mask(&reached, w, h, fringe);
     let mut taken = 0;
     for ((hl, c), t) in hole.iter_mut().zip(cover.iter_mut()).zip(&take) {
         if *t && !*hl {
@@ -174,6 +179,26 @@ pub fn take_fringe(hole: &mut [bool], cover: &mut [f32], img: &[f32], (w, h, ch)
         }
     }
     taken
+}
+
+/// The fill area's clear pixels (alpha below 0.01) that reach the picture's border through others
+/// like them: a stitched panorama's empty edge, not a transparent hole inside the picture.
+fn clear_edge(hole: &[bool], img: &[f32], (w, h, ch): (usize, usize, usize)) -> Vec<bool> {
+    let clear = |i: usize| hole[i] && img[i * ch + ch - 1] < 0.01;
+    let mut open = vec![false; w * h];
+    let mut queue: std::collections::VecDeque<usize> =
+        (0..w * h).filter(|&i| (i % w == 0 || i % w == w - 1 || i / w == 0 || i / w == h - 1) && clear(i)).collect();
+    queue.iter().for_each(|&i| open[i] = true);
+    while let Some(i) = queue.pop_front() {
+        let (x, y) = (i % w, i / w);
+        for n in [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)].into_iter().flatten() {
+            if !open[n] && clear(n) {
+                open[n] = true;
+                queue.push_back(n);
+            }
+        }
+    }
+    open
 }
 
 /// Takes the fringe of a transparent edge out of `source`: pixels that are not quite opaque,

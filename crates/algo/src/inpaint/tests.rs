@@ -1364,6 +1364,33 @@ fn a_cloud_cut_by_a_margin_goes_on_past_the_edge() {
     assert!((edge..w).all(|x| (0..h).all(|y| at(&img, x, y) == at(&before, x, y))), "the picture stays");
 }
 
+/// The frayed opaque band a stitch leaves beside a panorama's empty edge is taken into the fill; a clear hole inside the
+/// picture takes none.
+#[test]
+fn a_stitched_edges_frayed_band_is_taken_into_the_fill() {
+    // A panorama's empty left edge (clear, reaching the border), then a frayed opaque band, then the picture; and a
+    // clear hole inside the picture.
+    let (w, h, ch) = (60usize, 20usize, 4usize);
+    let mut img = vec![0.5f32; w * h * ch];
+    let mut hole = vec![false; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let inside = (40..44).contains(&x) && (8..12).contains(&y);
+            img[(y * w + x) * ch + 3] = if x < 10 || inside { 0.0 } else { 1.0 };
+            hole[y * w + x] = x < 10 || inside;
+        }
+    }
+    let mut cover: Vec<f32> = hole.iter().map(|h| if *h { 1.0 } else { 0.0 }).collect();
+    assert!(super::take_fringe(&mut hole, &mut cover, &img, (w, h, ch), 2, 4) > 0);
+    assert!((10..14).all(|x| hole[5 * w + x] && cover[5 * w + x] == 1.0), "the band beside the empty edge is filled");
+    assert!(!hole[5 * w + 15], "past the band the picture stays");
+    assert!(!hole[10 * w + 38] && !hole[10 * w + 45], "a clear hole inside the picture takes no band");
+    // Without the band, an opaque edge stays as it was.
+    let mut plain: Vec<bool> = (0..w * h).map(|i| i % w < 10).collect();
+    let mut plain_cover: Vec<f32> = plain.iter().map(|h| if *h { 1.0 } else { 0.0 }).collect();
+    assert_eq!(super::take_fringe(&mut plain, &mut plain_cover, &img, (w, h, ch), 2, 0), 0);
+}
+
 /// A transparent edge's fringe beside the fill area (its alpha fading out over a few px) is taken
 /// into the fill; the opaque picture is not, nor a soft pixel away from the fill area.
 #[test]
@@ -1385,7 +1412,7 @@ fn a_transparent_edges_fringe_is_taken_into_the_fill() {
     }
     img[(10 * w + 50) * ch + 3] = 0.5;
     let mut cover: Vec<f32> = hole.iter().map(|h| if *h { 1.0 } else { 0.0 }).collect();
-    assert!(super::take_fringe(&mut hole, &mut cover, &img, (w, h, ch), 2) > 0);
+    assert!(super::take_fringe(&mut hole, &mut cover, &img, (w, h, ch), 2, 0) > 0);
     assert!((20..24).all(|x| hole[5 * w + x] && cover[5 * w + x] == 1.0), "the fringe is filled");
     assert!(!hole[5 * w + 40], "the opaque picture is not");
     assert!(!hole[10 * w + 50], "a soft pixel away from the fill area is not");
