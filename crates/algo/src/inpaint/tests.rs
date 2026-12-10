@@ -850,6 +850,31 @@ fn a_fill_takes_the_levels_of_the_picture_beside_it() {
     assert_eq!(big[(32 * w + 120) * ch], 0.7);
 }
 
+/// Seamless levels measures the step right at the edge: a fill that already meets the picture
+/// there but is lighter further in is left as it is at the edge, not lowered below the picture
+/// (a dark line along a panorama's edge).
+#[test]
+fn a_fill_that_meets_the_picture_at_its_edge_is_not_lowered_there() {
+    let (w, h, ch) = (160, 64, 3);
+    let hole: Vec<bool> = (0..w * h).map(|i| i % w >= 96).collect();
+    let mut img: Vec<f32> = (0..w * h)
+        .flat_map(|i| {
+            if i % w < 96 {
+                [0.4; 3]
+            } else if i % w < 100 {
+                [0.4; 3]
+            } else {
+                [0.46; 3]
+            }
+        })
+        .collect();
+    seamless_levels(&mut img, &hole, w, h, ch, 3);
+    for x in 96..100 {
+        let v = img[(32 * w + x) * ch];
+        assert!((v - 0.4).abs() < 0.004, "column {x}: {v}");
+    }
+}
+
 /// A mask grown by r: each set pixel spreads r px across and down (a square), no farther.
 #[test]
 fn a_mask_grows_by_its_radius_each_way() {

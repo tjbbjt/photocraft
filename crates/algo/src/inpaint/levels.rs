@@ -9,6 +9,11 @@ const LEVELS_BLOCK: usize = 16;
 /// A step between the picture and the fill larger than this, in any colour channel, is not a
 /// level but a different thing on each side (a cloud's edge by sky): not measured there.
 const LEVELS_STEP_MAX: f32 = 0.06;
+/// Px on each side of the edge the step is measured over. Measured over whole blocks, a fill
+/// whose edge already met the picture (the sky's edge tone) but was lighter further in was
+/// lowered all the way to the edge, and came out darker than the picture over its last several px
+/// (a dark line along a panorama's edge).
+const LEVELS_NEAR: usize = LEVELS_BLOCK / 4;
 
 /// Brings a fill's levels to the picture's where they meet, smoothly over the hole. Pieces
 /// copied from further in keep their own brightness, and a photo's levels drift across it (a
@@ -24,7 +29,14 @@ pub fn seamless_levels(img: &mut [f32], hole: &[bool], w: usize, h: usize, ch: u
     let (bw, bh) = (w.div_ceil(B), h.div_ceil(B));
     let (mut known, mut fill) = (vec![0f64; bw * bh * cc], vec![0f64; bw * bh * cc]);
     let (mut kn, mut fnum) = (vec![0u32; bw * bh], vec![0u32; bw * bh]);
-    for (i, hh) in hole.iter().enumerate().take(w * h) {
+    // Only the pixels within LEVELS_NEAR of the edge, on both sides, are measured.
+    let hole = &hole[..w * h];
+    let near_fill = dilate_mask(&hole.iter().map(|h| !h).collect::<Vec<_>>(), w, h, LEVELS_NEAR);
+    let near_picture = dilate_mask(hole, w, h, LEVELS_NEAR);
+    for (i, hh) in hole.iter().enumerate() {
+        if !(if *hh { near_fill[i] } else { near_picture[i] }) {
+            continue;
+        }
         let k = (i / w / B) * bw + (i % w) / B;
         let (sum, n) = if *hh { (&mut fill, &mut fnum) } else { (&mut known, &mut kn) };
         n[k] += 1;
@@ -34,7 +46,7 @@ pub fn seamless_levels(img: &mut [f32], hole: &[bool], w: usize, h: usize, ch: u
     }
     // The step at each edge block, over it and its neighbours (an edge along a block's side
     // has the picture in one and the fill in the next).
-    let least = (B * B / 8) as u32;
+    let least = B as u32;
     let mut step = vec![0.0f32; bw * bh * cc];
     let mut unknown = vec![true; bw * bh];
     for by in 0..bh {
