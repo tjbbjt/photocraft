@@ -857,17 +857,8 @@ fn a_fill_takes_the_levels_of_the_picture_beside_it() {
 fn a_fill_that_meets_the_picture_at_its_edge_is_not_lowered_there() {
     let (w, h, ch) = (160, 64, 3);
     let hole: Vec<bool> = (0..w * h).map(|i| i % w >= 96).collect();
-    let mut img: Vec<f32> = (0..w * h)
-        .flat_map(|i| {
-            if i % w < 96 {
-                [0.4; 3]
-            } else if i % w < 100 {
-                [0.4; 3]
-            } else {
-                [0.46; 3]
-            }
-        })
-        .collect();
+    // The picture and the fill's first 4 px at 0.4, the fill further in at 0.46.
+    let mut img: Vec<f32> = (0..w * h).flat_map(|i| if i % w < 100 { [0.4; 3] } else { [0.46; 3] }).collect();
     seamless_levels(&mut img, &hole, w, h, ch, 3);
     for x in 96..100 {
         let v = img[(32 * w + x) * ch];
