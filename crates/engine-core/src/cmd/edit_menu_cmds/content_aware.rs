@@ -922,6 +922,66 @@ fn mask_bounds(w: usize, h: usize, m: &[bool]) -> (usize, usize, usize, usize) {
 
 /// Write a Content-Aware Fill result (the job's apply step): into the layer, a new layer or a
 /// duplicate, as one undo step.
+/// One pixel of the fill (`filled`) blended over the layer's `original` by the selection's coverage
+/// `c`; with `keep_alpha` (transparency locked) the original alpha stays. With transparency the
+/// colours mix as much as each side is there (straight alpha): a partly selected pixel at a
+/// panorama's empty edge (a selection loaded from transparency is soft there) took the colour of
+/// the transparent pixel under it, often black, and the fill came out darker over its last several
+/// px before the picture, a dark line along the edge.
+fn blend_by_coverage(fmt: &PixelFormat, keep_alpha: bool, filled: &mut [f32], original: &[f32], c: f32) {
+    let a = fmt.mode.color_channels();
+    if fmt.alpha && !keep_alpha && a < filled.len() {
+        let (wo, wf) = (original[a].clamp(0.0, 1.0) * (1.0 - c), filled[a].clamp(0.0, 1.0) * c);
+        let out = wo + wf;
+        for (f, &o) in filled[..a].iter_mut().zip(original) {
+            *f = if out > 0.0 { (o * wo + *f * wf) / out } else { o + (*f - o) * c };
+        }
+        filled[a] = out;
+        for (f, &o) in filled[a + 1..].iter_mut().zip(&original[a + 1..]) {
+            *f = o + (*f - o) * c;
+        }
+        return;
+    }
+    for (ch, (f, &o)) in filled.iter_mut().zip(original).enumerate() {
+        *f = if keep_alpha && ch == a { o } else { o + (*f - o) * c };
+    }
+}
+
+#[cfg(test)]
+mod blend_tests {
+    use super::blend_by_coverage;
+    use photocraft_color::{ColorMode, PixelFormat, SampleType};
+
+    const RGBA: PixelFormat = PixelFormat { mode: ColorMode::Rgb, sample: SampleType::F32, alpha: true };
+
+    /// Half selected over a transparent black pixel, the fill keeps its own colour and takes half
+    /// the opacity: the transparent pixel's black doesn't darken it.
+    #[test]
+    fn a_partly_selected_transparent_pixel_takes_the_fills_colour_not_black() {
+        let mut px = [0.4, 0.5, 0.7, 1.0];
+        blend_by_coverage(&RGBA, false, &mut px, &[0.0, 0.0, 0.0, 0.0], 0.5);
+        assert_eq!(px, [0.4, 0.5, 0.7, 0.5]);
+    }
+
+    /// Over an opaque pixel the blend is the plain mix by coverage, as before.
+    #[test]
+    fn over_an_opaque_pixel_the_fill_mixes_by_coverage() {
+        let mut px = [0.4, 0.6, 0.8, 1.0];
+        blend_by_coverage(&RGBA, false, &mut px, &[0.0, 0.2, 0.4, 1.0], 0.25);
+        for (v, want) in px.iter().zip([0.1, 0.3, 0.5, 1.0]) {
+            assert!((v - want).abs() < 1e-6, "{px:?}");
+        }
+    }
+
+    /// With transparency locked the original alpha stays and the colours mix by coverage.
+    #[test]
+    fn locked_transparency_keeps_the_original_alpha() {
+        let mut px = [1.0, 1.0, 1.0, 1.0];
+        blend_by_coverage(&RGBA, true, &mut px, &[0.0, 0.0, 0.0, 0.3], 0.5);
+        assert_eq!(px, [0.5, 0.5, 0.5, 0.3]);
+    }
+}
+
 fn apply_content_aware_fill(s: &mut Session, label: &str, id: LayerId, output: &str, fmt: PixelFormat, window: Rect, done: FilledWindow) -> Result<Value> {
     let n = fmt.channels();
     let (w, h) = (window.width() as usize, window.height() as usize);
@@ -963,10 +1023,7 @@ fn apply_content_aware_fill(s: &mut Session, label: &str, id: LayerId, output: &
         let surf = writable_surface(doc, target)?;
         // The fill blended in by the coverage (elsewhere it is the original).
         for (k, &(i, c)) in selected.iter().enumerate() {
-            for ch in 0..n {
-                let (j, o) = (i * n + ch, k * n + ch);
-                filled[j] = if keep_alpha && ch == fmt.mode.color_channels() { original[o] } else { original[o] + (filled[j] - original[o]) * c };
-            }
+            blend_by_coverage(&fmt, keep_alpha, &mut filled[i * n..(i + 1) * n], &original[k * n..(k + 1) * n], c);
         }
         surf.write_region(window, &filled);
         if deselect {
