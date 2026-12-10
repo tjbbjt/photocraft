@@ -22,7 +22,10 @@ const MIN_CELLS: u32 = 24;
 const MAX_WIDTH_SHARE: f32 = 0.25;
 /// Cells of sky kept around a copied cloud (its soft edge), and between stamps.
 const MARGIN: usize = 2;
-/// Cells kept between the picture and a stamp.
+/// Cells kept between the picture's clear sky and a stamp: a stamp never meets clear sky of the
+/// picture (it would end in a flat cut along the old edge, a cloud where the picture has none),
+/// and a cloud over the edge fades out over as many cells toward it. Beside the picture's cloud a
+/// stamp may come up to the picture, so a strip beside cut clouds gets whole clouds too.
 const AWAY: usize = 4 * MARGIN;
 /// Placement tries per stamp the stretch has room for.
 const TRIES: usize = 40;
@@ -101,6 +104,8 @@ struct Cells<'a> {
     cloudiness: &'a [f32],
     top: &'a [i32],
     dims: (usize, usize, usize),
+    /// How far each cell is from the picture's clear sky, 0 at it to 1 at the keep-away distance.
+    fade: &'a [f32],
 }
 
 impl Cells<'_> {
@@ -124,6 +129,15 @@ impl Cells<'_> {
             }
         }
         (n > 0).then(|| sum.map(|v| v / n as f32))
+    }
+
+    /// The hole's clear sky around cells `r`, looked for farther out (by the rect's size, twice)
+    /// when the fill there is all mush; then the picture's sky there.
+    fn sky_around(&self, (x0, y0, x1, y1): CellRect) -> Option<[f32; 3]> {
+        let (rw, rh) = (x1 - x0, y1 - y0);
+        (0..3)
+            .find_map(|k| self.mean_sky((x0.saturating_sub(k * rw), y0.saturating_sub(k * rh), x1 + k * rw, y1 + k * rh), true))
+            .or_else(|| self.mean_sky((x0.saturating_sub(2 * rw), y0.saturating_sub(2 * rh), x1 + 2 * rw, y1 + 2 * rh), false))
     }
 
     /// Where cloud `id` (cells within `b`) is cut by a margin: the way into the margin (one of
@@ -284,19 +298,26 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
         return stamped;
     }
     let mut rng = Rng::new(seed ^ 0xC10D_5EED);
-    let cells = Cells { f, lw, lh, small: &small, known: &known, hole: &hole, cloudiness: &cloudiness, top: &top, dims: (w, h, ch) };
+    // How far each cell is from the picture's clear sky (cells of the picture above the horizon
+    // that are not cloud).
+    let keep = edge.div_ceil(f).max(AWAY);
+    let clear_sky: Vec<bool> = (0..lw * lh).map(|c| known[c] && height(c) > 0.0 && cloudiness[c] < 0.5).collect();
+    let from_clear = steps_from(&clear_sky, lw, lh, keep);
+    let fade: Vec<f32> = from_clear.iter().map(|&d| smooth((d as f32 - 1.0) / (keep as f32 - 1.0).max(1.0))).collect();
+    let cells = Cells { f, lw, lh, small: &small, known: &known, hole: &hole, cloudiness: &cloudiness, top: &top, dims: (w, h, ch), fade: &fade };
     // Clouds the picture's edge cuts along a margin go on past it first.
     let cut_clouds: Vec<CutCloud> = (0..sizes.len())
         .filter(|&k| cut[k] && sizes[k] >= MIN_CELLS && grey(k) && mixed(k))
         .map(|k| CutCloud { id: k as u32, cells: bounds[k], lum: lum(k) })
         .collect();
     let capped = caps(img, px, &cells, (&split, &ids), &cut_clouds, &mut clouds, &mut rng);
-    // Where stamps may go: filled sky clear of the horizon and well away from the picture (near
-    // it, cut clouds go on and the fill follows the picture). What the fill put there is drawn
-    // over: it was often cloud-like mush, and leaving room only where the fill was clear sky
-    // left none.
-    let near_picture = super::levels::dilate_mask(&hole.iter().map(|o| !o).collect::<Vec<_>>(), lw, lh, (edge.div_ceil(f)).max(AWAY));
-    let mut free: Vec<bool> = (0..lw * lh).map(|c| hole[c] && !near_picture[c] && height(c) > clear).collect();
+    // Where stamps may go: filled sky clear of the horizon and well away from the picture's clear
+    // sky (a stamp there met it in a flat cut, a cloud where the picture has blue sky). Beside the
+    // picture's cloud a stamp may come up to the picture: a strip beside cut clouds is seeded with
+    // whole clouds instead of only the cut clouds drawn on, which ended in straight edges. What
+    // the fill put there is drawn over: it was often cloud-like mush, and leaving room only where
+    // the fill was clear sky left none.
+    let mut free: Vec<bool> = (0..lw * lh).map(|c| hole[c] && from_clear[c] >= keep && height(c) > clear).collect();
     for &(dx0, dy0, cw, chh) in &capped {
         take(&mut free, (dx0, dy0, cw, chh), lw, lh);
         stamped.push([dx0 * f, dy0 * f, ((dx0 + cw) * f).min(w), ((dy0 + chh) * f).min(h)]);
@@ -346,23 +367,11 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
         if !(dy0..dy0 + chh).all(|y| (dx0..dx0 + cw).all(|x| free[y * lw + x])) {
             continue;
         }
-        // The skies around the cloud where it is and where it goes: the stamp takes the new one's light.
-        let mean_sky = |x0: usize, y0: usize, x1: usize, y1: usize, from_hole: bool| -> Option<[f32; 3]> {
-            let (mut sum, mut n) = ([0.0f32; 3], 0usize);
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let c = y * lw + x;
-                    if ((from_hole && hole[c]) || (!from_hole && known[c])) && cloudiness[c] < 0.1 {
-                        sum.iter_mut().zip(&small[c * 3..c * 3 + 3]).for_each(|(a, v)| *a += v);
-                        n += 1;
-                    }
-                }
-            }
-            (n > 0).then(|| sum.map(|v| v / n as f32))
-        };
-        let (Some(from_sky), Some(to_sky)) = (mean_sky(sx0, sy0, sx1, sy1, false), mean_sky(dx0, dy0, dx0 + cw, dy0 + chh, true)) else { continue };
+        // The skies around the cloud where it is and where it goes: the stamp takes the new one's
+        // light (from farther round when the fill under it is all mush, as beside cut clouds).
+        let (Some(from_sky), Some(to_sky)) = (cells.mean_sky((sx0, sy0, sx1, sy1), false), cells.sky_around((dx0, dy0, dx0 + cw, dy0 + chh))) else { continue };
         let one = Stamp { id: cloud.id, src: (sx0, sy0, sx1, sy1), dst: (dx0, dy0, cw, chh), mirror, light, skies: (from_sky, to_sky) };
-        draw(img, px, (w, h, ch), f, (&split, &ids), &one);
+        draw(img, px, (w, h, ch), f, (&split, &ids), &fade, &one);
         take(&mut free, (dx0, dy0, cw, chh), lw, lh);
         clouds[k].uses += 1;
         last = cloud.id;
@@ -414,9 +423,9 @@ fn caps(img: &mut [f32], px: &[Px], cells: &Cells, (split, ids): (&Split, &[u32]
         let (cx, cy) = (mx as f32 + way.0 as f32 * CAP_INTO * depth, my as f32 + way.1 as f32 * CAP_INTO * depth);
         let dx0 = (cx - cw as f32 / 2.0).round().clamp(0.0, (lw - cw) as f32) as usize;
         let dy0 = (cy - chh as f32 / 2.0).round().clamp(0.0, (lh - chh) as f32) as usize;
-        let (Some(from_sky), Some(to_sky)) = (cells.mean_sky(src, false), cells.mean_sky((dx0, dy0, dx0 + cw, dy0 + chh), true)) else { continue };
+        let (Some(from_sky), Some(to_sky)) = (cells.mean_sky(src, false), cells.sky_around((dx0, dy0, dx0 + cw, dy0 + chh))) else { continue };
         let one = Stamp { id: cloud.id, src, dst: (dx0, dy0, cw, chh), mirror: rng.next() & 1 == 1, light: 1.0, skies: (from_sky, to_sky) };
-        draw(img, px, cells.dims, cells.f, (split, ids), &one);
+        draw(img, px, cells.dims, cells.f, (split, ids), cells.fade, &one);
         library[k].uses += 1;
         placed.push((dx0, dy0, cw, chh));
     }
@@ -451,10 +460,11 @@ pub(super) fn tinted(mean: [f32; 3], sky: [f32; 3]) -> f32 {
 
 /// Draws `stamp` at full size, `f` px a cell of the reduced picture whose cloud labels are `ids`.
 /// Its matte is its cloudiness (by `split`), faded out over a cell past the cloud's own cells (so
-/// a neighbouring cloud in the margin stays behind) and over the stamp's border.
-fn draw(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize), f: usize, (split, ids): (&Split, &[u32]), stamp: &Stamp) {
+/// a neighbouring cloud in the margin stays behind), over the stamp's border, and by `fade` (per
+/// cell, smoothed between cell centres) toward the picture's clear sky.
+fn draw(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize), f: usize, (split, ids): (&Split, &[u32]), fade: &[f32], stamp: &Stamp) {
     let Stamp { id, src, dst, mirror, light, skies } = *stamp;
-    let lw = w.div_ceil(f);
+    let (lw, lh) = (w.div_ceil(f), h.div_ceil(f));
     let (sx0, sy0, sx1, sy1) = (src.0 * f, src.1 * f, (src.2 * f).min(w), (src.3 * f).min(h));
     let (dx0, dy0, dw, dh) = (dst.0 * f, dst.1 * f, (dst.2 * f).min(w - dst.0 * f), (dst.3 * f).min(h - dst.1 * f));
     let (sw, sh) = ((sx1 - sx0) as f32, (sy1 - sy0) as f32);
@@ -488,7 +498,10 @@ fn draw(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize), f: usize,
             let sx = sx0 as f32 + if mirror { 1.0 - u } else { u } * sw;
             let (qx, qy) = ((sx as usize).min(w - 1), (sy as usize).min(h - 1));
             let q = qy * w + qx;
-            let edge = (u.min(1.0 - u).min(v.min(1.0 - v)) * 8.0).min(1.0);
+            let edge = (u.min(1.0 - u).min(v.min(1.0 - v)) * 8.0).min(1.0) * between(fade, lw, lh, f, x, y);
+            if edge <= 0.0 {
+                continue;
+            }
             pixel[..ch.min(8)].copy_from_slice(&img[q * ch..q * ch + ch.min(8)]);
             let a = split.cloudiness(&pixel, ch.min(8), 0) * belongs(sx, sy) * edge;
             if a <= 0.0 {
@@ -501,4 +514,49 @@ fn draw(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize), f: usize,
             }
         }
     }
+}
+
+/// Smoothstep of `t` clamped to 0..=1.
+fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Steps (eight ways) from each of `lw` × `lh` cells to the nearest one set in `from`, up to `most`
+/// (and `most` where none is nearer).
+fn steps_from(from: &[bool], lw: usize, lh: usize, most: usize) -> Vec<usize> {
+    let mut d = vec![most; lw * lh];
+    let mut queue = std::collections::VecDeque::new();
+    for (c, _) in from.iter().enumerate().filter(|(_, s)| **s) {
+        d[c] = 0;
+        queue.push_back(c);
+    }
+    while let Some(c) = queue.pop_front() {
+        let next = d[c] + 1;
+        if next >= most {
+            continue;
+        }
+        let (cx, cy) = (c % lw, c / lw);
+        for ny in cy.saturating_sub(1)..=(cy + 1).min(lh - 1) {
+            for nx in cx.saturating_sub(1)..=(cx + 1).min(lw - 1) {
+                let n = ny * lw + nx;
+                if d[n] > next {
+                    d[n] = next;
+                    queue.push_back(n);
+                }
+            }
+        }
+    }
+    d
+}
+
+/// `field` (one value a cell of `f` px, `lw` × `lh`) at pixel (`x`, `y`), between the cells' middles.
+fn between(field: &[f32], lw: usize, lh: usize, f: usize, x: usize, y: usize) -> f32 {
+    let fx = ((x as f32 + 0.5) / f as f32 - 0.5).max(0.0);
+    let fy = ((y as f32 + 0.5) / f as f32 - 0.5).max(0.0);
+    let (ix, iy) = ((fx as usize).min(lw - 1), (fy as usize).min(lh - 1));
+    let (jx, jy) = ((ix + 1).min(lw - 1), (iy + 1).min(lh - 1));
+    let (tx, ty) = ((fx - ix as f32).clamp(0.0, 1.0), (fy - iy as f32).clamp(0.0, 1.0));
+    let at = |x: usize, y: usize| field[y * lw + x];
+    (at(ix, iy) * (1.0 - tx) + at(jx, iy) * tx) * (1.0 - ty) + (at(ix, jy) * (1.0 - tx) + at(jx, jy) * tx) * ty
 }

@@ -264,14 +264,18 @@ impl SkyModel {
                         if fill[i] <= 0.0 || sky(p) <= 0.0 {
                             continue;
                         }
+                        // Each pixel counts as much as it is fill: those at the picture's edge were brought to its
+                        // tone, and counted in full they set a correction their block's deeper pixels didn't
+                        // need (a dark dip a few px into the fill all along its edge).
+                        let wt = f64::from(fill[i].min(1.0));
                         let a = &mut row[x / b];
-                        a[4] += 1.0;
+                        a[4] += wt;
                         let d = off(img, i, p);
                         if clear(&d) {
                             for (sum, v) in a.iter_mut().zip(d) {
-                                *sum += f64::from(v);
+                                *sum += f64::from(v) * wt;
                             }
-                            a[3] += 1.0;
+                            a[3] += wt;
                         }
                     }
                 }
