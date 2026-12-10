@@ -51,6 +51,11 @@ const CAP_COVER: f32 = 1.2;
 const CAP_INTO: f32 = 0.3;
 const CAP_SCALE: (f32, f32) = (0.3, 3.0);
 const MIN_CAP_CELLS: usize = 3;
+/// A cloud is cut by the edge only where the edge runs through its body: the cut is at least this
+/// share of the cloud's width [`INWARD`] cells in from it. A rounded top that just touches the
+/// edge (a cut of a few cells where the cloud is wide below) is whole, and gets no cloud past it.
+const MIN_CUT_SHARE: f32 = 0.6;
+const INWARD: i32 = 3;
 
 /// Cells of the reduced picture: x0, y0, x1, y1 (end exclusive), or an origin and a size.
 type CellRect = (usize, usize, usize, usize);
@@ -140,10 +145,12 @@ impl Cells<'_> {
             .or_else(|| self.mean_sky((x0.saturating_sub(2 * rw), y0.saturating_sub(2 * rh), x1 + 2 * rw, y1 + 2 * rh), false))
     }
 
-    /// Where cloud `id` (cells within `b`) is cut by a margin: the way into the margin (one of
-    /// the four), and the cells along the cut (end exclusive). `None` when it isn't cut by the
-    /// hole, or the hole that way is inside the picture (the fill finishes a cloud there).
-    fn cut_side(&self, ids: &[u32], id: u32, b: CellRect) -> Option<(Way, CellRect)> {
+    /// Each way cloud `id` (cells within `b`) is cut by a margin: the way into the margin (one of
+    /// the four), and the cells along the cut (end exclusive). A way is left out when the hole
+    /// there is inside the picture (the fill finishes a cloud there), when the cut is shorter than
+    /// [`MIN_CAP_CELLS`], or when the edge only grazes the cloud ([`MIN_CUT_SHARE`]). A cloud cut
+    /// on two sides (the corner of a panorama) goes on past both.
+    fn cut_sides(&self, ids: &[u32], id: u32, b: CellRect) -> Vec<(Way, CellRect)> {
         const WAYS: [Way; 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
         let (lw, lh) = (self.lw as i32, self.lh as i32);
         let off = |c: usize, (dx, dy): Way| -> Option<usize> {
@@ -151,24 +158,45 @@ impl Cells<'_> {
             (x >= 0 && y >= 0 && x < lw && y < lh).then(|| (y * lw + x) as usize)
         };
         let cells: Vec<usize> = (b.1..b.3).flat_map(|y| (b.0..b.2).map(move |x| y * self.lw + x)).filter(|&c| ids[c] == id).collect();
-        let cut_by = |way| cells.iter().filter(|&&c| off(c, way).is_some_and(|n| !self.known[n])).count();
-        let way = WAYS.into_iter().max_by_key(|&w| cut_by(w)).filter(|&w| cut_by(w) > 0)?;
-        let mut seg = (usize::MAX, usize::MAX, 0usize, 0usize);
-        for &c in cells.iter().filter(|&&c| off(c, way).is_some_and(|n| !self.known[n])) {
-            let (x, y) = (c % self.lw, c / self.lw);
-            seg = (seg.0.min(x), seg.1.min(y), seg.2.max(x + 1), seg.3.max(y + 1));
-        }
-        // Out from the cut's middle: the hole runs to the border (a margin), or meets the picture again.
-        let mut at = ((seg.1 + seg.3) / 2) * self.lw + (seg.0 + seg.2) / 2;
-        let mut in_hole = false;
-        while let Some(n) = off(at, way) {
-            if self.known[n] && in_hole {
-                return None;
+        let mut sides = Vec::new();
+        for way in WAYS {
+            let cut: Vec<usize> = cells.iter().copied().filter(|&c| off(c, way).is_some_and(|n| !self.known[n])).collect();
+            if cut.len() < MIN_CAP_CELLS {
+                continue;
             }
-            in_hole |= !self.known[n];
-            at = n;
+            let mut seg = (usize::MAX, usize::MAX, 0usize, 0usize);
+            for &c in &cut {
+                let (x, y) = (c % self.lw, c / self.lw);
+                seg = (seg.0.min(x), seg.1.min(y), seg.2.max(x + 1), seg.3.max(y + 1));
+            }
+            // The cloud's width a few cells in from the cut, across the way.
+            let inner = cut.iter().filter(|&&c| off(c, (-way.0 * INWARD, -way.1 * INWARD)).is_some_and(|n| ids[n] == id)).count();
+            let across = if way.0 != 0 {
+                let x = (seg.0 + seg.2) as i32 / 2 - way.0 * INWARD;
+                (b.1..b.3).filter(|&y| x >= 0 && x < lw && ids[y * self.lw + x as usize] == id).count()
+            } else {
+                let y = (seg.1 + seg.3) as i32 / 2 - way.1 * INWARD;
+                (b.0..b.2).filter(|&x| y >= 0 && y < lh && ids[y as usize * self.lw + x] == id).count()
+            };
+            if inner < MIN_CAP_CELLS || (cut.len() as f32) < MIN_CUT_SHARE * across as f32 {
+                continue;
+            }
+            // Out from the cut's middle: the hole runs to the border (a margin), or meets the picture again.
+            let mut at = ((seg.1 + seg.3) / 2) * self.lw + (seg.0 + seg.2) / 2;
+            let (mut in_hole, mut inside) = (false, false);
+            while let Some(n) = off(at, way) {
+                if self.known[n] && in_hole {
+                    inside = true;
+                    break;
+                }
+                in_hole |= !self.known[n];
+                at = n;
+            }
+            if in_hole && !inside {
+                sides.push((way, seg));
+            }
         }
-        in_hole.then_some((way, seg))
+        sides
     }
 }
 
@@ -400,34 +428,37 @@ fn caps(img: &mut [f32], px: &[Px], cells: &Cells, (split, ids): (&Split, &[u32]
     let (lw, lh) = (cells.lw, cells.lh);
     let mut placed = Vec::new();
     for &CutCloud { id, cells: b, lum } in cut {
-        let Some((way, seg)) = cells.cut_side(ids, id, b) else { continue };
-        let along = if way.0 != 0 { seg.3 - seg.1 } else { seg.2 - seg.0 };
-        if along < MIN_CAP_CELLS {
-            continue;
+        for (way, seg) in cells.cut_sides(ids, id, b) {
+            let along = if way.0 != 0 { seg.3 - seg.1 } else { seg.2 - seg.0 };
+            if along < MIN_CAP_CELLS {
+                continue;
+            }
+            let (mx, my) = ((seg.0 + seg.2) / 2, (seg.1 + seg.3) / 2);
+            let here = cells.height(my * lw + mx).max(1.0);
+            let fit = |c: &Cloud| (c.height / here).ln().abs() + 4.0 * (c.lum - lum).abs();
+            let Some(k) = (0..library.len()).filter(|&k| library[k].uses <= MAX_USES).min_by(|&a, &b| fit(&library[a]).total_cmp(&fit(&library[b]))) else {
+                return placed;
+            };
+            let cloud = library[k];
+            let (b0, b1, b2, b3) = cloud.bounds;
+            let src = (b0.saturating_sub(MARGIN), b1.saturating_sub(MARGIN), (b2 + MARGIN).min(lw), (b3 + MARGIN).min(lh));
+            let extent = (if way.0 != 0 { b3 - b1 } else { b2 - b0 }).max(1);
+            let scale = (along as f32 * CAP_COVER / extent as f32).clamp(CAP_SCALE.0, CAP_SCALE.1);
+            let (cw, chh) = (((src.2 - src.0) as f32 * scale).round() as usize, ((src.3 - src.1) as f32 * scale).round() as usize);
+            if cw < 2 || chh < 2 || cw > lw || chh > lh {
+                continue;
+            }
+            // The cut's middle moved into the margin by part of the cloud's depth that way.
+            let depth = (if way.0 != 0 { cw } else { chh }) as f32;
+            let (cx, cy) = (mx as f32 + way.0 as f32 * CAP_INTO * depth, my as f32 + way.1 as f32 * CAP_INTO * depth);
+            let dx0 = (cx - cw as f32 / 2.0).round().clamp(0.0, (lw - cw) as f32) as usize;
+            let dy0 = (cy - chh as f32 / 2.0).round().clamp(0.0, (lh - chh) as f32) as usize;
+            let (Some(from_sky), Some(to_sky)) = (cells.mean_sky(src, false), cells.sky_around((dx0, dy0, dx0 + cw, dy0 + chh))) else { continue };
+            let one = Stamp { id: cloud.id, src, dst: (dx0, dy0, cw, chh), mirror: rng.next() & 1 == 1, light: 1.0, skies: (from_sky, to_sky) };
+            draw(img, px, cells.dims, cells.f, (split, ids), cells.fade, &one);
+            library[k].uses += 1;
+            placed.push((dx0, dy0, cw, chh));
         }
-        let (mx, my) = ((seg.0 + seg.2) / 2, (seg.1 + seg.3) / 2);
-        let here = cells.height(my * lw + mx).max(1.0);
-        let fit = |c: &Cloud| (c.height / here).ln().abs() + 4.0 * (c.lum - lum).abs();
-        let Some(k) = (0..library.len()).filter(|&k| library[k].uses <= MAX_USES).min_by(|&a, &b| fit(&library[a]).total_cmp(&fit(&library[b]))) else { break };
-        let cloud = library[k];
-        let (b0, b1, b2, b3) = cloud.bounds;
-        let src = (b0.saturating_sub(MARGIN), b1.saturating_sub(MARGIN), (b2 + MARGIN).min(lw), (b3 + MARGIN).min(lh));
-        let extent = (if way.0 != 0 { b3 - b1 } else { b2 - b0 }).max(1);
-        let scale = (along as f32 * CAP_COVER / extent as f32).clamp(CAP_SCALE.0, CAP_SCALE.1);
-        let (cw, chh) = (((src.2 - src.0) as f32 * scale).round() as usize, ((src.3 - src.1) as f32 * scale).round() as usize);
-        if cw < 2 || chh < 2 || cw > lw || chh > lh {
-            continue;
-        }
-        // The cut's middle moved into the margin by part of the cloud's depth that way.
-        let depth = (if way.0 != 0 { cw } else { chh }) as f32;
-        let (cx, cy) = (mx as f32 + way.0 as f32 * CAP_INTO * depth, my as f32 + way.1 as f32 * CAP_INTO * depth);
-        let dx0 = (cx - cw as f32 / 2.0).round().clamp(0.0, (lw - cw) as f32) as usize;
-        let dy0 = (cy - chh as f32 / 2.0).round().clamp(0.0, (lh - chh) as f32) as usize;
-        let (Some(from_sky), Some(to_sky)) = (cells.mean_sky(src, false), cells.sky_around((dx0, dy0, dx0 + cw, dy0 + chh))) else { continue };
-        let one = Stamp { id: cloud.id, src, dst: (dx0, dy0, cw, chh), mirror: rng.next() & 1 == 1, light: 1.0, skies: (from_sky, to_sky) };
-        draw(img, px, cells.dims, cells.f, (split, ids), cells.fade, &one);
-        library[k].uses += 1;
-        placed.push((dx0, dy0, cw, chh));
     }
     placed
 }

@@ -1293,6 +1293,27 @@ fn a_tone_that_changes_along_the_edge_leaves_no_line() {
     }
 }
 
+/// A fill a little darker over its last few px before the picture (a dark line along a panorama's edge) takes the
+/// picture's tone right up to it.
+#[test]
+fn a_dark_line_at_the_edge_of_the_fill_is_taken_off() {
+    let (w, h, edge) = (300usize, 400usize, 150usize);
+    let px: Vec<Px> = (0..w * h).map(|i| if i % w < edge { Px::Hole } else { Px::Source }).collect();
+    let mut img = vec![0.0f32; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let base = [0.22, 0.3, 0.5];
+            let dip = if x < edge && edge - x <= 8 { 0.04 * (1.0 - (edge - x - 1) as f32 / 8.0) } else { 0.0 };
+            img[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&base.map(|v| v - dip));
+        }
+    }
+    super::sky_edges::finish(&mut img, &px, (w, h, 3), &vec![h as i32; w], 2);
+    let at = |x: usize, y: usize| img[(y * w + x) * 3];
+    for y in [100, 200, 300] {
+        assert!((at(edge - 1, y) - at(edge, y)).abs() < 0.01, "row {y}: {} beside the picture's {}", at(edge - 1, y), at(edge, y));
+    }
+}
+
 /// A tall cloud on a panorama's edge leaves no line of the fill unmatched: the rows beside the
 /// cloud take the picture's tone as the clear rows do, so the fill shows no streak.
 #[test]

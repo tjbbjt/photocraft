@@ -30,6 +30,11 @@ const WIDEN: usize = 4;
 /// edge, and the near pass takes it off within a short way of the edge.
 const NEAR_SHARE: usize = 8;
 const NEAR_ALONG: usize = 12;
+/// The last pass, at the edge itself: the fill measured over its first [`EDGE_FILL_ACROSS`] px only and met within
+/// twice the px the picture is measured over. The fill came out a little darker over its last several px before the
+/// picture (a dark line along a panorama's edge) and measured over as many px as the picture, that line barely moved
+/// the tone.
+const EDGE_FILL_ACROSS: usize = 3;
 /// Px either side of the edge the tone difference is measured over, at least.
 const ACROSS: usize = 6;
 /// Below this cloudiness a pixel is clear sky for the tone difference.
@@ -61,6 +66,8 @@ struct Sky<'a> {
     top: &'a [i32],
     gap: usize,
     across: usize,
+    /// Px of the fill the tone difference is measured over (at most `across`).
+    fill_across: usize,
     reach: usize,
     /// Rows down to the lowest horizon: nothing below it is sky.
     rows: usize,
@@ -86,13 +93,27 @@ pub(super) fn finish(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usiz
     let wide = meet_edges(img, px, (w, h, ch), top, (gap, reach, ALONG.max(reach / 2)));
     let near_reach = (reach / NEAR_SHARE).max(MIN_REACH);
     let near = meet_edges(img, px, (w, h, ch), top, (gap, near_reach, NEAR_ALONG.max(near_reach / 2)));
-    wide.max(near)
+    let at_edge = meet_edges_measured(img, px, (w, h, ch), top, (gap, 2 * gap.max(ACROSS), NEAR_ALONG), EDGE_FILL_ACROSS);
+    wide.max(near).max(at_edge)
 }
 
 /// One pass of [`finish`]: the tone at the edge measured, averaged `along` lines of the edge, and met within `reach`
 /// px of it.
-fn meet_edges(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize), top: &[i32], (gap, reach, along): (usize, usize, usize)) -> usize {
+fn meet_edges(img: &mut [f32], px: &[Px], dims: (usize, usize, usize), top: &[i32], (gap, reach, along): (usize, usize, usize)) -> usize {
+    meet_edges_measured(img, px, dims, top, (gap, reach, along), usize::MAX)
+}
+
+/// [`meet_edges`] with the fill measured over at most `fill_across` px.
+fn meet_edges_measured(
+    img: &mut [f32],
+    px: &[Px],
+    (w, h, ch): (usize, usize, usize),
+    top: &[i32],
+    (gap, reach, along): (usize, usize, usize),
+    fill_across: usize,
+) -> usize {
     let across = gap.max(ACROSS);
+    let fill_across = fill_across.clamp(1, across);
     let rows = top.iter().map(|&t| t.clamp(0, h as i32) as usize).max().unwrap_or(0);
     let sky = |x: usize, y: usize| (y + 2 * across) < top[x].max(0) as usize;
     let samples: Vec<usize> = (0..rows)
@@ -103,7 +124,7 @@ fn meet_edges(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize), top
         .collect();
     // No split (a clear sky, or an overcast one): no cloud is told apart, and only the tone is met.
     let split = Split::of(img, ch, &samples);
-    let s = Sky { px, w, ch, top, gap, across, reach, rows, split };
+    let s = Sky { px, w, ch, top, gap, across, fill_across, reach, rows, split };
     let mut along_rows = s.rows_way(img);
     let mut along_columns = s.columns_way(img);
     average_along(&mut along_rows.edges, along);
@@ -138,17 +159,22 @@ impl Sky<'_> {
     fn measure(&self, img: &[f32], at: usize, side: i64, (pos, len, step): (usize, usize, usize)) -> Option<[f32; 3]> {
         let (mut pic, mut fill) = ([0.0f32; 3], [0.0f32; 3]);
         let index = |k: i64| -> Option<usize> { (0..len as i64).contains(&k).then(|| at.wrapping_add_signed((k - pos as i64) as isize * step as isize)) };
+        let clear = |i: usize| self.is_sky(i) && self.cloud(img, i) <= CLEAR;
         for k in 0..self.across {
             let pi = index(pos as i64 + side * (self.gap + k) as i64)?;
-            let fi = index(pos as i64 - side * (1 + k) as i64)?;
-            let clear = |i: usize| self.is_sky(i) && self.cloud(img, i) <= CLEAR;
-            if !is_picture(self.px[pi]) || self.px[fi] != Px::Hole || !clear(pi) || !clear(fi) {
+            if !is_picture(self.px[pi]) || !clear(pi) {
                 return None;
             }
             pic.iter_mut().zip(self.rgb(img, pi)).for_each(|(a, v)| *a += v);
+        }
+        for k in 0..self.fill_across {
+            let fi = index(pos as i64 - side * (1 + k) as i64)?;
+            if self.px[fi] != Px::Hole || !clear(fi) {
+                return None;
+            }
             fill.iter_mut().zip(self.rgb(img, fi)).for_each(|(a, v)| *a += v);
         }
-        Some([0, 1, 2].map(|c| (pic[c] - fill[c]) / self.across as f32))
+        Some([0, 1, 2].map(|c| pic[c] / self.across as f32 - fill[c] / self.fill_across as f32))
     }
 
     /// The edges of one line: its picture pixels of the sky with a hole pixel before or after.
