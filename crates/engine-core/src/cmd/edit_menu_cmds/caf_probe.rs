@@ -70,11 +70,9 @@ fn luma(px: &[[f32; 4]]) -> Vec<f32> {
 fn steps(from: &[bool], within: &[bool], (w, h): (usize, usize), most: u8) -> Vec<u8> {
     let mut d = vec![u8::MAX; w * h];
     let mut queue = std::collections::VecDeque::new();
-    for i in 0..w * h {
-        if from[i] {
-            d[i] = 0;
-            queue.push_back(i);
-        }
+    for (i, _) in from.iter().enumerate().take(w * h).filter(|(_, f)| **f) {
+        d[i] = 0;
+        queue.push_back(i);
     }
     while let Some(i) = queue.pop_front() {
         let next = d[i].saturating_add(1);
@@ -153,6 +151,32 @@ fn percentiles(mut v: Vec<f32>) -> (f32, f32) {
 /// Measures the fill in `px` (`w` × `h`), filled where `fill` is set.
 fn measure(px: &[[f32; 4]], fill: &[bool], (w, h): (usize, usize)) -> Measures {
     let l = luma(px);
+    let edge = edge_measures(&l, fill, (w, h));
+    let (lines_fill, longest_fill, lines_picture) = long_lines(&l, fill, (w, h));
+    let (blotch_fill, blotch_picture, worst) = blotch(&l, fill, (w, h));
+    let (straight_fill, straight_picture) = straight_runs(&l, fill, (w, h));
+    let filled = fill.iter().filter(|f| **f).count().max(1) as f32;
+    let pictured = (w * h).saturating_sub(filled as usize).max(1) as f32;
+    Measures {
+        step: edge.0,
+        line: edge.1,
+        line_abs: edge.2,
+        edge_blocks: edge.3,
+        blotch_fill,
+        blotch_picture,
+        straight_fill: straight_fill as f32 * 1000.0 / filled,
+        straight_picture: straight_picture as f32 * 1000.0 / pictured,
+        seam: edge.4,
+        texture: edge.5,
+        lines_fill,
+        lines_picture,
+        longest_fill,
+        worst,
+    }
+}
+
+/// The edge's numbers (see the module's notes): step, line, |line|, blocks measured, seam, texture.
+fn edge_measures(l: &[f32], fill: &[bool], (w, h): (usize, usize)) -> (f32, f32, f32, usize, f32, f32) {
     let picture: Vec<bool> = fill.iter().map(|f| !f).collect();
     let into_fill = steps(&picture, fill, (w, h), 32);
     let into_picture = steps(fill, &picture, (w, h), 32);
@@ -161,18 +185,18 @@ fn measure(px: &[[f32; 4]], fill: &[bool], (w, h): (usize, usize)) -> Measures {
     let (ew, eh) = (w.div_ceil(E), h.div_ceil(E));
     let mut sums = vec![[0f64; 7]; ew * eh]; // near sum, n; mid sum, n; picture sum, sum of squares, n
     let mut bands = vec![[0f64; 6]; ew * eh]; // fill within 32 px: sum, squares, n; picture within 32 px: the same
-    for i in 0..w * h {
+    for (i, &is_fill) in fill.iter().enumerate().take(w * h) {
         let b = (i / w / E) * ew + (i % w) / E;
         let v = f64::from(l[i]);
         let band = &mut bands[b];
-        let d = if fill[i] { into_fill[i] } else { into_picture[i] };
+        let d = if is_fill { into_is_fill } else { into_picture[i] };
         if (1..=32).contains(&d) {
-            let k = if fill[i] { 0 } else { 3 };
+            let k = if is_fill { 0 } else { 3 };
             (band[k], band[k + 1], band[k + 2]) = (band[k] + v, band[k + 1] + v * v, band[k + 2] + 1.0);
         }
         let s = &mut sums[b];
-        if fill[i] {
-            match into_fill[i] {
+        if is_fill {
+            match into_is_fill {
                 1..=4 => (s[0], s[1]) = (s[0] + v, s[1] + 1.0),
                 9..=16 => (s[2], s[3]) = (s[2] + v, s[3] + 1.0),
                 _ => {}
@@ -211,7 +235,12 @@ fn measure(px: &[[f32; 4]], fill: &[bool], (w, h): (usize, usize)) -> Measures {
             textures.push((sf / sp) as f32);
         }
     }
-    let (lines_fill, longest_fill, lines_picture) = long_lines(&l, fill, (w, h));
+    ((step / per) as f32, (line / per) as f32, (line_abs / per) as f32, edge_blocks, (seam / seams.max(1) as f64) as f32, percentiles(textures).0)
+}
+
+/// Blotchiness (see the module's notes): the fill's and the picture's percentiles, and the middle of the fill's
+/// blotchiest smooth block.
+fn blotch(l: &[f32], fill: &[bool], (w, h): (usize, usize)) -> ((f32, f32), (f32, f32), (usize, usize)) {
     // Blotch: per 16 px block wholly fill or wholly picture, its mean and spread; a smooth block (sky) against the
     // mean of its smooth neighbours of the same kind.
     const B: usize = 16;
@@ -265,6 +294,11 @@ fn measure(px: &[[f32; 4]], fill: &[bool], (w, h): (usize, usize)) -> Measures {
             }
         }
     }
+    (percentiles(in_fill), percentiles(in_picture), worst.1)
+}
+
+/// Pixels on straight runs (see the module's notes), in the fill and in the picture.
+fn straight_runs(l: &[f32], fill: &[bool], (w, h): (usize, usize)) -> (usize, usize) {
     // Straight: runs of 48 px or more along a step of brightness, across (between two rows) and down.
     const RUN: usize = 48;
     const EDGE: f32 = 0.025;
@@ -324,24 +358,7 @@ fn measure(px: &[[f32; 4]], fill: &[bool], (w, h): (usize, usize)) -> Measures {
         }
         count(run, kind);
     }
-    let filled = fill.iter().filter(|f| **f).count().max(1) as f32;
-    let pictured = (w * h).saturating_sub(filled as usize).max(1) as f32;
-    Measures {
-        step: (step / per) as f32,
-        line: (line / per) as f32,
-        line_abs: (line_abs / per) as f32,
-        edge_blocks,
-        blotch_fill: percentiles(in_fill),
-        blotch_picture: percentiles(in_picture),
-        straight_fill: straight_fill as f32 * 1000.0 / filled,
-        straight_picture: straight_picture as f32 * 1000.0 / pictured,
-        seam: (seam / seams.max(1) as f64) as f32,
-        texture: percentiles(textures).0,
-        lines_fill,
-        lines_picture,
-        longest_fill,
-        worst: worst.1,
-    }
+    (straight_fill, straight_picture)
 }
 
 /// Straight brightness edges 240 px or longer at any angle: on the luminance `l` (`w` × `h`) shrunk 4×, each pixel
