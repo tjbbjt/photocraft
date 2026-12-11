@@ -138,7 +138,7 @@ impl Blocks {
         }
         let unknown: Vec<bool> = (0..bw * bh).map(|k| !self.known(k)).collect();
         let mut light = membrane_fill(bw, bh, 3, &rest, &unknown);
-        for (k, v) in light.chunks_exact_mut(3).enumerate() {
+        for (k, v) in light.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             for (c, v) in v.iter_mut().enumerate() {
                 *v += at(k, c);
             }

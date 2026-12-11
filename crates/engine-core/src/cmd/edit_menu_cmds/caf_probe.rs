@@ -189,14 +189,14 @@ fn edge_measures(l: &[f32], fill: &[bool], (w, h): (usize, usize)) -> (f32, f32,
         let b = (i / w / E) * ew + (i % w) / E;
         let v = f64::from(l[i]);
         let band = &mut bands[b];
-        let d = if is_fill { into_is_fill } else { into_picture[i] };
+        let d = if is_fill { into_fill[i] } else { into_picture[i] };
         if (1..=32).contains(&d) {
             let k = if is_fill { 0 } else { 3 };
             (band[k], band[k + 1], band[k + 2]) = (band[k] + v, band[k + 1] + v * v, band[k + 2] + 1.0);
         }
         let s = &mut sums[b];
         if is_fill {
-            match into_is_fill {
+            match into_fill[i] {
                 1..=4 => (s[0], s[1]) = (s[0] + v, s[1] + 1.0),
                 9..=16 => (s[2], s[3]) = (s[2] + v, s[3] + 1.0),
                 _ => {}
