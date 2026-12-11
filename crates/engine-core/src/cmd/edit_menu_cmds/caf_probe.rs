@@ -25,8 +25,9 @@
 //!   the fill and in the picture (its horizon), and the longest in the fill.
 //!
 //! `caf-crops.png` has, for each way in a row, the same two places at full size: where the first way's fill is
-//! blotchiest, and the fill's top-left corner. The ways with a fill model (LaMa, MI-GAN) are left out, saying so,
-//! when the model's file isn't in the models folder.
+//! blotchiest, and the fill's top-left corner. Its first row is the picture as given at those places: over a
+//! checkerboard where it is transparent, the fill's edge in magenta. The ways with a fill model (LaMa, MI-GAN) are
+//! left out, saying so, when the model's file isn't in the models folder.
 
 use super::*;
 use photocraft_algo::inpaint::{SkyStage, leave_out_sky_stages};
@@ -457,6 +458,34 @@ fn crop(px: &[[f32; 4]], (w, h): (usize, usize), (cx, cy): (usize, usize), (cw, 
     (0..ch).flat_map(|y| px[(y0 + y) * w + x0..(y0 + y) * w + x0 + cw].iter().copied()).collect()
 }
 
+/// The crops' first row: the picture as given at the two places `at`, over a checkerboard where it is transparent, with
+/// the edge of the fill (`holes`) in magenta.
+fn given_row(given: &[[f32; 4]], holes: &[bool], (w, h): (usize, usize), at: [(usize, usize); 2], size: (usize, usize)) -> Vec<[f32; 4]> {
+    let shown = |x: usize, y: usize| {
+        let i = y * w + x;
+        let outside = |inside: bool, j: usize| inside && !holes[j];
+        if holes[i] && (outside(x > 0, i.wrapping_sub(1)) || outside(x + 1 < w, i + 1) || outside(y > 0, i.wrapping_sub(w)) || outside(y + 1 < h, i + w)) {
+            return [1.0, 0.0, 1.0, 1.0];
+        }
+        let [r, g, b, a] = given[i];
+        let check = if (x / 16 + y / 16) % 2 == 0 { 0.35 } else { 0.5 };
+        [r * a + check * (1.0 - a), g * a + check * (1.0 - a), b * a + check * (1.0 - a), 1.0]
+    };
+    // Placed as `crop` places them.
+    let (cw, ch) = (size.0.min(w), size.1.min(h));
+    let origins = at.map(|(cx, cy)| (cx.saturating_sub(cw / 2).min(w - cw), cy.saturating_sub(ch / 2).min(h - ch)));
+    let mut row = Vec::with_capacity((2 * cw + 8) * ch);
+    for y in 0..ch {
+        for (k, &(x0, y0)) in origins.iter().enumerate() {
+            if k > 0 {
+                row.extend(std::iter::repeat_n([0.15, 0.15, 0.15, 1.0], 8));
+            }
+            row.extend((0..cw).map(|x| shown(x0 + x, y0 + y)));
+        }
+    }
+    row
+}
+
 /// `r`'s width and height, as the pixel arithmetic here takes them.
 fn size(r: Rect) -> (i32, i32) {
     (r.width() as i32, r.height() as i32)
@@ -657,6 +686,9 @@ fn caf_probe() {
         }
     }
     let _ = std::fs::write(out.join("caf-measures.txt"), &measures);
+    if let Some(at) = places {
+        crops.insert(0, given_row(&read(&image).0, &holes, (uw, uh), at, CROP));
+    }
     if let Some(first) = crops.first() {
         let (cw, ch) = (CROP.0.min(uw), CROP.1.min(uh));
         let rw = 2 * cw + 8;
