@@ -193,6 +193,12 @@ pub(crate) mod params {
             cancel: Some(filter_dialog::cancel),
             ..ParamFamily::new(|key| key == "file.export.layerCompsToFiles", filter_dialog::run)
         },
+        // Artboards to PDF holds OK until its destination folder is judged, so a missing one leaves the dialog open (#13657).
+        ParamFamily {
+            check: Some(crate::view_cmds::dialogs::check_form),
+            cancel: Some(filter_dialog::cancel),
+            ..ParamFamily::new(|key| key == "file.export.artboardsToPdf", filter_dialog::run)
+        },
         ParamFamily { cancel: Some(filter_dialog::cancel), ..ParamFamily::new(crate::view_cmds::dialogs::is_form, filter_dialog::run) },
         crate::prefs_ui::PRESETS_FAMILY,
         crate::swatches_ui::SWATCH_NAME_FAMILY,
@@ -1023,6 +1029,16 @@ mod vector_mask_trash_skip_tests;
 pub(crate) mod video_transform_prompt;
 pub mod vp_ui;
 pub mod wide_angle_ui;
+
+/// The alert a finished Artboards to PDF shows (#13657): "Artboards To PDF was successful." with
+/// the PDF's path on a second line, titled after the command. `result` is the command's; a job
+/// reports it when it lands (`jobs_ui`), and a result without a `path` (a job still running, or
+/// Document Per Artboard) shows nothing.
+pub(crate) fn artboards_to_pdf_done(app: &mut PhotocraftApp, result: &Value) {
+    let Some(path) = result.get("path").and_then(Value::as_str) else { return };
+    let message = format!("{}\n{path}", tl!("Artboards To PDF was successful."));
+    alerts::show(app, craft::ui::dialog::Alert::new("Artboards To PDF", message));
+}
 
 /// Confirm and cancel a dialog from a test, on the app's own context.
 #[cfg(test)]

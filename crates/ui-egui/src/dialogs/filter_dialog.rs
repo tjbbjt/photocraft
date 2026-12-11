@@ -1437,6 +1437,10 @@ fn finish(
             crate::paint_mouse::select_defined_brush(app, previous);
         }
         report_file_errors(app, command, r);
+        // Run on this thread (no background jobs): the export is over.
+        if command == "file.export.artboardsToPdf" {
+            crate::dialogs::artboards_to_pdf_done(app, r);
+        }
         if command == "file.openExrParts"
             && let Some(path) = params["path"].as_str()
         {

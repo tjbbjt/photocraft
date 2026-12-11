@@ -48,6 +48,23 @@ pub(crate) fn is_form(key: &str) -> bool {
     FORM_COMMANDS.contains(&key)
 }
 
+/// OK of a form, before it closes. Artboards to PDF with no destination folder, or one that doesn't
+/// exist, stays open with its values and says so, as the reference application does (#13657); the
+/// engine refuses it too, for scripts.
+pub(crate) fn check_form(_app: &mut PhotocraftApp, result: &ParamResult) -> Result<(), Label> {
+    if result.key != "file.export.artboardsToPdf" {
+        return Ok(());
+    }
+    let dir = result.fields.text("dir").unwrap_or_default();
+    if dir.trim().is_empty() {
+        return Err(Label::from(tl!("Please specify destination.")));
+    }
+    if cfg!(not(target_arch = "wasm32")) && !std::path::Path::new(&dir).is_dir() {
+        return Err(Label::from(tl!("Destination does not exist.")));
+    }
+    Ok(())
+}
+
 /// The reply of a command that opened a dialog.
 fn opened(id: DialogId) -> Value {
     json!({"dialog": id.value().to_string()})
