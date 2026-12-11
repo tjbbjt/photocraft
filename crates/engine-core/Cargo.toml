@@ -63,6 +63,8 @@ unicode-normalization = "0.1"
 chrono = { workspace = true, features = ["wasmbind"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# LaMa and MI-GAN for Content-Aware Fill's fill models (no model on the web build).
+photocraft-inpaint-models = { path = "../inpaint-models" }
 tempfile = "3"
 
 # `file_cmds::same_file` on Windows: the volume serial number and file index, so a hard link to a
