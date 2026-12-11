@@ -2,7 +2,7 @@
 //! (`craft::imaging::ui::raw_develop`).
 //!
 //! The workspace keeps the settings, their history, the scope's state and the color samplers; this module gives it the
-//! develop. [`PcRawSource`] develops a CPU proxy of the layer (≤ 900 px, `pixel_scale` keeps pixel radii true to the
+//! develop. [`PcRawSource`] develops a CPU proxy of the layer (≤ 1400 px, `pixel_scale` keeps pixel radii true to the
 //! full image) on the runtime's job queue, on the GPU where the settings allow it (`camera_raw_gpu`), and refines the
 //! visible part at full resolution. A develop writes its picture and its counts into the source's result slot; the
 //! canvas reads the picture, so a landing needs no event and no new source.
@@ -23,7 +23,7 @@ use craft::behavior::PixelSize;
 use craft::host::queue::Cancel;
 use craft::imaging::raw::Demosaic as FrameworkDemosaic;
 use craft::imaging::scopes::ClippingMask;
-use craft::imaging::ui::raw_develop::{RawDevelopEvent, RawDevelopResult, RawDevelopSource, RawDevelopWorkspace, RawFinish, RawPreviewRequest};
+use craft::imaging::ui::raw_develop::{RawDevelopEvent, RawDevelopResult, RawDevelopSource, RawDevelopWorkspace, RawFinish, RawPreviewRequest, RawView};
 use craft::imaging::ui::scopes::{ScopeFrame, ScopeReadout};
 use craft::imaging::ui::wide_angle::PreviewDone;
 use craft::ui::canvas::{PixelRect, RasterSource};
@@ -61,7 +61,12 @@ use open::{Target, non_defaults};
 use proxy::{ProxyBase, ProxyJob, Retoned};
 pub use sidecar::sidecar_path;
 
-const PROXY_SIDE: usize = 900;
+/// The long side of the stand-in every edit develops at once: near a screen's width at fit, so the view stays sharp
+/// while a slider moves.
+const PROXY_SIDE: usize = 1400;
+/// How many times the stand-in's pixels the view must show before the full-resolution refinement starts: at fit, and
+/// a little past it, the stand-in shows alone (a refinement there redrew the picture for no visible gain).
+const REFINE_PAST: f64 = 1.5;
 /// Smallest run of proxy pixels one rayon task takes in the per-pixel passes: below it the
 /// split costs more than the work.
 #[cfg(not(target_arch = "wasm32"))]
@@ -206,9 +211,9 @@ pub(crate) struct PcRawSource {
     running: Arc<AtomicUsize>,
     /// Develops started so far: the order of the results.
     issued: AtomicU64,
-    /// The settings of the last request, and the order of the develop that first asked for them (the
-    /// generation): a request with the same settings (a pan or a zoom) develops nothing new.
-    asked: Mutex<Option<CameraRaw>>,
+    /// The settings and view of the last request, and the order of the develop that first asked for them (the
+    /// generation): a request with the same settings and view (a pan or a zoom) develops nothing new.
+    asked: Mutex<Option<(CameraRaw, Option<RawView>)>>,
     generation: Arc<AtomicU64>,
     /// The generation whose frame a job makes now, and whether its develop still runs.
     developing: Arc<Mutex<InFlight>>,
@@ -349,12 +354,14 @@ impl PcRawSource {
 
     /// One develop of the proxy with `settings`.
     fn proxy_job(&self, settings: &CameraRaw) -> ProxyJob {
-        ProxyJob { base: self.proxy_base(), params: settings.clone() }
+        ProxyJob { base: self.proxy_base(), params: settings.clone(), view: None }
     }
 
-    /// Whether the view shows more pixels than the proxy has, so the visible part is worth refining.
+    /// Whether the view shows enough more pixels than the proxy has ([`REFINE_PAST`] times) that the visible part is
+    /// worth refining. Not while the stand-in shows something in place of the picture (an Alt-dragged slider's view, a
+    /// mask's overlay): the refinement would cover it.
     fn needs_detail(&self, request: &RawPreviewRequest) -> bool {
-        request.zoom > self.pw as f64 / self.full_w.max(1) as f64
+        request.view.is_none() && request.zoom > REFINE_PAST * self.pw as f64 / self.full_w.max(1) as f64
     }
 }
 
@@ -368,8 +375,9 @@ impl PcRawSource {
         // The workspace asks for every pan and zoom too; only new settings start a new generation.
         let generation = {
             let mut asked = self.asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if asked.as_ref() != Some(&request.settings) {
-                *asked = Some(request.settings.clone());
+            let wanted = (request.settings.clone(), request.view);
+            if asked.as_ref() != Some(&wanted) {
+                *asked = Some(wanted);
                 self.generation.store(order, Ordering::Relaxed);
             }
             self.generation.load(Ordering::Relaxed)
@@ -384,7 +392,7 @@ impl PcRawSource {
             }
         }
         let wants_scope = self.scope_asked.swap(false, Ordering::Relaxed);
-        let job = self.proxy_job(&request.settings);
+        let job = ProxyJob { view: proxy::develop_view(request.view), ..self.proxy_job(&request.settings) };
         let settings = request.settings.clone();
         let picture = self.after.picture.clone();
         let developed = self.developed.clone();

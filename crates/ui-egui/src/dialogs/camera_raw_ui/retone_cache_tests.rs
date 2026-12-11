@@ -68,7 +68,7 @@ fn the_retoned_proxy_is_kept_while_the_raw_stage_stays() {
     let (neutral, neutral_key) = base.retoned(raw_stage(&settings(|s| s.exposure = 0.5)));
     assert!(Arc::ptr_eq(&neutral, &base.proxy) && neutral_key == base.source_key, "neutral raw-stage sliders use the proxy itself");
     for p in [lifted(0.2), lifted(0.7), settings(|s| (s.highlights, s.saturation) = (-40.0, 25.0))] {
-        let frame = ProxyJob { base: base.clone(), params: p.clone() }.run();
+        let frame = ProxyJob { base: base.clone(), params: p.clone(), view: None }.run();
         let expected = reference(&base, &p);
         assert_eq!(frame.px, expected, "the kept re-tone develops the same pixels");
         assert_eq!(RgbHistogram::from_rgba(&frame.px).channels, RgbHistogram::from_rgba(&expected).channels);

@@ -6,7 +6,7 @@
 use craft::cms::Transform;
 use craft::imaging::scopes::{ChannelMask, ClippingMask};
 use craft::imaging::ui::histogram::ChannelColor;
-use craft::imaging::ui::scopes::{ClippingFrame, HistogramSet, ScopeChannel, ScopeFrame, ScopeReadout, VectorscopeFrame};
+use craft::imaging::ui::scopes::{ChannelOverlay, ClippingFrame, HistogramSet, ScopeChannel, ScopeFrame, ScopeReadout, VectorscopeFrame};
 use craft::ui::primitives::Revision;
 use photocraft_algo::histogram::RgbHistogram;
 use photocraft_algo::vectorscope::{HUES, SATURATIONS, Vectorscope, hue_saturation};
@@ -125,7 +125,8 @@ impl ScopeData {
             ScopeChannel::new("blue", tl!("Blue"), ChannelColor::Blue, blue, true),
         ];
         let vectorscope = &self.vectorscopes[picture][region_index(region)];
-        let frame = ScopeFrame::histogram(HistogramSet::new(&channels))
+        // Colors overlays red, green and blue, as RAW Develop's histogram starts.
+        let frame = ScopeFrame::histogram(HistogramSet::new(&channels).colors(ChannelOverlay::Light))
             .vectorscope(VectorscopeFrame::new(&vectorscope.counts, HUES, SATURATIONS, hover))
             .clipping(self.clipped[picture]);
         show(Some(frame));
