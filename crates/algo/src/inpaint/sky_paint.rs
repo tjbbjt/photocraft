@@ -1,0 +1,353 @@
+//! The filled sky painted instead of pieced: a smooth sky from the picture's clear sky around the hole, with the
+//! picture's own grain, where the fill is open sky. Clouds come after, whole ([`super::clouds`]).
+//!
+//! Pieces of hazy cloud and sky copied side by side don't add up to one sky: their tones differ a little each, and
+//! the fill came out blotchy, with flat grey planes and straight seams in a panorama's empty corners however the
+//! pieces were evened afterwards. Here the sky's light is the picture's clear sky: a plane fitted to it (the sky's
+//! slope, which a membrane alone flattened to the mean of its edge across a wide hole), and what the plane leaves
+//! spread over the hole as a membrane (per block, so it is smooth and meets the picture's sky all round). Where the
+//! hole meets an even haze of the picture's (a panorama's hazy edge, lighter than its clear sky, which the split counts
+//! as cloud) the membrane starts from the haze, so the painted sky meets it instead of stepping darker. Its texture
+//! is the picture's own
+//! fine grain, in tiles taken from its clear sky. The pieced fill stays near the horizon (the land's edge and the
+//! haze above it) and beside the picture's clouds (they go on into the fill), fading into the painted sky.
+
+use super::Px;
+use super::sky::Split;
+use crate::poisson::membrane_fill;
+
+/// The block the sky's light is measured and spread in, px.
+const BLOCK: usize = 32;
+/// A block's clear sky counts with at least this share of its pixels known clear sky.
+const CLEAR_SHARE: f32 = 0.25;
+/// A grain tile's side, px; its blocks must be nearly all known clear sky.
+const TILE: usize = 64;
+const TILE_SHARE: f32 = 0.95;
+/// Tiles kept.
+const TILES: usize = 64;
+/// Below this cloudiness a known pixel is clear sky.
+const CLEAR: f32 = 0.3;
+/// Above this cloudiness a known pixel is cloud.
+const CLOUD: f32 = 0.5;
+/// Blocks from the picture's clouds over which the pieced fill (going on from them) gives way to the painted sky.
+const FROM_CLOUD: f32 = 3.0;
+/// A block is even (haze or clear sky, not a cloud's shapes) when the luminance of its [`SUB`] px cells spreads less
+/// than this; the cells count with at least [`SUB_SHARE`] of their pixels picture.
+const EVEN_SPREAD: f32 = 0.012;
+const SUB: usize = 8;
+const SUBS: usize = (BLOCK / SUB) * (BLOCK / SUB);
+const SUB_SHARE: usize = SUB * SUB / 4;
+
+fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn mix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// `field` (`fw` × `fh` cells of `BLOCK` px, `n` values each) at pixel (`x`, `y`), between the cells' middles.
+fn between(field: &[f32], (fw, fh, n): (usize, usize, usize), x: usize, y: usize, c: usize) -> f32 {
+    let fx = ((x as f32 + 0.5) / BLOCK as f32 - 0.5).max(0.0);
+    let fy = ((y as f32 + 0.5) / BLOCK as f32 - 0.5).max(0.0);
+    let (ix, iy) = ((fx as usize).min(fw - 1), (fy as usize).min(fh - 1));
+    let (jx, jy) = ((ix + 1).min(fw - 1), (iy + 1).min(fh - 1));
+    let (tx, ty) = ((fx - ix as f32).clamp(0.0, 1.0), (fy - iy as f32).clamp(0.0, 1.0));
+    let at = |x: usize, y: usize| field[(y * fw + x) * n + c];
+    (at(ix, iy) * (1.0 - tx) + at(jx, iy) * tx) * (1.0 - ty) + (at(ix, jy) * (1.0 - tx) + at(jx, jy) * tx) * ty
+}
+
+/// Per block of [`BLOCK`] px: the picture's known clear sky (its colour summed, how many pixels), how many of its
+/// pixels are cloud, and how many hole pixels above the horizon it holds; and all of its picture above the horizon
+/// (colour summed, how many pixels, and the luminance summed per [`SUB`] px cell, with their pixels).
+struct Blocks {
+    bw: usize,
+    bh: usize,
+    sum: Vec<f64>,
+    clear: Vec<u32>,
+    cloud: Vec<u32>,
+    holes: Vec<u32>,
+    all: Vec<f64>,
+    seen: Vec<u32>,
+    sub: Vec<(f64, u32)>,
+}
+
+impl Blocks {
+    fn of(img: &[f32], px: &[Px], (w, h, ch): (usize, usize, usize), horizon: &[usize]) -> Self {
+        let picture = |i: usize| matches!(px[i], Px::Source | Px::Known);
+        // Cloud and sky told apart over the picture's sky; none told apart: all of it is sky.
+        let samples: Vec<usize> =
+            (0..h).step_by(4).flat_map(|y| (0..w).step_by(4).map(move |x| y * w + x)).filter(|&i| picture(i) && i / w < horizon[i % w]).collect();
+        let split = Split::of(img, ch, &samples);
+        let (bw, bh) = (w.div_ceil(BLOCK), h.div_ceil(BLOCK));
+        let mut b = Blocks {
+            bw,
+            bh,
+            sum: vec![0.0; bw * bh * 3],
+            clear: vec![0; bw * bh],
+            cloud: vec![0; bw * bh],
+            holes: vec![0; bw * bh],
+            all: vec![0.0; bw * bh * 3],
+            seen: vec![0; bw * bh],
+            sub: vec![(0.0, 0); bw * bh * SUBS],
+        };
+        for y in 0..h {
+            for (x, &top) in horizon.iter().enumerate() {
+                if y >= top {
+                    continue;
+                }
+                let (i, k) = (y * w + x, (y / BLOCK) * bw + x / BLOCK);
+                if px[i] == Px::Hole {
+                    b.holes[k] += 1;
+                } else if picture(i) {
+                    let rgb = &img[i * ch..i * ch + 3];
+                    b.add(k, rgb, split.as_ref().map_or(0.0, |s| s.cloudiness(img, ch, i)));
+                    b.see(k, (x, y), rgb);
+                }
+            }
+        }
+        b
+    }
+
+    fn add(&mut self, k: usize, rgb: &[f32], cloudiness: f32) {
+        if cloudiness < CLEAR {
+            self.clear[k] += 1;
+            for (sum, v) in self.sum[k * 3..k * 3 + 3].iter_mut().zip(rgb) {
+                *sum += f64::from(*v);
+            }
+        } else if cloudiness > CLOUD {
+            self.cloud[k] += 1;
+        }
+    }
+
+    /// A picture pixel at (`x`, `y`) of block `k`, whatever its cloudiness.
+    fn see(&mut self, k: usize, (x, y): (usize, usize), rgb: &[f32]) {
+        self.seen[k] += 1;
+        for (sum, v) in self.all[k * 3..k * 3 + 3].iter_mut().zip(rgb) {
+            *sum += f64::from(*v);
+        }
+        let cell = &mut self.sub[k * SUBS + (y % BLOCK) / SUB * (BLOCK / SUB) + (x % BLOCK) / SUB];
+        cell.0 += f64::from(0.25 * rgb[0] + 0.5 * rgb[1] + 0.25 * rgb[2]);
+        cell.1 += 1;
+    }
+
+    fn share(&self, k: usize) -> f32 {
+        self.clear[k] as f32 / (BLOCK * BLOCK) as f32
+    }
+
+    fn known(&self, k: usize) -> bool {
+        self.share(k) >= CLEAR_SHARE
+    }
+
+    fn mean(&self, k: usize, c: usize) -> f32 {
+        (self.sum[k * 3 + c] / f64::from(self.clear[k].max(1))) as f32
+    }
+
+    /// Whether block `k` is mostly picture and even: haze or clear sky, without a cloud's shapes.
+    fn even(&self, k: usize) -> bool {
+        if (self.seen[k] as f32) < CLEAR_SHARE * (BLOCK * BLOCK) as f32 {
+            return false;
+        }
+        let means: Vec<f64> = self.sub[k * SUBS..(k + 1) * SUBS].iter().filter(|c| c.1 as usize >= SUB_SHARE).map(|c| c.0 / f64::from(c.1)).collect();
+        if means.len() < 4 {
+            return false;
+        }
+        let n = means.len() as f64;
+        let mid = means.iter().sum::<f64>() / n;
+        ((means.iter().map(|m| (m - mid).powi(2)).sum::<f64>() / n).sqrt() as f32) < EVEN_SPREAD
+    }
+
+    /// The light block `k` holds the painted sky to: its clear sky's where it has enough, else, where it is even and
+    /// beside the hole, its picture's (the haze the hole meets).
+    fn lit(&self, k: usize) -> Option<[f32; 3]> {
+        if self.known(k) {
+            return Some([0, 1, 2].map(|c| self.mean(k, c)));
+        }
+        let (bx, by) = (k % self.bw, k / self.bw);
+        let beside =
+            (by.saturating_sub(1)..(by + 2).min(self.bh)).any(|ny| (bx.saturating_sub(1)..(bx + 2).min(self.bw)).any(|nx| self.holes[ny * self.bw + nx] > 0));
+        (beside && self.even(k)).then(|| [0, 1, 2].map(|c| (self.all[k * 3 + c] / f64::from(self.seen[k])) as f32))
+    }
+
+    /// The sky's light per block: a plane in x and y fitted to the known blocks (by least squares, each counting by
+    /// its clear sky; evaluated no further than half the known rows above them), and what it leaves of each lit block
+    /// ([`Self::lit`]) spread as a membrane. `None` without a known block.
+    fn light(&self) -> Option<Vec<f32>> {
+        let (bw, bh) = (self.bw, self.bh);
+        let known: Vec<usize> = (0..bw * bh).filter(|&k| self.known(k)).collect();
+        let (top, bottom) = (known.iter().map(|k| k / bw).min()?, known.iter().map(|k| k / bw).max()?);
+        let reach = (bottom - top).div_ceil(2);
+        let plane = fit_planes(
+            &known
+                .iter()
+                .map(|&k| ((k % bw) as f64, (k / bw) as f64, f64::from(self.share(k)), [0, 1, 2].map(|c| f64::from(self.mean(k, c)))))
+                .collect::<Vec<_>>(),
+        );
+        let at = |k: usize, c: usize| {
+            let (x, y) = ((k % bw) as f64, (k / bw).clamp(top.saturating_sub(reach), bottom) as f64);
+            (plane[c][0] + plane[c][1] * x + plane[c][2] * y) as f32
+        };
+        let mut rest = vec![0f32; bw * bh * 3];
+        let mut unknown = vec![true; bw * bh];
+        for (k, (unknown, rest)) in unknown.iter_mut().zip(rest.as_chunks_mut::<3>().0).enumerate() {
+            if let Some(v) = self.lit(k) {
+                *unknown = false;
+                for (c, (rest, v)) in rest.iter_mut().zip(v).enumerate() {
+                    *rest = v - at(k, c);
+                }
+            }
+        }
+        let mut light = membrane_fill(bw, bh, 3, &rest, &unknown);
+        for (k, v) in light.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            for (c, v) in v.iter_mut().enumerate() {
+                *v += at(k, c);
+            }
+        }
+        Some(light)
+    }
+
+    /// Per block, how far the pieced fill gives way to the painted sky: 0 at the picture's clouds, 1 from
+    /// [`FROM_CLOUD`] blocks off them (eight ways). An even block is haze, not a cloud, however light.
+    fn open(&self) -> Vec<f32> {
+        let (bw, bh) = (self.bw, self.bh);
+        let area = (BLOCK * BLOCK) as f32;
+        let mut from = vec![f32::MAX; bw * bh];
+        let mut queue: std::collections::VecDeque<usize> = (0..bw * bh).filter(|&k| self.cloud[k] as f32 >= area / 16.0 && !self.even(k)).collect();
+        queue.iter().for_each(|&k| from[k] = 0.0);
+        while let Some(k) = queue.pop_front() {
+            let next = from[k] + 1.0;
+            if next > FROM_CLOUD + 1.0 {
+                continue;
+            }
+            let (bx, by) = (k % bw, k / bw);
+            for ny in by.saturating_sub(1)..(by + 2).min(bh) {
+                for nx in bx.saturating_sub(1)..(bx + 2).min(bw) {
+                    let n = ny * bw + nx;
+                    if from[n] > next {
+                        from[n] = next;
+                        queue.push_back(n);
+                    }
+                }
+            }
+        }
+        from.iter().map(|&d| smooth((d - 0.5) / FROM_CLOUD)).collect()
+    }
+
+    /// The grain: up to [`TILES`] tiles of the picture's clear sky less its `light` there, picked by `seed`.
+    fn grain(&self, img: &[f32], (w, h, ch): (usize, usize, usize), light: &[f32], seed: u64) -> Vec<Vec<[f32; 3]>> {
+        let per = TILE / BLOCK;
+        let full = |k: usize| self.share(k) >= TILE_SHARE;
+        let spots: Vec<(usize, usize)> = (0..h / TILE)
+            .flat_map(|ty| (0..w / TILE).map(move |tx| (tx, ty)))
+            .filter(|&(tx, ty)| (0..per).all(|dy| (0..per).all(|dx| full((ty * per + dy) * self.bw + tx * per + dx))))
+            .map(|(tx, ty)| (tx * TILE, ty * TILE))
+            .collect();
+        if spots.is_empty() {
+            return Vec::new();
+        }
+        let mut state = seed ^ 0x5EED_6A1A;
+        (0..TILES.min(spots.len()))
+            .map(|_| {
+                state = mix64(state);
+                let (x0, y0) = spots[(state % spots.len() as u64) as usize];
+                (0..TILE * TILE)
+                    .map(|k| {
+                        let (x, y) = (x0 + k % TILE, y0 + k / TILE);
+                        [0, 1, 2].map(|c| img[(y * w + x) * ch + c] - between(light, (self.bw, self.bh, 3), x, y, c))
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+/// Least-squares planes `v = a + b·x + c·y`, one per colour, through `points` (x, y, weight, colour).
+fn fit_planes(points: &[(f64, f64, f64, [f64; 3])]) -> [[f64; 3]; 3] {
+    let mut m = [[0f64; 3]; 3];
+    let mut r = [[0f64; 3]; 3];
+    for &(x, y, wt, v) in points {
+        let f = [1.0, x, y];
+        for (row, fi) in m.iter_mut().zip(f) {
+            for (cell, fj) in row.iter_mut().zip(f) {
+                *cell += wt * fi * fj;
+            }
+        }
+        for (rc, vc) in r.iter_mut().zip(v) {
+            for (cell, fi) in rc.iter_mut().zip(f) {
+                *cell += wt * fi * vc;
+            }
+        }
+    }
+    // A little ridge, so a single row or column of known blocks gives a flat plane rather than none.
+    let total: f64 = points.iter().map(|p| p.2).sum::<f64>().max(1e-9);
+    m[1][1] += total * 1e-6;
+    m[2][2] += total * 1e-6;
+    r.map(|rhs| solve3(&m, rhs))
+}
+
+fn det3(m: &[[f64; 3]; 3]) -> f64 {
+    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+}
+
+/// `m · s = rhs` for a symmetric 3 × 3 `m` (Cramer's rule); zeros when it is singular.
+fn solve3(m: &[[f64; 3]; 3], rhs: [f64; 3]) -> [f64; 3] {
+    let d = det3(m);
+    if d.abs() < 1e-12 {
+        return [0.0; 3];
+    }
+    [0, 1, 2].map(|col| {
+        let mut with = *m;
+        for (row, v) in with.iter_mut().zip(rhs) {
+            row[col] = v;
+        }
+        det3(&with) / d
+    })
+}
+
+/// Paints the open sky of the hole in `img` (`w` × `h`, `ch` channels, the first three colour) above the horizon
+/// (`horizon_at(x)`, the first row of land), as the module says. The number of pixels painted (any part).
+pub(super) fn paint(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize), horizon_at: impl Fn(i32) -> i32, seed: u64) -> usize {
+    if ch < 3 || w < BLOCK || h < BLOCK || img.len() < w * h * ch || px.len() < w * h {
+        return 0;
+    }
+    let horizon: Vec<usize> = (0..w).map(|x| horizon_at(x as i32).clamp(0, h as i32) as usize).collect();
+    let blocks = Blocks::of(img, px, (w, h, ch), &horizon);
+    if blocks.holes.iter().all(|n| *n == 0) {
+        return 0;
+    }
+    let Some(light) = blocks.light() else { return 0 };
+    let open = blocks.open();
+    let tiles = blocks.grain(img, (w, h, ch), &light, seed);
+    let dims = (blocks.bw, blocks.bh);
+    // Near the horizon the pieced fill stays (the land's edge and the haze above it).
+    let (keep, fade) = ((h / 100).max(8) as f32, (h / 50).max(16) as f32);
+    let mut painted = 0usize;
+    for y in 0..h {
+        for (x, &top) in horizon.iter().enumerate() {
+            let i = y * w + x;
+            if px[i] != Px::Hole || y >= top {
+                continue;
+            }
+            let weight = smooth(((top - y) as f32 - keep) / fade) * between(&open, (dims.0, dims.1, 1), x, y, 0);
+            if weight <= 0.0 {
+                continue;
+            }
+            let grain = if tiles.is_empty() {
+                [0.0; 3]
+            } else {
+                let cell = mix64(seed ^ (((y / TILE) as u64) << 32) ^ (x / TILE) as u64);
+                tiles[(cell % tiles.len() as u64) as usize][(y % TILE) * TILE + x % TILE]
+            };
+            for (c, g) in grain.iter().enumerate() {
+                let v = between(&light, (dims.0, dims.1, 3), x, y, c) + g;
+                img[i * ch + c] += (v - img[i * ch + c]) * weight;
+            }
+            painted += 1;
+        }
+    }
+    painted
+}

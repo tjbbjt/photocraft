@@ -9,6 +9,11 @@ const LEVELS_BLOCK: usize = 16;
 /// A step between the picture and the fill larger than this, in any colour channel, is not a
 /// level but a different thing on each side (a cloud's edge by sky): not measured there.
 const LEVELS_STEP_MAX: f32 = 0.06;
+/// Px on each side of the edge the step is measured over. Measured over whole blocks, a fill
+/// whose edge already met the picture (the sky's edge tone) but was lighter further in was
+/// lowered all the way to the edge, and came out darker than the picture over its last several px
+/// (a dark line along a panorama's edge).
+const LEVELS_NEAR: usize = LEVELS_BLOCK / 4;
 
 /// Brings a fill's levels to the picture's where they meet, smoothly over the hole. Pieces
 /// copied from further in keep their own brightness, and a photo's levels drift across it (a
@@ -24,7 +29,14 @@ pub fn seamless_levels(img: &mut [f32], hole: &[bool], w: usize, h: usize, ch: u
     let (bw, bh) = (w.div_ceil(B), h.div_ceil(B));
     let (mut known, mut fill) = (vec![0f64; bw * bh * cc], vec![0f64; bw * bh * cc]);
     let (mut kn, mut fnum) = (vec![0u32; bw * bh], vec![0u32; bw * bh]);
-    for (i, hh) in hole.iter().enumerate().take(w * h) {
+    // Only the pixels within LEVELS_NEAR of the edge, on both sides, are measured.
+    let hole = &hole[..w * h];
+    let near_fill = dilate_mask(&hole.iter().map(|h| !h).collect::<Vec<_>>(), w, h, LEVELS_NEAR);
+    let near_picture = dilate_mask(hole, w, h, LEVELS_NEAR);
+    for (i, hh) in hole.iter().enumerate() {
+        if !(if *hh { near_fill[i] } else { near_picture[i] }) {
+            continue;
+        }
         let k = (i / w / B) * bw + (i % w) / B;
         let (sum, n) = if *hh { (&mut fill, &mut fnum) } else { (&mut known, &mut kn) };
         n[k] += 1;
@@ -34,7 +46,7 @@ pub fn seamless_levels(img: &mut [f32], hole: &[bool], w: usize, h: usize, ch: u
     }
     // The step at each edge block, over it and its neighbours (an edge along a block's side
     // has the picture in one and the fill in the next).
-    let least = (B * B / 8) as u32;
+    let least = B as u32;
     let mut step = vec![0.0f32; bw * bh * cc];
     let mut unknown = vec![true; bw * bh];
     for by in 0..bh {
@@ -135,6 +147,71 @@ pub fn dilate_mask(mask: &[bool], w: usize, h: usize, r: usize) -> Vec<bool> {
 const PAR_PIXELS: usize = 1 << 16;
 /// An alpha below this is not solid ([`drop_fringe`]).
 const ALPHA_SOLID: f32 = 0.999;
+
+/// Takes the fringe of a transparent edge next to the fill area into it: the pixels that are not
+/// quite opaque and reach the `hole` through others like them (a stitched panorama's edge fading
+/// out beside the transparent area selected to fill), and those within `fringe` px of them. Left
+/// out, the fringe stayed beside the fill as a light or dark line along the edge. Their coverage
+/// in `cover` becomes whole. None is taken when the soft pixels so reached are more than half the
+/// fill area (not a fringe). With `edge_band`, the fill area's clear pixels (alpha near 0) that
+/// reach the picture's border (a stitched panorama's empty edge) take the opaque pixels within
+/// `edge_band` px of them too: the stitch leaves a frayed, darkened band there whose alpha is
+/// already whole, which stayed beside the fill as a dotted line. The alpha is the last of `ch`
+/// channels. Returns how many were taken.
+pub fn take_fringe(hole: &mut [bool], cover: &mut [f32], img: &[f32], (w, h, ch): (usize, usize, usize), fringe: usize, edge_band: usize) -> usize {
+    if ch == 0 || hole.len() < w * h || cover.len() < w * h || img.len() < w * h * ch {
+        return 0;
+    }
+    let soft = |i: usize| img[i * ch + ch - 1] < ALPHA_SOLID;
+    let mut reached = vec![false; w * h];
+    let mut queue: std::collections::VecDeque<usize> = (0..w * h).filter(|&i| hole[i]).collect();
+    while let Some(i) = queue.pop_front() {
+        let (x, y) = (i % w, i / w);
+        for n in [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)].into_iter().flatten() {
+            if !hole[n] && !reached[n] && soft(n) {
+                reached[n] = true;
+                queue.push_back(n);
+            }
+        }
+    }
+    // A fringe is a thin band beside the fill area; a layer soft all over (a lowered opacity)
+    // has none to take.
+    let (count, holes) = (reached.iter().filter(|r| **r).count(), hole.iter().filter(|h| **h).count());
+    let mut take = if count == 0 || count > holes / 2 { vec![false; w * h] } else { dilate_mask(&reached, w, h, fringe) };
+    if edge_band > 0 {
+        let band = dilate_mask(&clear_edge(hole, img, (w, h, ch)), w, h, edge_band);
+        take.iter_mut().zip(&band).for_each(|(t, b)| *t |= *b);
+    }
+    let mut taken = 0;
+    for ((hl, c), t) in hole.iter_mut().zip(cover.iter_mut()).zip(&take) {
+        if *t && !*hl {
+            *hl = true;
+            *c = 1.0;
+            taken += 1;
+        }
+    }
+    taken
+}
+
+/// The fill area's clear pixels (alpha below 0.01) that reach the picture's border through others
+/// like them: a stitched panorama's empty edge, not a transparent hole inside the picture.
+fn clear_edge(hole: &[bool], img: &[f32], (w, h, ch): (usize, usize, usize)) -> Vec<bool> {
+    let clear = |i: usize| hole[i] && img[i * ch + ch - 1] < 0.01;
+    let mut open = vec![false; w * h];
+    let mut queue: std::collections::VecDeque<usize> =
+        (0..w * h).filter(|&i| (i % w == 0 || i % w == w - 1 || i / w == 0 || i / w == h - 1) && clear(i)).collect();
+    queue.iter().for_each(|&i| open[i] = true);
+    while let Some(i) = queue.pop_front() {
+        let (x, y) = (i % w, i / w);
+        for n in [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)].into_iter().flatten() {
+            if !open[n] && clear(n) {
+                open[n] = true;
+                queue.push_back(n);
+            }
+        }
+    }
+    open
+}
 
 /// Takes the fringe of a transparent edge out of `source`: pixels that are not quite opaque,
 /// and those within `fringe` px of one. A stitched panorama's edge fades out over a few pixels
