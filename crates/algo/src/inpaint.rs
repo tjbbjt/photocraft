@@ -61,6 +61,7 @@ mod seams;
 mod sky;
 mod sky_edges;
 mod sky_model;
+mod sky_paint;
 mod solver;
 mod sources;
 mod synthesis;
@@ -618,7 +619,8 @@ fn complete_cow<'a>(
         // A stamped fill's seams, at full size: moved off the patch grid to where the copies agree.
         if li == 0 && solver.stamp && seams_on() {
             solver.cut_seams(&nnf, &relit);
-            // And whole clouds where the filled sky is wide and has none.
+            // Open sky painted, then whole clouds where the filled sky is wide and has none.
+            solver.paint_sky(p.seed);
             solver.stamp_clouds(p.seed);
             sky_top = solver.depth.as_ref().filter(|d| d.has_horizon()).map(|d| (0..lw as i32).map(|x| d.horizon_at(x)).collect());
         }

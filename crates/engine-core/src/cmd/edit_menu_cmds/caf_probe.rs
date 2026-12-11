@@ -18,7 +18,11 @@
 //! - blotch: per 16 px block of smooth sky, how far its mean strays from its smooth neighbours', at the 50th and
 //!   90th percentile, in the fill and in the picture (the ratio: how much blotchier the fill is);
 //! - straight: px per thousand of the fill (and of the picture) on a straight run of 48 px or more along a step of
-//!   brightness, across or down (the hard lines of a cut).
+//!   brightness, across or down (the hard lines of a cut);
+//! - seam: per 64 px block along the edge, cloud or not, the fill's first 32 px against the picture's first 32 in
+//!   brightness (the mean difference) and in texture (the median ratio of their spreads: below 1, a smoother fill);
+//! - lines: straight edges 240 px or longer at any angle (a 4× smaller picture's brightness edges voting for lines), in
+//!   the fill and in the picture (its horizon), and the longest in the fill.
 //!
 //! `caf-crops.png` has, for each way in a row, the same two places at full size: where the first way's fill is
 //! blotchiest, and the fill's top-left corner. The ways with a fill model (LaMa, MI-GAN) are left out, saying so,
@@ -29,19 +33,19 @@ use photocraft_algo::inpaint::{SkyStage, leave_out_sky_stages};
 
 /// The ways the picture is filled: a name, the parameters over the base ones, and the sky stages left out.
 fn ways() -> Vec<(&'static str, Value, Vec<SkyStage>)> {
-    use SkyStage::{CutClouds, EdgeTone, ToneModel, WholeClouds};
+    use SkyStage::{CutClouds, EdgeTone, Paint, ToneModel, WholeClouds};
     // Classic + Depth with and without the sky stages, then the fill models: their fill guiding the photo's pieces
     // (detail), the photo's pieces copied from near each pixel from the model's layout (stamp), and the model's fill
     // as it is, scaled up.
+    // The fill models guiding the photo's pieces came out two to three times as blotchy as the picture (round 110),
+    // and are left out; LaMa alone stays to show a smooth sky's layout.
     vec![
-        ("every stage", json!({}), vec![]),
-        ("no cut clouds", json!({}), vec![CutClouds]),
-        ("no sky stages", json!({}), vec![ToneModel, CutClouds, WholeClouds, EdgeTone]),
-        ("LaMa guiding", json!({"method": "lama"}), vec![]),
-        ("LaMa layout, stamped", json!({"method": "lama", "stamp": true, "matchDepth": true}), vec![]),
+        ("every stage, painted sky", json!({}), vec![]),
+        ("every stage, pieced sky", json!({}), vec![Paint]),
+        ("painted sky, no whole clouds", json!({}), vec![WholeClouds]),
+        ("no sky stages", json!({}), vec![ToneModel, CutClouds, WholeClouds, EdgeTone, Paint]),
+        ("LaMa layout, stamped, painted sky", json!({"method": "lama", "stamp": true, "matchDepth": true}), vec![]),
         ("LaMa alone", json!({"method": "lama", "detail": false}), vec![]),
-        ("MI-GAN guiding", json!({"method": "migan"}), vec![]),
-        ("LaMa + MI-GAN guiding", json!({"method": "mix"}), vec![]),
     ]
 }
 
@@ -98,6 +102,11 @@ struct Measures {
     blotch_picture: (f32, f32),
     straight_fill: f32,
     straight_picture: f32,
+    seam: f32,
+    texture: f32,
+    lines_fill: usize,
+    lines_picture: usize,
+    longest_fill: usize,
     /// The middle of the fill's blotchiest smooth block.
     worst: (usize, usize),
 }
@@ -108,7 +117,8 @@ impl std::fmt::Display for Measures {
         write!(
             f,
             "edge step {:.4}, line {:+.4} (|line| {:.4}) over {} blocks; blotch fill {:.4}/{:.4} picture {:.4}/{:.4} (p90 ratio {:.2}); \
-             straight fill {:.2}/1000 picture {:.2}/1000; blotchiest at {:?}",
+             straight fill {:.2}/1000 picture {:.2}/1000; seam {:.4}, texture {:.2}; lines fill {} (longest {} px) picture {}; \
+             blotchiest at {:?}",
             self.step,
             self.line,
             self.line_abs,
@@ -120,6 +130,11 @@ impl std::fmt::Display for Measures {
             ratio,
             self.straight_fill,
             self.straight_picture,
+            self.seam,
+            self.texture,
+            self.lines_fill,
+            self.longest_fill,
+            self.lines_picture,
             self.worst
         )
     }
@@ -139,15 +154,22 @@ fn percentiles(mut v: Vec<f32>) -> (f32, f32) {
 fn measure(px: &[[f32; 4]], fill: &[bool], (w, h): (usize, usize)) -> Measures {
     let l = luma(px);
     let picture: Vec<bool> = fill.iter().map(|f| !f).collect();
-    let into_fill = steps(&picture, fill, (w, h), 16);
-    let into_picture = steps(fill, &picture, (w, h), 4);
+    let into_fill = steps(&picture, fill, (w, h), 32);
+    let into_picture = steps(fill, &picture, (w, h), 32);
     // Edge: per 64 px block, the fill near the edge, the fill further in, and the picture near it.
     const E: usize = 64;
     let (ew, eh) = (w.div_ceil(E), h.div_ceil(E));
     let mut sums = vec![[0f64; 7]; ew * eh]; // near sum, n; mid sum, n; picture sum, sum of squares, n
+    let mut bands = vec![[0f64; 6]; ew * eh]; // fill within 32 px: sum, squares, n; picture within 32 px: the same
     for i in 0..w * h {
         let b = (i / w / E) * ew + (i % w) / E;
         let v = f64::from(l[i]);
+        let band = &mut bands[b];
+        let d = if fill[i] { into_fill[i] } else { into_picture[i] };
+        if (1..=32).contains(&d) {
+            let k = if fill[i] { 0 } else { 3 };
+            (band[k], band[k + 1], band[k + 2]) = (band[k] + v, band[k + 1] + v * v, band[k + 2] + 1.0);
+        }
         let s = &mut sums[b];
         if fill[i] {
             match into_fill[i] {
@@ -155,7 +177,7 @@ fn measure(px: &[[f32; 4]], fill: &[bool], (w, h): (usize, usize)) -> Measures {
                 9..=16 => (s[2], s[3]) = (s[2] + v, s[3] + 1.0),
                 _ => {}
             }
-        } else if (1..=4).contains(&into_picture[i]) {
+        } else if (1..=4).contains(&d) {
             (s[4], s[5], s[6]) = (s[4] + v, s[5] + v * v, s[6] + 1.0);
         }
     }
@@ -176,6 +198,20 @@ fn measure(px: &[[f32; 4]], fill: &[bool], (w, h): (usize, usize)) -> Measures {
         edge_blocks += 1;
     }
     let per = edge_blocks.max(1) as f64;
+    let (mut seam, mut seams, mut textures) = (0f64, 0usize, Vec::new());
+    for band in &bands {
+        if band[2] < 128.0 || band[5] < 128.0 {
+            continue;
+        }
+        let (mf, mp) = (band[0] / band[2], band[3] / band[5]);
+        let (sf, sp) = ((band[1] / band[2] - mf * mf).max(0.0).sqrt(), (band[4] / band[5] - mp * mp).max(0.0).sqrt());
+        seam += (mf - mp).abs();
+        seams += 1;
+        if sp > 1e-4 {
+            textures.push((sf / sp) as f32);
+        }
+    }
+    let (lines_fill, longest_fill, lines_picture) = long_lines(&l, fill, (w, h));
     // Blotch: per 16 px block wholly fill or wholly picture, its mean and spread; a smooth block (sky) against the
     // mean of its smooth neighbours of the same kind.
     const B: usize = 16;
@@ -299,8 +335,101 @@ fn measure(px: &[[f32; 4]], fill: &[bool], (w, h): (usize, usize)) -> Measures {
         blotch_picture: percentiles(in_picture),
         straight_fill: straight_fill as f32 * 1000.0 / filled,
         straight_picture: straight_picture as f32 * 1000.0 / pictured,
+        seam: (seam / seams.max(1) as f64) as f32,
+        texture: percentiles(textures).0,
+        lines_fill,
+        lines_picture,
+        longest_fill,
         worst: worst.1,
     }
+}
+
+/// Straight brightness edges 240 px or longer at any angle: on the luminance `l` (`w` × `h`) shrunk 4×, each pixel
+/// with a strong gradient votes for the lines through it near its edge's direction (2° steps, 2 px apart); a line is
+/// a vote count of 60 or more that is the most in its neighbourhood. Pixels wholly in the fill vote for the fill's,
+/// wholly in the picture for the picture's. The fill's lines, the longest of them (px at full size), the picture's.
+fn long_lines(l: &[f32], fill: &[bool], (w, h): (usize, usize)) -> (usize, usize, usize) {
+    const S: usize = 4;
+    const ANGLES: usize = 90;
+    const MIN_VOTES: u32 = 60;
+    let (sw, sh) = (w / S, h / S);
+    if sw < 3 || sh < 3 {
+        return (0, 0, 0);
+    }
+    let mut small = vec![0f32; sw * sh];
+    let mut kind = vec![None; sw * sh];
+    for y in 0..sh {
+        for x in 0..sw {
+            let (mut sum, mut filled) = (0f32, 0usize);
+            for dy in 0..S {
+                for dx in 0..S {
+                    let i = (y * S + dy) * w + x * S + dx;
+                    sum += l[i];
+                    filled += usize::from(fill[i]);
+                }
+            }
+            small[y * sw + x] = sum / (S * S) as f32;
+            kind[y * sw + x] = match filled {
+                0 => Some(false),
+                n if n == S * S => Some(true),
+                _ => None,
+            };
+        }
+    }
+    let diag = ((sw * sw + sh * sh) as f32).sqrt();
+    let rhos = diag as usize + 2; // rho in 2 px steps over -diag..diag
+    let (cos, sin): (Vec<f32>, Vec<f32>) = (0..ANGLES).map(|a| a as f32 * std::f32::consts::PI / ANGLES as f32).map(|t| (t.cos(), t.sin())).unzip();
+    let mut votes = [vec![0u32; ANGLES * rhos], vec![0u32; ANGLES * rhos]];
+    for y in 1..sh - 1 {
+        for x in 1..sw - 1 {
+            let i = y * sw + x;
+            let Some(k) = kind[i] else { continue };
+            let (gx, gy) = ((small[i + 1] - small[i - 1]) * 0.5, (small[i + sw] - small[i - sw]) * 0.5);
+            if gx * gx + gy * gy < 0.02 * 0.02 {
+                continue;
+            }
+            // The line's normal is the gradient's direction: vote within 6° of it.
+            let normal = gy.atan2(gx).rem_euclid(std::f32::consts::PI);
+            let a0 = (normal / std::f32::consts::PI * ANGLES as f32).round() as i32;
+            for da in -3..=3 {
+                let a = (a0 + da).rem_euclid(ANGLES as i32) as usize;
+                let rho = x as f32 * cos[a] + y as f32 * sin[a];
+                let r = ((rho + diag) / 2.0) as usize;
+                if r < rhos {
+                    votes[usize::from(k)][a * rhos + r] += 1;
+                }
+            }
+        }
+    }
+    let peaks = |v: &[u32]| -> (usize, u32) {
+        let (mut n, mut most) = (0usize, 0u32);
+        for a in 0..ANGLES {
+            for r in 0..rhos {
+                let c = v[a * rhos + r];
+                if c < MIN_VOTES {
+                    continue;
+                }
+                let biggest = (-2i32..=2).all(|da| {
+                    (-2i32..=2).all(|dr| {
+                        let (na, nr) = ((a as i32 + da).rem_euclid(ANGLES as i32) as usize, r as i32 + dr);
+                        (da == 0 && dr == 0)
+                            || nr < 0
+                            || nr >= rhos as i32
+                            || v[na * rhos + nr as usize] < c
+                            || (v[na * rhos + nr as usize] == c && (da, dr) > (0, 0))
+                    })
+                });
+                if biggest {
+                    n += 1;
+                    most = most.max(c);
+                }
+            }
+        }
+        (n, most)
+    };
+    let (fill_lines, longest) = peaks(&votes[1]);
+    let (picture_lines, _) = peaks(&votes[0]);
+    (fill_lines, longest as usize * S, picture_lines)
 }
 
 /// The `cw` × `ch` piece of `px` (`w` × `h`) around (`cx`, `cy`), kept inside the picture.

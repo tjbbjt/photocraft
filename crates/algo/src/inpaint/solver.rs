@@ -588,6 +588,14 @@ impl Solver<'_> {
         times.report(w, h);
     }
 
+    /// Open sky painted instead of pieced ([`super::sky_paint`]), for a fill with a horizon.
+    pub(super) fn paint_sky(&mut self, seed: u64) {
+        let Some(depth) = self.depth.as_ref().filter(|d| d.has_horizon() && !super::debug::left_out(super::SkyStage::Paint)) else { return };
+        let (w, h, ch) = (self.w, self.h, self.ch);
+        let painted = super::sky_paint::paint(&mut self.img[..], self.px, (w, h, ch), |x| depth.horizon_at(x), seed);
+        eprintln!("content-aware fill sky: {painted} px painted at {w}x{h}");
+    }
+
     /// Whole clouds into wide stretches of filled sky ([`super::clouds`]), for a fill with a
     /// horizon; kept clear of the picture by as much as the fill is brought to it.
     pub(super) fn stamp_clouds(&mut self, seed: u64) {

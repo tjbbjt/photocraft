@@ -866,6 +866,45 @@ fn a_fill_that_meets_the_picture_at_its_edge_is_not_lowered_there() {
     }
 }
 
+/// Open sky in the fill is painted from the picture's clear sky: a blotchy pieced sky (blocks a little lighter and
+/// darker each) comes out smooth, in the tone of the picture's sky at each height.
+#[test]
+fn a_blotchy_filled_sky_is_painted_smooth_in_the_pictures_tone() {
+    let (w, h, edge) = (320usize, 240usize, 160usize);
+    let px: Vec<Px> = (0..w * h).map(|i| if i % w < edge { Px::Hole } else { Px::Source }).collect();
+    let noise = |i: usize| ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as f32 / (1u64 << 24) as f32 * 0.02 - 0.01;
+    let sky = |y: usize| [0.3 + 0.1 * y as f32 / h as f32, 0.4, 0.6];
+    let mut img = vec![0.0f32; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let v = if x < edge {
+                // Pieced: each 16 px block off by up to 0.08.
+                let off = (((x / 16) * 7 + (y / 16) * 13) % 9) as f32 / 8.0 * 0.16 - 0.08;
+                sky(y).map(|c| c + off)
+            } else if x >= 280 && y < 100 {
+                [0.85, 0.85, 0.86]
+            } else {
+                sky(y).map(|c| c + noise(i))
+            };
+            img[i * 3..i * 3 + 3].copy_from_slice(&v);
+        }
+    }
+    let painted = super::sky_paint::paint(&mut img, &px, (w, h, 3), |_| 200, 1);
+    assert!(painted > 0, "nothing painted");
+    let (mut worst, mut at) = (0.0f32, (0, 0));
+    for by in (40..150).step_by(16) {
+        for bx in (16..144).step_by(16) {
+            let mean = (by..by + 16).flat_map(|y| (bx..bx + 16).map(move |x| (y, x))).map(|(y, x)| img[(y * w + x) * 3]).sum::<f32>() / 256.0;
+            let off = (mean - sky(by + 8)[0]).abs();
+            if off > worst {
+                (worst, at) = (off, (bx, by));
+            }
+        }
+    }
+    assert!(worst < 0.02, "a block of the painted sky is {worst} off the picture's sky at {at:?}");
+}
+
 /// A mask grown by r: each set pixel spreads r px across and down (a square), no farther.
 #[test]
 fn a_mask_grows_by_its_radius_each_way() {

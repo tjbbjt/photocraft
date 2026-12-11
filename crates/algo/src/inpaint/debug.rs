@@ -23,6 +23,8 @@ pub enum SkyStage {
     WholeClouds = 4,
     /// The filled sky takes the picture's tone where it meets it ([`super::sky_edges`]).
     EdgeTone = 8,
+    /// Open sky painted from the picture's clear sky and grain, not pieced ([`super::sky_paint`]).
+    Paint = 16,
 }
 
 /// The stages left out, as [`SkyStage`] bits.
