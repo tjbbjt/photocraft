@@ -468,7 +468,7 @@ fn given_row(given: &[[f32; 4]], holes: &[bool], (w, h): (usize, usize), at: [(u
             return [1.0, 0.0, 1.0, 1.0];
         }
         let [r, g, b, a] = given[i];
-        let check = if (x / 16 + y / 16) % 2 == 0 { 0.35 } else { 0.5 };
+        let check = if (x / 16 + y / 16).is_multiple_of(2) { 0.35 } else { 0.5 };
         [r * a + check * (1.0 - a), g * a + check * (1.0 - a), b * a + check * (1.0 - a), 1.0]
     };
     // Placed as `crop` places them.
