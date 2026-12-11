@@ -44,13 +44,19 @@ use crate::dialogs::camera_raw_detail_ui::DetailPreview;
 use crate::dialogs::camera_raw_scope_ui as scope_ui;
 use crate::dialogs::shared_picture::SharedPicture;
 
+mod coming;
 mod convert;
+mod denoise_model;
 mod filmstrip;
+mod lens;
 mod menu;
 mod open;
+mod presets;
 pub(crate) mod proxy;
 mod sidecar;
 
+pub use coming::RawComing;
+pub(crate) use coming::{AfterDialog, SET_OPENS_AT_ONCE, after_dialog, expect_raw, holds_prompts, may_open_now, open_ended};
 pub use filmstrip::HeldRaw;
 pub use menu::menu;
 pub use open::{
@@ -626,6 +632,7 @@ pub(crate) fn to_framework(d: photocraft_io::raw::Demosaic) -> FrameworkDemosaic
         Demosaic::Ahd => FrameworkDemosaic::Ahd,
         Demosaic::Mhc => FrameworkDemosaic::Mhc,
         Demosaic::Bilinear => FrameworkDemosaic::Bilinear,
+        Demosaic::Denoise => FrameworkDemosaic::Denoise,
     }
 }
 
@@ -635,6 +642,7 @@ pub(crate) fn from_framework(d: FrameworkDemosaic) -> photocraft_io::raw::Demosa
     match d {
         FrameworkDemosaic::Mhc => Demosaic::Mhc,
         FrameworkDemosaic::Bilinear => Demosaic::Bilinear,
+        FrameworkDemosaic::Denoise => Demosaic::Denoise,
         _ => Demosaic::Ahd,
     }
 }
@@ -741,16 +749,58 @@ pub(crate) fn take_with(app: &mut PhotocraftApp, ctx: &egui::Context) -> Option<
             RawDevelopEvent::Show(index) => filmstrip::show_raw(app, ctx, index).map(|()| Value::Null),
             RawDevelopEvent::SaveSettings => sidecar::save_settings(app),
             RawDevelopEvent::LoadSettings => sidecar::load_settings(app),
+            RawDevelopEvent::Sync { to, settings } => {
+                let synced = filmstrip::sync_settings(app, &to, &settings);
+                app.ui.status = crate::i18n::fmt(tl!("Synced settings to {count} raws"), &[("count", &synced.to_string())]);
+                app.ui.status_error = false;
+                Ok(Value::Null)
+            }
+            RawDevelopEvent::Rate { to, rating } => filmstrip::rate(app, &to, rating),
+            RawDevelopEvent::Label { to, label } => filmstrip::label(app, &to, label),
+            RawDevelopEvent::Snapshots { at, snapshots } => filmstrip::keep_snapshots(app, at, &snapshots),
+            RawDevelopEvent::SavePreset { name, settings } => presets::save(app, &name, &settings),
+            RawDevelopEvent::DeletePreset { name } => presets::delete(app, &name),
+            RawDevelopEvent::DownloadLensDatabase => lens::start_download(app, ctx),
+            RawDevelopEvent::Merge { kind, from } => filmstrip::merge(app, kind, &from),
+            RawDevelopEvent::PasteSome { to, settings, sections } => {
+                let pasted = filmstrip::paste_some(app, &to, &settings, &sections);
+                app.ui.status = crate::i18n::fmt(tl!("Pasted settings to {count} raws"), &[("count", &pasted.to_string())]);
+                app.ui.status_error = false;
+                Ok(Value::Null)
+            }
+            // Raw Preferences, or a click on the output line: Preferences opens on its RAW Defaults page.
+            RawDevelopEvent::Preferences => {
+                crate::prefs_ui::open_preferences(app, "rawDefaults");
+                Ok(Value::Null)
+            }
             // The develop is keyed by the settings, so an edit needs no answer here.
             _ => continue,
         };
         sidecar::report_file_error(app, outcome);
     }
+    // The lens database's download moving on tells the Optics section.
+    lens::poll(app);
+    // What Denoise runs: the model installed in the settings folder, once read, or the built-in denoiser.
+    denoise_model::tell(app, ctx);
     let mut reply = None;
-    // PLAN: raws queued with `queue_open_dialog` after the workspace opened are not in its filmstrip: the workspace has no call to add a tile
-    // (owner: dialogs-w17).
+    // Raws queued with `queue_open_dialog` after the workspace opened get their tiles at the end of the filmstrip
+    // (`filmstrip::sync_pictures`); the raws of one File › Open have theirs from the start (`coming`).
     if app.raw.as_ref().is_some_and(|s| s.target == Target::OpenRaw) {
+        // A tile picked before its raw was developed shows once it is.
+        if let Some(at) = coming::take_wanted(app)
+            && let Err(e) = filmstrip::show_raw(app, ctx, at)
+        {
+            app.ui.status = e;
+            app.ui.status_error = true;
+        }
+        // A raw picked while its proxy was being made shows once it is.
+        if let Err(e) = filmstrip::show_waiting(app, ctx) {
+            app.ui.status = e;
+            app.ui.status_error = true;
+        }
         filmstrip::sync_pictures(app, ctx);
+        coming::sync_stand_in(app, ctx);
+        filmstrip::show_with_curve(app);
     }
     if let Some(result) = hosted_mut(app).and_then(Hosted::take_ok) {
         let outcome = finish(app, &result);
@@ -800,7 +850,7 @@ fn finish(app: &mut PhotocraftApp, result: &RawDevelopResult) -> Result<Value, S
                 }
                 reply
             } else {
-                filmstrip::open_all(app, settings, &raw, &original)?
+                filmstrip::open_picked(app, settings, &raw, &original, &result.picked)?
             }
         }
         (_, Target::NewFilter) => {

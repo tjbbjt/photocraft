@@ -37,6 +37,16 @@ pub fn document_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         // It replaces the canvas too: a file dropped where the canvas was opens, not into the hidden document.
         app.drop_canvas_rect = None;
         app.ui.task_bar_shown = None;
+    } else if raw_develop_open(app) {
+        // RAW Develop covers the window while raws are opened in it, and each raw it shows becomes
+        // the active document: compositing that document here, unseen, took seconds a switch for
+        // a large raw. The canvas comes back when RAW Develop closes.
+        app.dock_drop_rect = None;
+        app.drop_canvas_rect = None;
+        app.ui.task_bar_shown = None;
+        ui.centered_and_justified(|ui| {
+            Text::new(tl!("RAW Develop is open")).show(ui);
+        });
     } else {
         crate::distort_ui::drop_foreign(app, ui.ctx());
         crate::layer_transfer::prepare(app, ui.ctx());
@@ -58,6 +68,11 @@ pub fn document_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     }
 }
 
+/// Whether RAW Develop is open with raws being opened in it, covering the window.
+fn raw_develop_open(app: &PhotocraftApp) -> bool {
+    app.raw.as_ref().is_some_and(|raw| raw.raw_open.is_some())
+}
+
 /// The document area's work of every pass, which the window's body runs before the dock: the GPU canvas's documents
 /// and their texture budget, a Content-Aware Scale step, the blocks background redraws landed, the tablet settings, and
 /// what a tool switch or a layer switch leaves behind (a pending crop, a Properties eyedropper). A replayed view or dock
@@ -67,10 +82,13 @@ pub(crate) fn each_pass(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if crate::jobs_ui::batch_preview_key(app).is_some() {
         return;
     }
-    retain_gpu_documents(app);
-    publish_shown(app);
-    crate::transform_tool::poll_preview(app, ctx);
-    crate::cas_transform::tick(app, ctx);
+    // RAW Develop covers the window: the document it shows is not composited unseen.
+    if !raw_develop_open(app) {
+        retain_gpu_documents(app);
+        publish_shown(app);
+        crate::transform_tool::poll_preview(app, ctx);
+        crate::cas_transform::tick(app, ctx);
+    }
     crate::background_redraw::poll_all(app);
     // Pen pressure/tilt for the tools' events (mouse = 1.0), unless Preferences › Tools › Use Tablet Pressure is off;
     // the pen's eraser end selects the Eraser.

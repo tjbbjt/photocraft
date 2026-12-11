@@ -549,10 +549,46 @@ fn camera_raw_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let t0 = Stopwatch::start();
-    let id = run_filter(s, RAW, "RAW Develop Filter", p, p.clone(), false, &|surf, canvas| {
-        camera_raw_surface(surf, canvas.union(&surf.content_bounds()), &cr, &camera_raw::DevelopInputs::default())
-    })?;
-    Ok(json!({"layer": id.0, "identity": cr.is_identity(), "ms": t0.ms()}))
+    let id = target(s, p)?;
+    let mut stored = p.clone();
+    if let Value::Object(m) = &mut stored {
+        m.remove("layer");
+    }
+    let identity = cr.is_identity();
+    // A job, as the other filters are: started with `Session::start` (the desktop app) the develop runs on a worker
+    // against a copy of the document, so a raw of a hundred megapixels opens without holding the window for seconds;
+    // run with `Session::execute` it is the same edit, inline. One undo step either way.
+    crate::jobs::edit_job(
+        s,
+        "RAW Develop Filter",
+        move |doc, _, ctx| {
+            ctx.check()?;
+            let _working = photocraft_raster::memory::try_reserve_operation(doc.size.area().saturating_mul(64)).map_err(EngineError::Other)?;
+            let canvas = doc.bounds();
+            let selection = doc.selection.clone();
+            let locks = doc.effective_locks(id);
+            let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+            // A pixel or full lock refuses the smart filter too, as it does for other filters.
+            if locks.all || locks.pixels {
+                return Err(EngineError::Other(format!("layer \"{}\" is locked", l.name)));
+            }
+            if let LayerContent::Smart(_) = l.content {
+                let sf = SmartFilter { command: RAW.to_string(), params: stored, blend: photocraft_color::BlendMode::Normal, opacity: 1.0, visible: true };
+                return crate::smart_cmds::add_smart_filter(doc, id, sf, selection.as_ref());
+            }
+            let LayerContent::Raster(surf) = &mut l.content else {
+                return Err(EngineError::Other("RAW Develop Filter needs a pixel layer".into()));
+            };
+            let out = camera_raw_surface(surf, canvas.union(&surf.content_bounds()), &cr, &camera_raw::DevelopInputs::default());
+            ctx.check()?;
+            *surf = match &selection {
+                Some(sel) => mix_by_selection(surf, &out, sel),
+                None => out,
+            };
+            Ok(())
+        },
+        move |()| json!({"layer": id.0, "identity": identity, "ms": t0.ms()}),
+    )
 }
 
 fn lens_batch(s: &mut Session, p: &Value) -> Result<Value> {
@@ -638,7 +674,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "RAW Develop Filter…",
             menu: &["Filter"],
             shortcut: Some("Cmd+Shift+A"),
-            params: r##"{"temperature":-100..100=0,"tint":-100..100=0,"exposure":-5..5=0,"contrast":-100..100=0,"highlights":-100..100=0,"shadows":-100..100=0,"whites":-100..100=0,"blacks":-100..100=0,"texture":-100..100=0,"clarity":-100..100=0,"dehaze":-100..100=0,"vibrance":-100..100=0,"saturation":-100..100=0,"curveHighlights":-100..100=0,"curveLights":-100..100=0,"curveDarks":-100..100=0,"curveShadows":-100..100=0,"curveSplits":[25,50,75],"pointCurve":[[in,out]],"pointCurveRed":[[in,out]],"pointCurveGreen":[[in,out]],"pointCurveBlue":[[in,out]],"hslHue":[8],"hslSat":[8],"hslLum":[8],"gradeShadows":{"hue":deg,"sat":0..100,"lum":-100..100},"gradeMidtones":{},"gradeHighlights":{},"gradeGlobal":{},"gradeBlending":0..100=50,"gradeBalance":-100..100=0,"shadowTint":-100..100=0,"calibrationHue":[red,green,blue] -100..100,"calibrationSat":[red,green,blue] -100..100 (the Calibration panel: Shadows tint and the primaries' hue and saturation),"sharpenAmount":0..150=0,"sharpenRadius":0.5..3=1,"sharpenDetail":0..100=25,"sharpenMasking":0..100=0,"noiseLuminance":0..100=0,"noiseLuminanceDetail":0..100=50,"noiseColor":0..100=0,"noiseColorDetail":0..100=50,"grainAmount":0..100=0,"grainSize":0..100=25,"grainRoughness":0..100=50,"vignetteAmount":-100..100=0,"vignetteMidpoint":0..100=50,"vignetteRoundness":-100..100=0,"vignetteFeather":0..100=50,"vignetteHighlights":0..100=0,"vignetteStyle":"highlightPriority|colorPriority|paintOverlay","seed":u32=0,"encodingGamma":number? (the transfer curve of the document it was set on; filled in from the active document)}"##,
+            params: r##"{"temperature":-100..100=0,"tint":-100..100=0,"exposure":-5..5=0,"contrast":-100..100=0,"highlights":-100..100=0,"shadows":-100..100=0,"whites":-100..100=0,"blacks":-100..100=0,"texture":-100..100=0,"clarity":-100..100=0,"dehaze":-100..100=0,"vibrance":-100..100=0,"saturation":-100..100=0,"curveHighlights":-100..100=0,"curveLights":-100..100=0,"curveDarks":-100..100=0,"curveShadows":-100..100=0,"curveSplits":[25,50,75],"pointCurve":[[in,out]],"pointCurveRed":[[in,out]],"pointCurveGreen":[[in,out]],"pointCurveBlue":[[in,out]],"hslHue":[8],"hslSat":[8],"hslLum":[8],"gradeShadows":{"hue":deg,"sat":0..100,"lum":-100..100},"gradeMidtones":{},"gradeHighlights":{},"gradeGlobal":{},"gradeBlending":0..100=50,"gradeBalance":-100..100=0,"shadowTint":-100..100=0,"calibrationHue":[red,green,blue] -100..100,"calibrationSat":[red,green,blue] -100..100 (the Calibration panel: Shadows tint and the primaries' hue and saturation),"convertToGrayscale":bool=false,"grayMix":[8] -100..100 (black and white: how light each Color Mixer band turns),"pointColors":[{"rgb":[r,g,b] 0..1,"hueShift":-100..100,"satShift":-100..100,"lumShift":-100..100,"variance":-100..100,"range":0..100=50}] (Point Color: up to 8 colours picked and how the colours near each change),"sharpenAmount":0..150=0,"sharpenRadius":0.5..3=1,"sharpenDetail":0..100=25,"sharpenMasking":0..100=0,"noiseLuminance":0..100=0,"noiseLuminanceDetail":0..100=50,"noiseColor":0..100=0,"noiseColorDetail":0..100=50,"noiseLuminanceContrast":0..100=0,"noiseColorSmoothness":0..100=50,"grainAmount":0..100=0,"grainSize":0..100=25,"grainRoughness":0..100=50,"vignetteAmount":-100..100=0,"vignetteMidpoint":0..100=50,"vignetteRoundness":-100..100=0,"vignetteFeather":0..100=50,"vignetteHighlights":0..100=0,"vignetteStyle":"highlightPriority|colorPriority|paintOverlay","seed":u32=0,"encodingGamma":number? (the transfer curve of the document it was set on; filled in from the active document)}"##,
             enabled: raw_enabled,
             run: camera_raw_cmd,
             journal: true,

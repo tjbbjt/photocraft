@@ -83,8 +83,20 @@ pub fn queue_open_dialog(
         // Read now: a filmstrip raw that is never shown still opens with its sidecar's crop.
         crop: path.and_then(|path| read_configured_sidecar(app, path)).and_then(|(_, report, _)| report.crop),
     };
-    let held = super::filmstrip::HeldRaw::new(app, raw);
+    let mut held = super::filmstrip::HeldRaw::new(app, raw);
+    // Settings synced to its tile while it was being developed are its settings now.
+    if let Some(synced) = path.and_then(|p| super::coming::synced_to(app, p)) {
+        let original = super::filmstrip::started_from(app, &held.raw);
+        held.kept = Some((synced, original));
+    }
+    // Its thumbnail as developed, for the next time this file is opened.
+    if let (Some(img), Some(path)) = (&held.thumb, &held.raw.path) {
+        super::coming::remember_thumb(path, img);
+    }
     app.raw_shelf.push(held);
+    if let Some(path) = path {
+        super::coming::landed(app, path, document);
+    }
     Ok(())
 }
 
@@ -133,11 +145,25 @@ pub(super) fn open_raw_with(app: &mut PhotocraftApp, ctx: &egui::Context, mut ra
 }
 
 /// Gives `raw` the decode (the open's kept one, else one made now) the dialog's preview curve and Open's re-develop
-/// share, so the file is decoded once. A raw that already holds its decode, or whose file is gone, is left as it is.
+/// share, so the file is decoded once. A raw that already holds its decode, whose file is gone, or whose curve is
+/// already known ([`known_curve`]) is left as it is: the preview needs only the curve, and Open decodes in its own
+/// background job. A raw from a file whose curve is not known yet is shown at once without it and decoded first in
+/// the background ([`decode_soon`]); [`curve_arrived`] says when to show it again with its curve. Read through the
+/// sandbox's file portal, even taking a kept decode (it is found by the file's bytes) blocked the switch for
+/// seconds.
 fn attach_decode(raw: &mut RawOpen) {
-    if raw.decoded.is_some() {
+    if raw.decoded.is_some() || raw.path.as_deref().and_then(known_curve).is_some() {
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if raw.bytes.is_none()
+        && let Some(path) = raw.path.clone()
+    {
+        *SHOWN_WITHOUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path.clone());
+        decode_soon(path);
+        return;
+    }
+    let started = std::time::Instant::now();
     let file = match (&raw.bytes, &raw.path) {
         (Some(b), _) => Some(std::borrow::Cow::Borrowed(b.as_slice())),
         #[cfg(not(target_arch = "wasm32"))]
@@ -145,9 +171,193 @@ fn attach_decode(raw: &mut RawOpen) {
         _ => None,
     };
     if let Some(b) = file {
-        raw.decoded = photocraft_io::raw::take_kept_decode(&b).or_else(|| photocraft_io::raw::RawDecode::new(&b).ok().map(std::sync::Arc::new));
+        let kept = photocraft_io::raw::take_kept_decode(&b);
+        let how = if kept.is_some() { "kept" } else { "decoded now" };
+        raw.decoded = kept.or_else(|| photocraft_io::raw::RawDecode::new(&b).ok().map(std::sync::Arc::new));
+        log::info!("RAW Develop: {} {how} in {} ms", raw.name, started.elapsed().as_millis());
+    }
+    if let (Some(d), Some(p)) = (&raw.decoded, raw.path.as_deref()) {
+        remember_curve(p, d.tone_curve());
     }
 }
+
+/// A raw file as it is on disk: its path, length and when it was last changed.
+type FileKey = (String, u64, Option<std::time::SystemTime>);
+/// A raw's camera tone curve.
+type Curve = std::sync::Arc<Vec<[f32; 2]>>;
+
+/// The camera tone curves of the raws decoded this session, by file: all the preview takes from a decode. A raw
+/// shown again (or decoded ahead, [`decode_ahead`]) is then shown without reading or decoding its file on the UI
+/// thread, which took seconds a switch once the decodes no longer fitted in memory. A few hundred bytes each.
+static CURVES: std::sync::Mutex<Vec<(FileKey, Curve)>> = std::sync::Mutex::new(Vec::new());
+/// Curves remembered at most; the oldest go first.
+const CURVES_MAX: usize = 4096;
+
+fn file_key(path: &str) -> Option<FileKey> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let meta = std::fs::metadata(path).ok()?;
+        Some((path.to_string(), meta.len(), meta.modified().ok()))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn curves() -> std::sync::MutexGuard<'static, Vec<(FileKey, Curve)>> {
+    CURVES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The camera tone curve of the raw at `path` when it was decoded this session and has not changed since.
+pub(super) fn known_curve(path: &str) -> Option<Curve> {
+    let key = file_key(path)?;
+    curves().iter().find(|(k, _)| *k == key).map(|(_, c)| c.clone())
+}
+
+pub(super) fn remember_curve(path: &str, curve: &[[f32; 2]]) {
+    let Some(key) = file_key(path) else { return };
+    let mut curves = curves();
+    if curves.iter().any(|(k, _)| *k == key) {
+        return;
+    }
+    curves.push((key, std::sync::Arc::new(curve.to_vec())));
+    if curves.len() > CURVES_MAX {
+        curves.remove(0);
+    }
+}
+
+/// The background decodes: the raw shown waiting for its curve first (whatever the memory), then the raws beside it,
+/// and whether the worker runs.
+#[cfg(not(target_arch = "wasm32"))]
+struct Ahead {
+    soon: Option<String>,
+    near: Vec<String>,
+    running: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static AHEAD: std::sync::Mutex<Ahead> = std::sync::Mutex::new(Ahead { soon: None, near: Vec::new(), running: false });
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ahead() -> std::sync::MutexGuard<'static, Ahead> {
+    AHEAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The window to wake when a curve arrives: RAW Develop's own, and the main one.
+static WAKE: std::sync::Mutex<Option<(egui::Context, egui::ViewportId)>> = std::sync::Mutex::new(None);
+
+/// Wakes `ctx`'s window (and the main one) when a background decode finishes.
+pub(super) fn wake_on_decode(ctx: &egui::Context) {
+    *WAKE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((ctx.clone(), ctx.viewport_id()));
+}
+
+/// Decodes the raw at `path` in the background before any decoded ahead, for its curve: the raw shown without one.
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_soon(path: String) {
+    ahead().soon = Some(path);
+    start_ahead();
+}
+
+/// Whether the curve of the raw at `path` (shown without it) has arrived since: then it is shown again with it.
+pub(super) fn curve_arrived(path: &str) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut without = SHOWN_WITHOUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if without.as_deref() != Some(path) || ahead().soon.as_deref() == Some(path) {
+            return false;
+        }
+        // Done: with its curve, or without one (a file that would not decode keeps the preview as it is).
+        *without = None;
+        known_curve(path).is_some()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// The raw last shown without its curve.
+static SHOWN_WITHOUT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Decodes the raws at `paths` in the background, one at a time, for their curves ([`known_curve`]), so showing one
+/// of them next needs no decode on the UI thread. The latest call's list replaces an earlier one still waiting; a
+/// raw whose curve is known is passed over, and these stop while memory runs short ([`AHEAD_MIN_FREE`]). A decode
+/// made here is kept ([`photocraft_io::raw::keep_decode`], within its memory budget) so showing or opening the raw
+/// takes it instead of decoding the file again; an open's kept decode is only looked at, never taken.
+pub(super) fn decode_ahead(paths: Vec<String>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ahead().near = paths;
+        start_ahead();
+    }
+    #[cfg(target_arch = "wasm32")]
+    drop(paths);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn start_ahead() {
+    {
+        let mut a = ahead();
+        if a.running || (a.soon.is_none() && a.near.is_empty()) {
+            return;
+        }
+        a.running = true;
+    }
+    let work = || {
+        loop {
+            let (next, soon) = {
+                let mut a = ahead();
+                if let Some(p) = a.soon.clone() {
+                    (p, true)
+                } else {
+                    let short = photocraft_io::memory::available().is_some_and(|m| m < AHEAD_MIN_FREE);
+                    if a.near.is_empty() || short {
+                        a.near.clear();
+                        a.running = false;
+                        return;
+                    }
+                    (a.near.remove(0), false)
+                }
+            };
+            if known_curve(&next).is_none() {
+                let started = std::time::Instant::now();
+                if let Ok(bytes) = std::fs::read(&next) {
+                    if let Some(kept) = photocraft_io::raw::kept_decode(&bytes) {
+                        remember_curve(&next, kept.tone_curve());
+                        log::info!("RAW Develop: {next} kept in {} ms", started.elapsed().as_millis());
+                    } else if let Ok(decode) = photocraft_io::raw::RawDecode::new(&bytes) {
+                        let decode = std::sync::Arc::new(decode);
+                        remember_curve(&next, decode.tone_curve());
+                        photocraft_io::raw::keep_decode(decode);
+                        let how = if soon { "decoded for the raw shown" } else { "decoded ahead" };
+                        log::info!("RAW Develop: {next} {how} in {} ms", started.elapsed().as_millis());
+                    }
+                }
+            }
+            if soon {
+                let mut a = ahead();
+                if a.soon.as_deref() == Some(next.as_str()) {
+                    a.soon = None;
+                }
+                drop(a);
+                if let Some((ctx, viewport)) = WAKE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
+                    ctx.request_repaint_of(viewport);
+                    ctx.request_repaint();
+                }
+            }
+        }
+    };
+    if std::thread::Builder::new().name("raw-decode-ahead".into()).spawn(work).is_err() {
+        ahead().running = false;
+    }
+}
+
+/// Memory that must be left free to decode a raw ahead (a large raw's decode takes a few GiB while it is made).
+#[cfg(not(target_arch = "wasm32"))]
+const AHEAD_MIN_FREE: u64 = 6 << 30;
 
 pub(super) fn document_index(app: &PhotocraftApp, id: photocraft_doc::DocId) -> Option<usize> {
     app.session.documents().iter().position(|st| st.doc.id == id)
@@ -366,9 +576,12 @@ fn finish_open_raw(
     if !applied.is_empty() {
         result["defaults"] = json!(applied);
     }
-    if !rest.is_identity() {
+    // The crop, Straighten and turns are commands after the develop, not part of the Camera Raw step.
+    let mut develop = rest.clone();
+    (develop.crop, develop.straighten, develop.quarter_turns) = (craft::imaging::raw::FULL_CROP, 0.0, 0);
+    if !develop.is_identity() {
         let layer = app.session.active().and_then(|st| st.active_layer).ok_or("no layer to develop")?;
-        let mut p = non_defaults(&rest);
+        let mut p = non_defaults(&develop);
         p["layer"] = json!(layer.0);
         let r = app.run("filter.cameraRaw", p)?;
         if r.get("pending").and_then(Value::as_bool) == Some(true)
@@ -382,8 +595,11 @@ fn finish_open_raw(
         }
         result["filter"] = r;
     }
-    // The Camera Raw step has landed: a failed conversion is reported, and the open still
+    // The Camera Raw step has landed: a failed crop or conversion is reported, and the open still
     // completes (a second Open would apply the step twice).
+    if let Err(e) = super::convert::apply_geometry(app, index, &rest) {
+        crate::notices::error(app, format!("{}: {e}", raw.name));
+    }
     if let Err(e) = apply_raw_conversions(app, index, d) {
         crate::notices::error(app, format!("{}: {e}", raw.name));
     }
@@ -392,9 +608,12 @@ fn finish_open_raw(
 }
 
 /// A raw that opened without the dialog (Camera Raw Defaults › Open in Camera Raw off): its
-/// sidecar's settings develop it as the dialog's Open would, and the Camera Raw Defaults apply.
+/// sidecar's settings develop it as the dialog's Open would, and the Camera Raw Defaults apply;
+/// a raw opened by its set's dialog after it closed takes the settings synced to it there first.
 /// `warnings` are the import's; only a developed raw qualifies.
 pub fn opened_without_dialog(app: &mut PhotocraftApp, index: usize, name: &str, path: Option<&str>, warnings: &[String]) {
+    // Settings synced to it in its set's dialog, before it landed (taken even when it can't use them).
+    let synced = super::coming::take_synced(app, path);
     if !warnings.iter().any(|w| w.contains(photocraft_io::raw::DEVELOPED_NOTE)) {
         return;
     }
@@ -415,7 +634,10 @@ pub fn opened_without_dialog(app: &mut PhotocraftApp, index: usize, name: &str, 
         raw.crop = report.crop;
         loaded
     });
-    if let Some(loaded) = &sidecar {
+    // Synced settings come before its sidecar's.
+    if let Some(synced) = synced {
+        params = synced;
+    } else if let Some(loaded) = &sidecar {
         params = loaded.clone();
     } else if app.session.prefs().raw_defaults.apply_auto_tone
         && let Some(px) = app.session.active().and_then(|st| st.doc.layer(st.active_layer?)).and_then(|l| l.surface()).map(|s| sample_pixels(s, 512))
@@ -475,6 +697,9 @@ pub fn on_redevelop_event(app: &mut PhotocraftApp, e: &photocraft_engine::jobs::
         // the document still opens in the workflow's colour space and depth.
         if let Some(index) = e.document.and_then(|id| document_index(app, id)) {
             let active = app.session.active_index();
+            if let Err(err) = super::convert::apply_geometry(app, index, &pending.params) {
+                crate::notices::error(app, format!("{}: {err}", pending.raw.name));
+            }
             if let Err(err) = apply_raw_conversions(app, index, &pending.defaults) {
                 crate::notices::error(app, format!("{}: {err}", pending.raw.name));
             }
@@ -523,6 +748,7 @@ pub fn on_redevelop_event(app: &mut PhotocraftApp, e: &photocraft_engine::jobs::
 pub(super) fn cancel(app: &mut PhotocraftApp) {
     let Some(d) = app.raw.take() else { return };
     if let (Target::OpenRaw, Some(raw)) = (d.target, &d.raw_open) {
+        super::coming::stop_the_rest(app);
         let mut opening: Vec<_> = std::mem::take(&mut app.raw_shelf).into_iter().map(|h| h.raw.document).collect();
         opening.push(raw.document);
         for id in opening {

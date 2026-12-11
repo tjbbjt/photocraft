@@ -189,6 +189,9 @@ pub struct JobsUi {
     /// The file being placed in the background, if any. One at a time: files dropped meanwhile
     /// wait in the app's drop queue.
     pub place: Option<PlaceJob>,
+    /// Files opened while the background job cap was reached: each starts, in order, as soon as a
+    /// job ends ([`start_waiting_opens`]), instead of being refused.
+    pub(crate) waiting_opens: std::collections::VecDeque<WaitingOpen>,
     /// Content-Aware Fill settings waiting for their background fill: remembered when it is applied (#14254).
     pub(crate) caf_settings: Vec<(JobId, Value)>,
     /// The Data Sets as Files runs waiting for their background exports (#13768), one per job: each asks about a
@@ -201,6 +204,15 @@ pub(crate) fn open_failure_id(app: &mut PhotocraftApp) -> craft::ui::dialog::Dia
     let serial = app.jobs.next_open_failure;
     app.jobs.next_open_failure = serial.wrapping_add(1);
     craft::ui::dialog::dialog_id(("file-open-failure", serial))
+}
+
+/// A background open held until a job ends: [`start_open`]'s arguments.
+pub(crate) struct WaitingOpen {
+    name: String,
+    pub(crate) path: Option<String>,
+    source: OpenSource,
+    slot: Option<usize>,
+    order: Option<OpenOrder>,
 }
 
 /// Run command `id`: in the background when background jobs are on and the command is a job
@@ -308,6 +320,32 @@ pub fn start_open(
     slot: Option<usize>,
     order: Option<OpenOrder>,
 ) -> Result<(), String> {
+    // A raw gets its tile in the open-time Camera Raw dialog's filmstrip before it is developed.
+    if let Some(p) = &path {
+        crate::camera_raw_ui::expect_raw(app, name, p);
+    }
+    // More files than the background job cap (16 in 0.24) wait for a job to end instead of
+    // failing with "too many background jobs": selecting 40 photos in File › Open opens them all.
+    // A raw of a set whose RAW Develop dialog is up waits until it is near the raw shown.
+    let not_yet = path.as_deref().is_some_and(|p| !crate::camera_raw_ui::may_open_now(app, p));
+    if app.background_jobs && (!app.jobs.waiting_opens.is_empty() || not_yet || !room_to_open(app)) {
+        app.ui.status = crate::i18n::fmt(tl!("Waiting to open {name}…"), &[("name", name)]);
+        app.ui.status_error = false;
+        app.jobs.waiting_opens.push_back(WaitingOpen { name: name.to_string(), path, source, slot, order });
+        return Ok(());
+    }
+    start_open_now(app, name, path, source, slot, order)
+}
+
+/// [`start_open`] once there is room for its job.
+fn start_open_now(
+    app: &mut PhotocraftApp,
+    name: &str,
+    path: Option<String>,
+    source: OpenSource,
+    slot: Option<usize>,
+    order: Option<OpenOrder>,
+) -> Result<(), String> {
     let source_name = name;
     let name = &app.open_name(source_name);
     let error_source = (path.is_none() && name.as_str() != source_name).then(|| source_name.to_string());
@@ -363,6 +401,71 @@ pub(crate) fn start_open_as_smart_object(app: &mut PhotocraftApp, path: &str, or
     }
 }
 
+/// Files decoded at once. Sixteen large raws opened together took 43 s each and pushed the
+/// process to 20 GB and the scratch disk; a few at a time each finish in a few seconds, their tabs
+/// fill in as they go, and the set takes no longer.
+const OPENS_AT_ONCE: usize = 4;
+
+/// Whether another file can start opening now: fewer than [`OPENS_AT_ONCE`] are opening (fewer
+/// still for a set of raws on its way to RAW Develop, so the raw looked at gets the machine), and
+/// the session has a background job slot free.
+fn room_to_open(app: &mut PhotocraftApp) -> bool {
+    let at_once = if crate::camera_raw_ui::holds_prompts(app) { crate::camera_raw_ui::SET_OPENS_AT_ONCE } else { OPENS_AT_ONCE };
+    app.jobs.opens.len() < at_once && app.session.has_room_for_a_job()
+}
+
+/// Starts the opens waiting for a job slot ([`JobsUi::waiting_opens`]), in order, while there is
+/// room; a raw of a set whose RAW Develop dialog is up is passed over until it is near the raw
+/// shown ([`crate::camera_raw_ui::may_open_now`]). A file that fails to start is reported as
+/// File › Open reports it.
+pub(crate) fn start_waiting_opens(app: &mut PhotocraftApp) {
+    while room_to_open(app) {
+        let next = app.jobs.waiting_opens.iter().position(|w| w.path.as_deref().is_none_or(|p| crate::camera_raw_ui::may_open_now(app, p)));
+        let Some(w) = next.and_then(|at| app.jobs.waiting_opens.remove(at)) else { break };
+        start_waiting(app, w);
+    }
+}
+
+/// Starts waiting open `w` now.
+fn start_waiting(app: &mut PhotocraftApp, w: WaitingOpen) {
+    let (name, path) = (w.name.clone(), w.path.clone());
+    let started = start_open_now(app, &w.name, w.path, w.source, w.slot, w.order);
+    if let Err(e) = started {
+        app.open_failed(&name, &e);
+        if let Some(p) = &path {
+            crate::camera_raw_ui::open_ended(app, p);
+        }
+    }
+}
+
+/// The file at `path` is wanted first (its tile was picked in the Camera Raw filmstrip): if it
+/// is waiting, it starts now when a background job slot is free, past the opens-at-once limit,
+/// else it goes to the front of the queue.
+pub(crate) fn hurry_open(app: &mut PhotocraftApp, path: &str) {
+    let Some(at) = app.jobs.waiting_opens.iter().position(|w| w.path.as_deref() == Some(path)) else { return };
+    let Some(w) = app.jobs.waiting_opens.remove(at) else { return };
+    if app.session.has_room_for_a_job() {
+        start_waiting(app, w);
+    } else {
+        app.jobs.waiting_opens.push_front(w);
+    }
+}
+
+/// Stops the open of the file at `path`: true when it was still waiting (it never opens), false
+/// when it was already decoding (it is asked to stop, and may still land).
+pub(crate) fn cancel_open(app: &mut PhotocraftApp, path: &str) -> bool {
+    let before = app.jobs.waiting_opens.len();
+    app.jobs.waiting_opens.retain(|w| w.path.as_deref() != Some(path));
+    if app.jobs.waiting_opens.len() != before {
+        end_batch(app);
+        return true;
+    }
+    if let Some(job) = app.jobs.opens.iter().find(|o| o.path.as_deref() == Some(path)).map(|o| o.job) {
+        app.session.cancel_job(job);
+    }
+    false
+}
+
 /// Start a set of files opened together: the `batch` of their [`OpenOrder`]s. Its tabs follow the
 /// documents and opens already there. Call [`end_batch`] once every member has been started.
 pub(crate) fn begin_batch(app: &mut PhotocraftApp) -> u64 {
@@ -387,8 +490,11 @@ pub(crate) fn opened_in_order(jobs: &mut JobsUi, order: OpenOrder) {
 pub(crate) fn end_batch(app: &mut PhotocraftApp) {
     let waiting: Vec<u64> =
         app.held_memory_prompts.iter().filter_map(|m| m.order.map(|o| o.batch)).chain(app.held_opens.iter().filter_map(|h| h.order.map(|o| o.batch))).collect();
-    let JobsUi { opens, batches, .. } = &mut app.jobs;
-    batches.retain(|b| opens.iter().any(|o| o.order.is_some_and(|x| x.batch == b.id)) || waiting.contains(&b.id));
+    let JobsUi { opens, batches, waiting_opens, .. } = &mut app.jobs;
+    batches.retain(|b| {
+        let has = |o: &Option<OpenOrder>| o.is_some_and(|x| x.batch == b.id);
+        opens.iter().any(|o| has(&o.order)) || waiting_opens.iter().any(|w| has(&w.order)) || waiting.contains(&b.id)
+    });
 }
 
 /// The tab position for a member of a set that just opened: after the members before it that
@@ -543,6 +649,8 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if app.jobs.focus.is_some_and(|j| !app.jobs.opens.iter().any(|o| o.job == j)) {
         app.jobs.focus = app.jobs.opens.last().map(|o| o.job);
     }
+    // Files held at the job cap start as the jobs that just ended free their slots.
+    start_waiting_opens(app);
     close_after_saves(app, ctx);
     if app.saving() || app.printing() || app.exporting() {
         // Keep checking on a cancelled save's worker until it returns.
@@ -635,6 +743,60 @@ pub fn try_cancel(app: &mut PhotocraftApp, id: JobId) -> Result<(), CancelRefuse
 /// the UI thread before and stayed silent, so Beep When Done doesn't beep for them.
 const QUIET_JOBS: &[&str] = &["edit.copy", "edit.copyMerged", "select.loadSelection", "select.loadLuminosity"];
 
+/// A job that failed says so; a failed print no longer closes the app after saving ([`on_event`]).
+fn job_failed(app: &mut PhotocraftApp, command: &str, label: &str, err: &str) {
+    if matches!(command, "file.print" | "file.printOneCopy") {
+        app.jobs.close_after_saves = false;
+    }
+    app.sync_views();
+    notices::error(app, format!("{label}: {err}"));
+}
+
+/// A background save's end ([`on_event`]): save `i` of the running saves is finished.
+fn finish_save_job(app: &mut PhotocraftApp, ctx: &egui::Context, i: usize, e: JobEvent) {
+    // A cancelled save's worker may still be running: keep it counted until it returns.
+    let save = if app.jobs.saves[i].state.finished() {
+        app.jobs.saves.remove(i)
+    } else {
+        app.jobs.saves[i].ended = true;
+        app.jobs.saves[i].clone()
+    };
+    finish_save(app, ctx, save, &e.label, e.outcome);
+}
+
+/// A background open's end: its tab goes, the document lands or its failure is said, and a raw's
+/// open is over ([`on_event`]).
+fn finish_open_job(app: &mut PhotocraftApp, e: JobEvent) {
+    // Every end of the job frees its kept bytes, even when the tab is already gone (a cancelled
+    // open prompt clears the tabs).
+    let kept = app.jobs.open_bytes.remove(&e.id);
+    let Some(i) = app.jobs.opens.iter().position(|o| o.job == e.id) else {
+        return;
+    };
+    let tab = app.jobs.opens.remove(i);
+    let source = tab.path.as_deref().or(tab.error_source.as_deref()).unwrap_or(&tab.name);
+    match e.outcome {
+        JobOutcome::Done(v) => {
+            if let Err(err) = finish_open_tab_with(app, &tab, &v, kept) {
+                app.open_failed(source, &err);
+            }
+        }
+        JobOutcome::Failed(err) => {
+            // A template's worker name is Untitled-N, while its alert names the read source.
+            let reason = if tab.name != crate::file_open::display_name(source) { err.strip_prefix(&format!("{}: ", tab.name)).unwrap_or(&err) } else { &err };
+            app.open_failed(source, reason);
+        }
+        JobOutcome::Cancelled => {
+            app.ui.status = crate::i18n::fmt(tl!("Canceled opening {name}"), &[("name", &tab.name)]);
+            app.ui.status_error = false;
+        }
+    }
+    if let Some(p) = &tab.path {
+        crate::camera_raw_ui::open_ended(app, p);
+    }
+    end_batch(app);
+}
+
 /// Handles one finished job: optional completion beep, waiting control replies, and the
 /// command-specific open, save, transform and recovery paths.
 fn on_event(app: &mut PhotocraftApp, ctx: &egui::Context, e: JobEvent) {
@@ -694,43 +856,11 @@ fn on_event(app: &mut PhotocraftApp, ctx: &egui::Context, e: JobEvent) {
     if e.command == SAVE_JOB
         && let Some(i) = app.jobs.saves.iter().position(|s| s.job == e.id)
     {
-        // A cancelled save's worker may still be running: keep it counted until it returns.
-        let save = if app.jobs.saves[i].state.finished() {
-            app.jobs.saves.remove(i)
-        } else {
-            app.jobs.saves[i].ended = true;
-            app.jobs.saves[i].clone()
-        };
-        finish_save(app, ctx, save, &e.label, e.outcome);
+        finish_save_job(app, ctx, i, e);
         return;
     }
     if e.command == OPEN_JOB || app.jobs.opens.iter().any(|o| o.job == e.id) {
-        // Every end of the job frees its kept bytes, even when the tab is already gone (a cancelled
-        // open prompt clears the tabs).
-        let kept = app.jobs.open_bytes.remove(&e.id);
-        let Some(i) = app.jobs.opens.iter().position(|o| o.job == e.id) else {
-            return;
-        };
-        let tab = app.jobs.opens.remove(i);
-        let source = tab.path.as_deref().or(tab.error_source.as_deref()).unwrap_or(&tab.name);
-        match e.outcome {
-            JobOutcome::Done(v) => {
-                if let Err(err) = finish_open_tab_with(app, &tab, &v, kept) {
-                    app.open_failed(source, &err);
-                }
-            }
-            JobOutcome::Failed(err) => {
-                // A template's worker name is Untitled-N, while its alert names the read source.
-                let reason =
-                    if tab.name != crate::file_open::display_name(source) { err.strip_prefix(&format!("{}: ", tab.name)).unwrap_or(&err) } else { &err };
-                app.open_failed(source, reason);
-            }
-            JobOutcome::Cancelled => {
-                app.ui.status = crate::i18n::fmt(tl!("Canceled opening {name}"), &[("name", &tab.name)]);
-                app.ui.status_error = false;
-            }
-        }
-        end_batch(app);
+        finish_open_job(app, e);
         return;
     }
     // Export As: a layer composited for its dialog, or the files it wrote.
@@ -791,13 +921,7 @@ fn on_event(app: &mut PhotocraftApp, ctx: &egui::Context, e: JobEvent) {
             app.ui.status = e.label;
             app.ui.status_error = false;
         }
-        JobOutcome::Failed(err) => {
-            if matches!(e.command.as_str(), "file.print" | "file.printOneCopy") {
-                app.jobs.close_after_saves = false;
-            }
-            app.sync_views();
-            notices::error(app, format!("{}: {err}", e.label));
-        }
+        JobOutcome::Failed(err) => job_failed(app, &e.command, &e.label, &err),
         JobOutcome::Cancelled => {
             app.ui.status = crate::i18n::fmt(tl!("Canceled {label}"), &[("label", &e.label)]);
             app.ui.status_error = false;
@@ -935,8 +1059,20 @@ pub(crate) fn after_open(
     let opened = crate::i18n::fmt(tl!("Opened {name}"), &[("name", name)]);
     app.ui.status = opened.clone();
     app.ui.status_error = false;
+    // A raw of a set whose Camera Raw dialog closed while it was being developed: Cancel, Done,
+    // or Open without its tile picked closes it; Open with it picked keeps it as developed with
+    // its defaults.
+    let after_dialog = crate::camera_raw_ui::after_dialog(app, path);
+    if after_dialog == Some(crate::camera_raw_ui::AfterDialog::Close) {
+        if let Some(i) = app.session.documents().iter().position(|st| st.doc.id == document) {
+            app.session.close(i);
+        }
+        app.sync_views();
+        app.ui.status = crate::i18n::fmt(tl!("Canceled opening {name}"), &[("name", name)]);
+        return Ok(());
+    }
     // A raw opens in Camera Raw first; the dialog says how it was developed.
-    if crate::camera_raw_ui::wants_open_dialog(app, warnings) {
+    if after_dialog.is_none() && crate::camera_raw_ui::wants_open_dialog(app, warnings) {
         crate::camera_raw_ui::queue_open_dialog(app, document, name, path, bytes, warnings)?;
         notices::io_warnings(app, &opened, &crate::camera_raw_ui::without_develop_note(warnings));
     } else {

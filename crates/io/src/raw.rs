@@ -48,6 +48,34 @@ fn upright_preview(raw: &[u8], jpeg: &[u8], limits: &photocraft_raw::Limits) -> 
     Ok(img.oriented(o)?)
 }
 
+/// A small picture of a raw for a filmstrip tile, from the camera's embedded JPEG: upright, as
+/// 8-bit RGBA in the preview's own colours, box-shrunk to at most `max_side` pixels on its long
+/// side. Decodes the smallest preview at least `max_side` long, so it takes a fraction of the
+/// time developing the raw does. `None` when the file has no JPEG preview that decodes.
+pub fn tile_preview(raw: &[u8], max_side: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let jpeg = photocraft_raw::embedded_jpeg_preview_covering(raw, max_side).or_else(|| photocraft_raw::embedded_jpeg_preview(raw))?;
+    let img = upright_preview(raw, &jpeg, &limits()).ok()?;
+    let (w, h) = img.dimensions();
+    Some(shrink_rgba8(&img.to_rgba8(), w, h, max_side.max(1)))
+}
+
+/// `rgba` (`w`×`h`, 8-bit RGBA) box-averaged down to at most `max_side` pixels on its long side.
+fn shrink_rgba8(rgba: &[u8], w: u32, h: u32, max_side: u32) -> (u32, u32, Vec<u8>) {
+    let k = w.max(h).div_ceil(max_side).max(1) as usize;
+    let (w, h) = (w as usize, h as usize);
+    let (tw, th) = (w.div_ceil(k), h.div_ceil(k));
+    let mut acc = vec![[0u32; 5]; tw * th];
+    for (i, px) in rgba.as_chunks::<4>().0.iter().take(w * h).enumerate() {
+        let a = &mut acc[(i / w / k) * tw + (i % w) / k];
+        for c in 0..4 {
+            a[c] += u32::from(px[c]);
+        }
+        a[4] += 1;
+    }
+    let out = acc.iter().flat_map(|a| (0..4).map(move |c| (a[c] + a[4] / 2).checked_div(a[4]).unwrap_or(0) as u8)).collect();
+    (tw as u32, th as u32, out)
+}
+
 /// Camera Raw's Temperature, Tint, Exposure, Shadows, Highlights, Clarity, Texture and Dehaze,
 /// applied while developing the sensor data (the open-time Camera Raw dialog) instead of to the
 /// developed RGB pixels, the demosaic method, and the crop.
@@ -119,7 +147,7 @@ fn import_raw_tuned_inner(name: &str, bytes: &[u8], tuning: &RawTuning, decode: 
     // The colour rendering the default open used (a look fitted to the camera's JPEG for files
     // without colour calibration), so re-developing changes only what the sliders change.
     let camera_look = decode.look.clone();
-    let mut opts = DevelopOptions { limits: limits(), exposure, demosaic: tuning.demosaic, tone, camera_look, ..Default::default() };
+    let mut opts = DevelopOptions { limits: limits(), exposure, demosaic: tuning.demosaic, tone, camera_look, denoiser: DENOISER, ..Default::default() };
     let wb_applied = match sensor.camera_wb {
         Some(m) => {
             let g = wb_gains(tuning.temperature, tuning.tint);
@@ -195,6 +223,12 @@ impl std::fmt::Debug for RawDecode {
 }
 
 impl RawDecode {
+    /// The memory its sensor data takes, in bytes.
+    fn memory(&self) -> u64 {
+        let s = &self.sensor;
+        (s.data.len() * 2 + s.float_data.as_ref().map_or(0, |f| f.len() * 4)) as u64
+    }
+
     /// Decodes `bytes` and fits its look, as a default open does.
     pub fn new(bytes: &[u8]) -> Result<RawDecode, IoError> {
         let sensor = decode_sensor(bytes, &limits())?;
@@ -215,9 +249,168 @@ impl RawDecode {
         &self.tone_curve
     }
 
+    /// The colour temperature the raw was shot at, in kelvin: its as-shot white (the file's white chromaticity, else
+    /// its neutral, else the camera's multipliers) through its colour calibration. `None` for a raw without a
+    /// calibration to read it through, or a white off the range of daylight and lamps.
+    pub fn as_shot_kelvin(&self) -> Option<f64> {
+        let color = &self.sensor.color;
+        if color.calibrations.is_empty() {
+            return None;
+        }
+        let xy = match color.as_shot_white_xy {
+            Some(xy) => xy,
+            None => {
+                let neutral = color.as_shot_neutral.or_else(|| self.sensor.camera_wb.map(|m| m.map(|v| 1.0 / v)))?;
+                if neutral.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+                    return None;
+                }
+                color.neutral_to_xy(neutral)
+            }
+        };
+        let kelvin = photocraft_raw::cct(xy);
+        (kelvin.is_finite() && (1500.0..=25_000.0).contains(&kelvin)).then_some(kelvin)
+    }
+
     /// `true` if this was decoded from `bytes`.
     fn is_of(&self, bytes: &[u8]) -> bool {
         self.fingerprint == Fingerprint::of(bytes)
+    }
+}
+
+/// What [`Demosaic::Denoise`] cleans the mosaic with: the denoise model the app set ([`set_denoise_model`]), else the
+/// built-in denoiser (block-matching on the photo's own measured noise), which needs no model or download.
+const DENOISER: Option<photocraft_raw::Denoiser> = Some(photocraft_raw::Denoiser(denoise_mosaic));
+
+/// The denoise model [`Demosaic::Denoise`] runs, when the app found one.
+#[cfg(not(target_arch = "wasm32"))]
+static DENOISE_MODEL: Mutex<Option<Arc<craft::raw_denoise::runtime::CpuRunner>>> = Mutex::new(None);
+
+/// Sets the denoise model [`Demosaic::Denoise`] runs (`None`: the built-in denoiser). Raws developed from now on use it.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_denoise_model(model: Option<Arc<craft::raw_denoise::runtime::CpuRunner>>) {
+    *DENOISE_MODEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = model;
+}
+
+/// The model set with [`set_denoise_model`].
+#[cfg(not(target_arch = "wasm32"))]
+fn denoise_model() -> Option<Arc<craft::raw_denoise::runtime::CpuRunner>> {
+    DENOISE_MODEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
+/// The mosaic `mosaic` (`width × height`, white 1, before white balance) with its colour cell `cell`, cleaned and
+/// demosaiced: the camera's colours at every pixel. A model that fails says why, by its name: the develop then
+/// demosaics without denoise and warns.
+fn denoise_mosaic(mosaic: &[f32], width: usize, height: usize, cell: [u8; 4]) -> Result<Vec<[f32; 3]>, String> {
+    let layout = craft::raw_denoise::bayer::Layout::from_cell(cell).ok_or_else(|| "not a Bayer mosaic".to_string())?;
+    let control = craft::raw_denoise::Control::default();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let model = denoise_model();
+        let denoiser = model.as_ref().map_or_else(
+            || format!("{}/{}", craft::raw_denoise::builtin::ID, craft::raw_denoise::builtin::VERSION),
+            |m| format!("{}/{}", m.manifest().id, m.manifest().version),
+        );
+        let kept = denoise_cache::Kept::of(mosaic, (width, height), cell, &denoiser);
+        if let Some(found) = kept.as_ref().and_then(|k| k.read(width * height)) {
+            return Ok(found);
+        }
+        let out = match &model {
+            Some(model) => craft::raw_denoise::denoise_with_model(mosaic, width, height, layout, Some(1.0), model, &control)
+                .map_err(|e| format!("{}: {e}", model.manifest().name))?,
+            None => craft::raw_denoise::denoise_builtin(mosaic, width, height, layout, Some(1.0), &control).map_err(|e| e.to_string())?,
+        };
+        if let Some(kept) = kept {
+            kept.keep(|path, key| craft::raw_denoise::product::write(path, &out, key).is_ok());
+        }
+        Ok(out.data)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let out = craft::raw_denoise::denoise_builtin(mosaic, width, height, layout, Some(1.0), &control).map_err(|e| e.to_string())?;
+        Ok(out.data)
+    }
+}
+
+/// Denoised raws kept on the scratch disk, beside the scratch folder, so a raw opened again with Denoise reads its
+/// denoised picture back instead of denoising it again (seconds for the built-in denoiser, much longer for a model).
+/// Each is kept under its mosaic and what denoised it; the oldest go when they pass [`denoise_cache::BUDGET`].
+#[cfg(not(target_arch = "wasm32"))]
+mod denoise_cache {
+    use std::path::{Path, PathBuf};
+
+    /// The most bytes the kept pictures take together.
+    pub(super) const BUDGET: u64 = 4 << 30;
+    /// Their files' extension.
+    const EXT: &str = "pcdn";
+
+    /// The folder: `raw-denoise` beside the scratch folder; `None` without a scratch disk.
+    fn folder() -> Option<PathBuf> {
+        Some(photocraft_raster::spill::stats().dir?.parent()?.join("raw-denoise"))
+    }
+
+    /// A picture's place in the cache and the key it is checked by.
+    pub(super) struct Kept {
+        path: PathBuf,
+        key: String,
+    }
+
+    impl Kept {
+        /// Where the mosaic `mosaic` (`width × height`, its colour cell `cell`) denoised by `denoiser` is kept.
+        pub(super) fn of(mosaic: &[f32], (width, height): (usize, usize), cell: [u8; 4], denoiser: &str) -> Option<Self> {
+            let dir = folder()?;
+            // Two lanes of a multiply-xor hash over every sample's bits: a new mosaic, crop or white level is a new key.
+            let mut lanes = [0x9e37_79b9_7f4a_7c15u64 ^ width as u64, 0xc2b2_ae3d_27d4_eb4fu64 ^ height as u64];
+            for (k, v) in mosaic.iter().enumerate() {
+                let lane = &mut lanes[k & 1];
+                *lane = (*lane ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01b3).rotate_left(29);
+            }
+            let key =
+                format!("{:016x}{:016x}-{}-{}", lanes[0], lanes[1], cell.iter().map(u8::to_string).collect::<String>(), craft::raw_denoise::product::ALGORITHM);
+            let name: String = format!("{key}-{denoiser}").chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+            Some(Self { path: dir.join(format!("{name}.{EXT}")), key: format!("{key}|{denoiser}") })
+        }
+
+        /// The kept picture of `pixels` pixels, when there is one for this key: the camera's colours at every pixel.
+        pub(super) fn read(&self, pixels: usize) -> Option<Vec<[f32; 3]>> {
+            let picture = craft::raw_denoise::product::read(&self.path, &self.key, 1).ok().filter(|p| p.data.len() == pixels)?;
+            // Read: it is the newest again, the last to go.
+            let _ = std::fs::File::options().append(true).open(&self.path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+            Some(picture.data)
+        }
+
+        /// Keeps the picture `write` writes to a path under a key, then lets the oldest go past the budget. A picture
+        /// that can't be kept is denoised again next time; nothing else changes.
+        pub(super) fn keep(&self, write: impl FnOnce(&Path, &str) -> bool) {
+            if let Some(dir) = self.path.parent()
+                && std::fs::create_dir_all(dir).is_ok()
+                && write(&self.path, &self.key)
+            {
+                prune(dir, BUDGET);
+            }
+        }
+    }
+
+    /// Deletes the oldest kept pictures in `dir` until they take no more than `budget` bytes.
+    fn prune(dir: &Path, budget: u64) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let mut kept: Vec<(PathBuf, u64, std::time::SystemTime)> = entries
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == EXT))
+            .filter_map(|e| {
+                let meta = e.metadata().ok()?;
+                Some((e.path(), meta.len(), meta.modified().ok()?))
+            })
+            .collect();
+        kept.sort_by_key(|(_, _, changed)| *changed);
+        let mut total: u64 = kept.iter().map(|(_, len, _)| len).sum();
+        for (path, len, _) in kept {
+            if total <= budget {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(len);
+            }
+        }
     }
 }
 
@@ -263,11 +456,23 @@ impl Fingerprint {
 }
 
 /// The decodes of the last opens that await their Camera Raw dialog (see
-/// [`ImportOptions::keep_raw`](crate::ImportOptions::keep_raw)): at most two, so several raws
-/// opened at once each find theirs, and the oldest goes first. The dialog takes its own out.
+/// [`ImportOptions::keep_raw`](crate::ImportOptions::keep_raw)), so a set of raws opened at once
+/// each find theirs and the dialog switches between them without decoding a file again (that took
+/// seconds a raw). As many as fit in [`kept_budget`], at least [`KEPT_MIN`]; the oldest goes
+/// first. The dialog takes its own out.
 static KEPT: Mutex<Vec<Arc<RawDecode>>> = Mutex::new(Vec::new());
 
-const KEPT_MAX: usize = 2;
+/// Decodes kept whatever their size.
+const KEPT_MIN: usize = 2;
+/// And at most this many.
+const KEPT_MAX: usize = 64;
+
+/// The memory the kept decodes may take: a quarter of what is available, at most 8 GiB (2 GiB
+/// when it can't be measured).
+fn kept_budget() -> u64 {
+    const GIB: u64 = 1 << 30;
+    crate::memory::available().map_or(2 * GIB, |a| (a / 4).min(8 * GIB))
+}
 
 fn kept() -> std::sync::MutexGuard<'static, Vec<Arc<RawDecode>>> {
     KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -280,6 +485,33 @@ pub fn take_kept_decode(bytes: &[u8]) -> Option<Arc<RawDecode>> {
     let mut kept = kept();
     let at = kept.iter().position(|d| d.fingerprint == want)?;
     Some(kept.remove(at))
+}
+
+/// The kept decode of the raw file `bytes`, left kept for the dialog: a look ahead (for its curve)
+/// that took it out dropped it, and showing the raw then decoded it again.
+pub fn kept_decode(bytes: &[u8]) -> Option<Arc<RawDecode>> {
+    let want = Fingerprint::of(bytes);
+    kept().iter().find(|d| d.fingerprint == want).cloned()
+}
+
+/// Keeps `decode` again for a later [`take_kept_decode`]: a raw the open-time dialog showed and
+/// left, so showing it again reads its file but does not decode it (seconds for a large raw). The
+/// oldest go first past [`kept_budget`], as with the opens' own.
+pub fn keep_decode(decode: Arc<RawDecode>) {
+    let budget = kept_budget();
+    let mut kept = kept();
+    if kept.iter().any(|d| d.fingerprint == decode.fingerprint) {
+        return;
+    }
+    kept.push(decode);
+    while kept.len() > KEPT_MIN && (kept.len() > KEPT_MAX || kept.iter().map(|d| d.memory()).sum::<u64>() > budget) {
+        kept.remove(0);
+    }
+}
+
+/// Frees every kept decode (the Camera Raw dialog they waited for has closed).
+pub fn drop_kept_decodes() {
+    kept().clear();
 }
 
 /// A fitted look's tone curve as knots for [`photocraft_raw::retone`] (which reads them
@@ -344,13 +576,13 @@ pub fn import_raw(name: &str, bytes: &[u8]) -> Result<ImportResult, IoError> {
 
 /// Develops a raw file with the default settings and the `demosaic` method.
 pub fn import_raw_demosaic(name: &str, bytes: &[u8], demosaic: Demosaic) -> Result<ImportResult, IoError> {
-    import_raw_with(name, bytes, &DevelopOptions { limits: limits(), demosaic, ..Default::default() })
+    import_raw_with(name, bytes, &DevelopOptions { limits: limits(), demosaic, denoiser: DENOISER, ..Default::default() })
 }
 
 /// [`import_raw_demosaic`] that also keeps the sensor data and the fitted look for the file's
 /// Camera Raw dialog ([`take_kept_decode`]).
 pub fn import_raw_demosaic_keeping(name: &str, bytes: &[u8], demosaic: Demosaic) -> Result<ImportResult, IoError> {
-    import_raw_with_inner(name, bytes, &DevelopOptions { limits: limits(), demosaic, ..Default::default() }, true)
+    import_raw_with_inner(name, bytes, &DevelopOptions { limits: limits(), demosaic, denoiser: DENOISER, ..Default::default() }, true)
 }
 
 /// Smallest preview long edge preferred for the colour fit (a smaller preview decodes faster;
@@ -462,11 +694,15 @@ fn import_raw_with_inner(name: &str, bytes: &[u8], opts: &DevelopOptions, keep: 
     match develop_fitted(bytes, opts, keep) {
         Ok((dev, kept_parts)) => {
             if let Some((sensor, look)) = kept_parts {
+                let decode = Arc::new(RawDecode::from_parts(bytes, sensor, look));
+                let budget = kept_budget();
                 let mut kept = kept();
-                if kept.len() == KEPT_MAX {
+                // One a look ahead made of the same file gives way to this one (it carries the fitted look).
+                kept.retain(|d| d.fingerprint != decode.fingerprint);
+                kept.push(decode);
+                while kept.len() > KEPT_MIN && (kept.len() > KEPT_MAX || kept.iter().map(|d| d.memory()).sum::<u64>() > budget) {
                     kept.remove(0);
                 }
-                kept.push(Arc::new(RawDecode::from_parts(bytes, sensor, look)));
             }
             let summary = format!("{DEVELOPED_NOTE} ({} demosaic, as-shot white balance)", opts.demosaic.id());
             developed_document(name, bytes, format, dev, &summary)
@@ -535,6 +771,15 @@ fn jxl_preview_image(raw: &[u8], p: photocraft_raw::DecodedPreview) -> Result<Im
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tile_preview_is_shrunk_to_its_long_side() {
+        let rgba: Vec<u8> = (0..10 * 4).flat_map(|i| [(i % 256) as u8, 7, 9, 255]).collect();
+        let (w, h, px) = shrink_rgba8(&rgba, 10, 4, 5);
+        assert_eq!((w, h, px.len()), (5, 2, 5 * 2 * 4));
+        assert_eq!(&px[4..8], &[8, 7, 9, 255][..]);
+        assert!(tile_preview(b"not a raw file", 240).is_none());
+    }
 
     /// A caller's tighter limits hold for the sensor decode, not only for the develop after it (#9462).
     #[test]

@@ -65,6 +65,8 @@ fn ignore_sidecar_choice_skips_open_routes_but_keeps_explicit_file_import() {
     app.run("prefs.set", json!({"path": "rawDefaults.ignoreXmpSidecars", "value": true})).unwrap();
     filmstrip::open_held(&mut app, &ctx, 0).unwrap();
     assert_eq!(shown(&app).exposure, 0.0, "the ignored sidecar does not fill RAW Develop");
+    // Showing a raw picks it alone; Open opens the raws picked in the filmstrip, so both are picked.
+    menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"picked": [0, 1]}}})).unwrap().unwrap();
     let opened = menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"contrast": 15}, "commit": true}})).unwrap().unwrap();
     assert_eq!(opened["opened"].as_array().map(Vec::len), Some(2));
     let sizes: Vec<_> = app.session.documents().iter().map(|st| (st.doc.size.width, st.doc.size.height)).collect();
@@ -146,6 +148,7 @@ fn enabling_sidecars_after_queueing_applies_and_preserves_the_unshown_crop() {
             assert_eq!(load(&mut saved, bytes).unwrap().crop, Some(crop));
             assert_eq!(saved.exposure, settings.exposure);
         } else {
+            menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"picked": [0, 1]}}})).unwrap().unwrap();
             let opened = menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"commit": true}})).unwrap().unwrap();
             assert_eq!(opened["opened"].as_array().map(Vec::len), Some(2));
             let sizes: Vec<_> = app.session.documents().iter().map(|s| (s.doc.size.width, s.doc.size.height)).collect();
