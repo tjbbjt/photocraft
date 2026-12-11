@@ -527,13 +527,11 @@ fn draw(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize), f: usize,
             }
             let u = (ox as f32 + 0.5) / dw as f32;
             let sx = sx0 as f32 + if mirror { 1.0 - u } else { u } * sw;
-            let (qx, qy) = ((sx as usize).min(w - 1), (sy as usize).min(h - 1));
-            let q = qy * w + qx;
             let edge = (u.min(1.0 - u).min(v.min(1.0 - v)) * 8.0).min(1.0) * between(fade, lw, lh, f, x, y);
             if edge <= 0.0 {
                 continue;
             }
-            pixel[..ch.min(8)].copy_from_slice(&img[q * ch..q * ch + ch.min(8)]);
+            sample(img, (w, h, ch), (sx, sy), &mut pixel);
             let a = split.cloudiness(&pixel, ch.min(8), 0) * belongs(sx, sy) * edge;
             if a <= 0.0 {
                 continue;
@@ -544,6 +542,20 @@ fn draw(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize), f: usize,
                 *o += (cloud - *o) * a;
             }
         }
+    }
+}
+
+/// The first channels (up to 8) of `img` (`w` × `h`, `ch` channels) at (`x`, `y`) px, between the pixels' middles:
+/// a cloud scaled up is drawn smooth, not in blocks of its source pixels.
+fn sample(img: &[f32], (w, h, ch): (usize, usize, usize), (x, y): (f32, f32), out: &mut [f32; 8]) {
+    let (fx, fy) = ((x - 0.5).clamp(0.0, (w - 1) as f32), (y - 0.5).clamp(0.0, (h - 1) as f32));
+    let (x0, y0) = (fx as usize, fy as usize);
+    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+    let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+    let n = ch.min(8);
+    for (c, o) in out[..n].iter_mut().enumerate() {
+        let at = |x: usize, y: usize| img[(y * w + x) * ch + c];
+        *o = (at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx) * (1.0 - ty) + (at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx) * ty;
     }
 }
 
