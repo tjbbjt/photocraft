@@ -161,16 +161,17 @@ impl Blocks {
         ((means.iter().map(|m| (m - mid).powi(2)).sum::<f64>() / n).sqrt() as f32) < EVEN_SPREAD
     }
 
-    /// The light block `k` holds the painted sky to: its clear sky's where it has enough, else, where it is even and
-    /// beside the hole, its picture's (the haze the hole meets).
+    /// The light block `k` holds the painted sky to. Beside the hole, where the block is even, its picture's as it
+    /// looks (a haze the hole meets, or a sky whose clear pixels are only its darker ones): the painted sky meets the
+    /// picture there. Elsewhere its clear sky's, where it has enough.
     fn lit(&self, k: usize) -> Option<[f32; 3]> {
-        if self.known(k) {
-            return Some([0, 1, 2].map(|c| self.mean(k, c)));
-        }
         let (bx, by) = (k % self.bw, k / self.bw);
         let beside =
             (by.saturating_sub(1)..(by + 2).min(self.bh)).any(|ny| (bx.saturating_sub(1)..(bx + 2).min(self.bw)).any(|nx| self.holes[ny * self.bw + nx] > 0));
-        (beside && self.even(k)).then(|| [0, 1, 2].map(|c| (self.all[k * 3 + c] / f64::from(self.seen[k])) as f32))
+        if beside && self.even(k) {
+            return Some([0, 1, 2].map(|c| (self.all[k * 3 + c] / f64::from(self.seen[k])) as f32));
+        }
+        self.known(k).then(|| [0, 1, 2].map(|c| self.mean(k, c)))
     }
 
     /// The sky's light per block: a plane in x and y fitted to the known blocks (by least squares, each counting by

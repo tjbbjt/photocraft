@@ -924,7 +924,7 @@ fn the_painted_sky_meets_an_even_haze_at_the_holes_edge() {
                 sky(y)
             } else if x >= 360 && y < 60 {
                 // A cloud with shapes: 8 px squares lighter and darker.
-                let lum = if (x / 8 + y / 8) % 2 == 0 { 0.95 } else { 0.78 };
+                let lum = if (x / 8 + y / 8).is_multiple_of(2) { 0.95 } else { 0.78 };
                 [lum, lum, lum + 0.01]
             } else if x < 280 && y < 160 {
                 haze.map(|c| c + noise(i))
@@ -937,6 +937,35 @@ fn the_painted_sky_meets_an_even_haze_at_the_holes_edge() {
     super::sky_paint::paint(&mut img, &px, (w, h, 3), |_| 200, 1);
     let near = (16..96).flat_map(|y| (144..edge).map(move |x| (y, x))).map(|(y, x)| img[(y * w + x) * 3]).sum::<f32>() / (80 * 16) as f32;
     assert!((near - haze[0]).abs() < 0.05, "the fill beside the haze is {near}, the haze {}", haze[0]);
+}
+
+/// Where the picture beside the hole is an even mix of clear sky and lighter haze (pixel by pixel), its clear pixels are
+/// only its darker ones: the painted sky meets the mix as it looks, not its clear pixels' darker mean.
+#[test]
+fn the_painted_sky_meets_an_even_mix_of_sky_and_haze_as_it_looks() {
+    let (w, h, edge) = (400usize, 240usize, 160usize);
+    let px: Vec<Px> = (0..w * h).map(|i| if i % w < edge { Px::Hole } else { Px::Source }).collect();
+    let sky = |y: usize| [0.3 + 0.1 * y as f32 / h as f32, 0.4, 0.6];
+    let haze = [0.62, 0.62, 0.66];
+    let mut img = vec![0.0f32; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let v = if x >= 360 && y < 60 {
+                let lum = if (x / 8 + y / 8).is_multiple_of(2) { 0.95 } else { 0.78 };
+                [lum, lum, lum + 0.01]
+            } else if x >= edge && x < 280 && y < 160 && (x + y).is_multiple_of(2) {
+                haze
+            } else {
+                sky(y)
+            };
+            img[i * 3..i * 3 + 3].copy_from_slice(&v);
+        }
+    }
+    let looks = (0..80).map(|y| (img[(y * w + edge) * 3] + img[(y * w + edge + 1) * 3]) / 2.0).sum::<f32>() / 80.0;
+    super::sky_paint::paint(&mut img, &px, (w, h, 3), |_| 200, 1);
+    let near = (16..96).flat_map(|y| (144..edge).map(move |x| (y, x))).map(|(y, x)| img[(y * w + x) * 3]).sum::<f32>() / (80 * 16) as f32;
+    assert!((near - looks).abs() < 0.05, "the fill beside the mix is {near}, the mix looks {looks}");
 }
 
 /// A mask grown by r: each set pixel spreads r px across and down (a square), no farther.
