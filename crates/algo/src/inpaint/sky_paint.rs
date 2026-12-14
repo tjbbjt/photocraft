@@ -31,9 +31,10 @@ const CLEAR: f32 = 0.3;
 const CLOUD: f32 = 0.5;
 /// Blocks from the picture's clouds over which the pieced fill (going on from them) gives way to the painted sky.
 const FROM_CLOUD: f32 = 3.0;
-/// A block is even (haze or clear sky, not a cloud's shapes) when the luminance of its [`SUB`] px cells spreads less
-/// than this; the cells count with at least [`SUB_SHARE`] of their pixels picture.
-const EVEN_SPREAD: f32 = 0.012;
+/// A block is even (haze or clear sky, faint blobs and all) when the luminance of its [`SUB`] px cells spreads less
+/// than this; at this or more it has a cloud's shapes. The cells count with at least [`SUB_SHARE`] of their pixels
+/// picture.
+const SHAPE_SPREAD: f32 = 0.03;
 const SUB: usize = 8;
 const SUBS: usize = (BLOCK / SUB) * (BLOCK / SUB);
 const SUB_SHARE: usize = SUB * SUB / 4;
@@ -149,26 +150,66 @@ impl Blocks {
 
     /// Whether block `k` is mostly picture and even: haze or clear sky, without a cloud's shapes.
     fn even(&self, k: usize) -> bool {
+        self.spread(k).is_some_and(|d| d < SHAPE_SPREAD)
+    }
+
+    /// How much the luminance of block `k`'s [`SUB`] px cells spreads (their standard deviation), when it is mostly
+    /// picture.
+    fn spread(&self, k: usize) -> Option<f32> {
         if (self.seen[k] as f32) < CLEAR_SHARE * (BLOCK * BLOCK) as f32 {
-            return false;
+            return None;
         }
+        self.cells_spread(k, 4)
+    }
+
+    /// How much the luminance of block `k`'s cells spreads, over its cells that are mostly picture, when there are at
+    /// least `least` of them.
+    fn cells_spread(&self, k: usize, least: usize) -> Option<f32> {
         let means: Vec<f64> = self.sub[k * SUBS..(k + 1) * SUBS].iter().filter(|c| c.1 as usize >= SUB_SHARE).map(|c| c.0 / f64::from(c.1)).collect();
-        if means.len() < 4 {
-            return false;
+        if means.len() < least {
+            return None;
         }
         let n = means.len() as f64;
         let mid = means.iter().sum::<f64>() / n;
-        ((means.iter().map(|m| (m - mid).powi(2)).sum::<f64>() / n).sqrt() as f32) < EVEN_SPREAD
+        Some((means.iter().map(|m| (m - mid).powi(2)).sum::<f64>() / n).sqrt() as f32)
+    }
+
+    /// Whether block `k` is beside the hole (it or one of its eight neighbours holds hole pixels).
+    fn beside(&self, k: usize) -> bool {
+        let (bx, by) = (k % self.bw, k / self.bw);
+        (by.saturating_sub(1)..(by + 2).min(self.bh)).any(|ny| (bx.saturating_sub(1)..(bx + 2).min(self.bw)).any(|nx| self.holes[ny * self.bw + nx] > 0))
+    }
+
+    /// Whether block `k` is a cloud the pieced fill goes on from: enough cloud, with a cloud's shapes. A block the hole
+    /// cuts is judged by the picture cells it has; with fewer than two it isn't a cloud (its neighbours say).
+    fn cloud_shapes(&self, k: usize) -> bool {
+        self.cloud[k] as f32 >= (BLOCK * BLOCK) as f32 / 16.0 && self.cells_spread(k, 2).is_some_and(|d| d >= SHAPE_SPREAD)
+    }
+
+    /// One log line on the blocks beside the hole, for the probe: how many, how many are met as they look (even), how
+    /// many are clouds, and how much the cloudy ones spread.
+    fn report(&self) {
+        let beside: Vec<usize> = (0..self.bw * self.bh).filter(|&k| self.seen[k] > 0 && self.beside(k)).collect();
+        let even = beside.iter().filter(|&&k| self.even(k)).count();
+        let clouds = beside.iter().filter(|&&k| self.cloud_shapes(k)).count();
+        let mut cloudy: Vec<f32> = beside.iter().filter(|&&k| self.cloud[k] > 0).filter_map(|&k| self.spread(k)).collect();
+        cloudy.sort_by(f32::total_cmp);
+        let at = |q: f32| cloudy.get(((cloudy.len() as f32 - 1.0) * q).round() as usize).copied().unwrap_or(0.0);
+        eprintln!(
+            "content-aware fill sky: {} blocks beside the hole, {even} met as they look, {clouds} clouds; cloudy ones spread {:.4}/{:.4}/{:.4} (quarter/half/three quarters of {})",
+            beside.len(),
+            at(0.25),
+            at(0.5),
+            at(0.75),
+            cloudy.len()
+        );
     }
 
     /// The light block `k` holds the painted sky to. Beside the hole, where the block is even, its picture's as it
     /// looks (a haze the hole meets, or a sky whose clear pixels are only its darker ones): the painted sky meets the
     /// picture there. Elsewhere its clear sky's, where it has enough.
     fn lit(&self, k: usize) -> Option<[f32; 3]> {
-        let (bx, by) = (k % self.bw, k / self.bw);
-        let beside =
-            (by.saturating_sub(1)..(by + 2).min(self.bh)).any(|ny| (bx.saturating_sub(1)..(bx + 2).min(self.bw)).any(|nx| self.holes[ny * self.bw + nx] > 0));
-        if beside && self.even(k) {
+        if self.beside(k) && self.even(k) {
             return Some([0, 1, 2].map(|c| (self.all[k * 3 + c] / f64::from(self.seen[k])) as f32));
         }
         self.known(k).then(|| [0, 1, 2].map(|c| self.mean(k, c)))
@@ -215,9 +256,8 @@ impl Blocks {
     /// [`FROM_CLOUD`] blocks off them (eight ways). An even block is haze, not a cloud, however light.
     fn open(&self) -> Vec<f32> {
         let (bw, bh) = (self.bw, self.bh);
-        let area = (BLOCK * BLOCK) as f32;
         let mut from = vec![f32::MAX; bw * bh];
-        let mut queue: std::collections::VecDeque<usize> = (0..bw * bh).filter(|&k| self.cloud[k] as f32 >= area / 16.0 && !self.even(k)).collect();
+        let mut queue: std::collections::VecDeque<usize> = (0..bw * bh).filter(|&k| self.cloud_shapes(k)).collect();
         queue.iter().for_each(|&k| from[k] = 0.0);
         while let Some(k) = queue.pop_front() {
             let next = from[k] + 1.0;
@@ -320,6 +360,7 @@ pub(super) fn paint(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
     if blocks.holes.iter().all(|n| *n == 0) {
         return 0;
     }
+    blocks.report();
     let Some(light) = blocks.light() else { return 0 };
     let open = blocks.open();
     let tiles = blocks.grain(img, (w, h, ch), &light, seed);
