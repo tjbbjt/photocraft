@@ -36,6 +36,8 @@ const FROM_CLOUD: f32 = 3.0;
 /// picture.
 const SHAPE_SPREAD: f32 = 0.03;
 const SUB: usize = 8;
+/// A cloud's smooth middle is at least this share of the way from the clear sky's luminance to the clouds' white.
+const WHITE_SHARE: f32 = 0.75;
 const SUBS: usize = (BLOCK / SUB) * (BLOCK / SUB);
 const SUB_SHARE: usize = SUB * SUB / 4;
 
@@ -263,19 +265,52 @@ impl Blocks {
         self.seen[k] > 0 && 2 * self.cloud[k] >= self.seen[k]
     }
 
-    /// The picture's clouds: the blocks with a cloud's shapes, and the mostly cloudy blocks joined to them (eight
-    /// ways) through mostly cloudy blocks, a cloud mass's smooth middle however far from its edge. An even block on
-    /// its own (a haze apart from the clouds) is not a cloud, however light.
+    /// Block `k`'s mean luminance over its picture pixels.
+    fn lum(&self, k: usize) -> f32 {
+        let n = f64::from(self.seen[k].max(1));
+        ((0.25 * self.all[k * 3] + 0.5 * self.all[k * 3 + 1] + 0.25 * self.all[k * 3 + 2]) / n) as f32
+    }
+
+    /// How light a block must be to be the smooth middle of a cloud rather than a haze: [`WHITE_SHARE`] of the way
+    /// from the clear sky's luminance to the clouds' white (the luminance nine tenths of the cells of the blocks
+    /// with a cloud's shapes stay below). `None` without clear sky or such cells.
+    fn middle_lum(&self) -> Option<f32> {
+        let (mut sum, mut n) = (0f64, 0u64);
+        for k in 0..self.bw * self.bh {
+            sum += 0.25 * self.sum[k * 3] + 0.5 * self.sum[k * 3 + 1] + 0.25 * self.sum[k * 3 + 2];
+            n += u64::from(self.clear[k]);
+        }
+        if n == 0 {
+            return None;
+        }
+        let sky = (sum / n as f64) as f32;
+        let mut cells: Vec<f32> = (0..self.bw * self.bh)
+            .filter(|&k| self.cloud_shapes(k))
+            .flat_map(|k| self.sub[k * SUBS..(k + 1) * SUBS].iter().filter(|c| c.1 as usize >= SUB_SHARE).map(|c| (c.0 / f64::from(c.1)) as f32))
+            .collect();
+        if cells.is_empty() {
+            return None;
+        }
+        cells.sort_by(f32::total_cmp);
+        let white = cells[((cells.len() - 1) as f32 * 0.9).round() as usize];
+        Some(sky + WHITE_SHARE * (white - sky))
+    }
+
+    /// The picture's clouds: the blocks with a cloud's shapes, and the mostly cloudy blocks about as light as the
+    /// clouds' white ([`Self::middle_lum`]) joined to them (eight ways) through such blocks: a cloud mass's smooth
+    /// middle, however far from its edge. A haze (cloudy by the split, but well below the clouds' white) is not a
+    /// cloud, whatever it touches.
     fn clouds(&self) -> Vec<bool> {
         let (bw, bh) = (self.bw, self.bh);
         let mut cloud: Vec<bool> = (0..bw * bh).map(|k| self.cloud_shapes(k)).collect();
+        let Some(middle) = self.middle_lum() else { return cloud };
         let mut queue: Vec<usize> = (0..bw * bh).filter(|&k| cloud[k]).collect();
         while let Some(k) = queue.pop() {
             let (bx, by) = (k % bw, k / bw);
             for ny in by.saturating_sub(1)..(by + 2).min(bh) {
                 for nx in bx.saturating_sub(1)..(bx + 2).min(bw) {
                     let n = ny * bw + nx;
-                    if !cloud[n] && self.mostly_cloud(n) {
+                    if !cloud[n] && self.mostly_cloud(n) && self.lum(n) >= middle {
                         cloud[n] = true;
                         queue.push(n);
                     }
