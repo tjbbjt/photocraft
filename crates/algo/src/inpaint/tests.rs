@@ -1561,6 +1561,41 @@ fn a_cloud_cut_by_a_margin_goes_on_past_the_edge() {
     assert!((edge..w).all(|x| (0..h).all(|y| at(&img, x, y) == at(&before, x, y))), "the picture stays");
 }
 
+/// A faint cloud the edge cuts gets no cap: the nearest whole cloud is far brighter, and laid over the cut it was a
+/// bright cloud that ended at the picture's edge.
+#[test]
+fn a_faint_cut_cloud_gets_no_bright_cap() {
+    let (w, h, edge) = (420usize, 220usize, 160usize);
+    let blob = |x: usize, y: usize, (cx, cy, r): (f32, f32, f32)| {
+        (1.0 - ((x as f32 - cx).powi(2) / (1.6 * r).powi(2) + (y as f32 - cy).powi(2) / r.powi(2)).sqrt()).clamp(0.0, 1.0)
+    };
+    let clouds = [(300.0, 160.0, 12.0), (380.0, 120.0, 10.0), (260.0, 70.0, 10.0)];
+    let faint = (edge as f32, 110.0, 16.0);
+    let px: Vec<Px> = (0..w * h).map(|i| if i % w < edge { Px::Hole } else { Px::Source }).collect();
+    let mut img = vec![0.0f32; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let t = y as f32 / h as f32;
+            let sky = [0.2 + 0.1 * t, 0.28 + 0.1 * t, 0.5];
+            let (bright, dim) = if x < edge {
+                (0.0, 0.0)
+            } else {
+                ((clouds.iter().map(|&c| blob(x, y, c)).fold(0.0, f32::max) * 3.0).min(1.0), (blob(x, y, faint) * 3.0).min(1.0))
+            };
+            img[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&[0, 1, 2].map(|k| {
+                let v = sky[k] + (0.62 - sky[k]) * dim;
+                v + (0.88 - v) * bright
+            }));
+        }
+    }
+    let before = img.clone();
+    super::clouds::stamp(&mut img, &px, (w, h, 3), |_| 200, 8, 7);
+    let at = |v: &[f32], x: usize, y: usize| v[(y * w + x) * 3];
+    let brightest = (100..120).flat_map(|y| (edge - 8..edge).map(move |x| (x, y))).map(|(x, y)| at(&img, x, y)).fold(0.0, f32::max);
+    assert!(brightest < 0.7, "beside the faint cut the fill reaches {brightest}, the faint cloud 0.62 and the whole clouds 0.88");
+    assert!((edge..w).all(|x| (0..h).all(|y| at(&img, x, y) == at(&before, x, y))), "the picture stays");
+}
+
 /// No stamp meets the picture where the picture is clear sky: beside the cut cloud it goes on, but
 /// along the rest of the edge the fill next to the picture's blue sky stays sky (a cloud laid over
 /// the cut was drawn on there too and ended in a flat line along the old edge).

@@ -190,13 +190,16 @@ impl Blocks {
     /// many are clouds, and how much the cloudy ones spread.
     fn report(&self, open: &[f32]) {
         let beside: Vec<usize> = (0..self.bw * self.bh).filter(|&k| self.seen[k] > 0 && self.beside(k)).collect();
-        let even = beside.iter().filter(|&&k| open[k] >= 1.0 && self.even(k)).count();
+        let met: Vec<usize> = beside.iter().copied().filter(|&k| open[k] >= 1.0 && self.even(k)).collect();
+        let even = met.len();
+        // How many of those are mostly cloud (a haze, or a cloud mass smooth enough to pass for one).
+        let cloudy_met = met.iter().filter(|&&k| 2 * self.cloud[k] >= self.seen[k]).count();
         let clouds = beside.iter().filter(|&&k| self.cloud_shapes(k)).count();
         let mut cloudy: Vec<f32> = beside.iter().filter(|&&k| self.cloud[k] > 0).filter_map(|&k| self.spread(k)).collect();
         cloudy.sort_by(f32::total_cmp);
         let at = |q: f32| cloudy.get(((cloudy.len() as f32 - 1.0) * q).round() as usize).copied().unwrap_or(0.0);
         eprintln!(
-            "content-aware fill sky: {} blocks beside the hole, {even} met as they look, {clouds} clouds; cloudy ones spread {:.4}/{:.4}/{:.4} (quarter/half/three quarters of {})",
+            "content-aware fill sky: {} blocks beside the hole, {even} met as they look ({cloudy_met} of them mostly cloud), {clouds} clouds; cloudy ones spread {:.4}/{:.4}/{:.4} (quarter/half/three quarters of {})",
             beside.len(),
             at(0.25),
             at(0.5),

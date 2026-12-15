@@ -51,6 +51,9 @@ const CAP_COVER: f32 = 1.2;
 const CAP_INTO: f32 = 0.3;
 const CAP_SCALE: (f32, f32) = (0.3, 3.0);
 const MIN_CAP_CELLS: usize = 3;
+/// A cut cloud is capped only with a whole cloud within this much of its brightness: a faint wisp the edge cuts (a
+/// haze blob) capped with the nearest bright cloud got a bright cloud that ended at the picture's edge.
+const CAP_LUM_GAP: f32 = 0.15;
 /// A cloud is cut by the edge only where the edge runs through its body: the cut is at least this
 /// share of the cloud's width [`INWARD`] cells in from it. A rounded top that just touches the
 /// edge (a cut of a few cells where the cloud is wide below) is whole, and gets no cloud past it.
@@ -440,6 +443,9 @@ fn caps(img: &mut [f32], px: &[Px], cells: &Cells, (split, ids): (&Split, &[u32]
                 return placed;
             };
             let cloud = library[k];
+            if (cloud.lum - lum).abs() > CAP_LUM_GAP {
+                continue;
+            }
             let (b0, b1, b2, b3) = cloud.bounds;
             let src = (b0.saturating_sub(MARGIN), b1.saturating_sub(MARGIN), (b2 + MARGIN).min(lw), (b3 + MARGIN).min(lh));
             let extent = (if way.0 != 0 { b3 - b1 } else { b2 - b0 }).max(1);
