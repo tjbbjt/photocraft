@@ -18,6 +18,8 @@ use crate::poisson::membrane_fill;
 
 /// The block the sky's light is measured and spread in, px.
 const BLOCK: usize = 32;
+/// How far from `PHOTOCRAFT_CAF_AT` the blocks [`Blocks::describe_at`] describes may be, px.
+const DESCRIBE_REACH: usize = 160;
 /// A block's clear sky counts with at least this share of its pixels known clear sky.
 const CLEAR_SHARE: f32 = 0.25;
 /// A grain tile's side, px; its blocks must be nearly all known clear sky.
@@ -210,6 +212,36 @@ impl Blocks {
             at(0.75),
             cloudy.len()
         );
+        self.describe_at(open, &joined);
+    }
+
+    /// With `PHOTOCRAFT_CAF_AT=x,y` (picture px, as the probe's "blotchiest at"), one line per block beside the hole
+    /// within [`DESCRIBE_REACH`] of that point: how the stages saw it, to see why a spot was filled as it was.
+    fn describe_at(&self, open: &[f32], joined: &[bool]) {
+        let Some(at) = std::env::var("PHOTOCRAFT_CAF_AT").ok() else { return };
+        let Some((x, y)) = at.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<usize>().ok()?, y.trim().parse::<usize>().ok()?))) else {
+            return;
+        };
+        let middle = self.middle_lum();
+        eprintln!("content-aware fill sky: blocks beside the hole near ({x}, {y}); a cloud's middle needs lum {middle:?}");
+        for k in (0..self.bw * self.bh).filter(|&k| self.seen[k] > 0 && self.beside(k)) {
+            let (cx, cy) = ((k % self.bw) * BLOCK + BLOCK / 2, (k / self.bw) * BLOCK + BLOCK / 2);
+            if cx.abs_diff(x) > DESCRIBE_REACH || cy.abs_diff(y) > DESCRIBE_REACH {
+                continue;
+            }
+            eprintln!(
+                "content-aware fill sky: block at ({cx}, {cy}): {} px seen, {:.0}% cloud, lum {:.3}, spread {}, shapes {}, joined {}, open {:.2}, even {}, met as it looks {}",
+                self.seen[k],
+                100.0 * self.cloud[k] as f32 / self.seen[k] as f32,
+                self.lum(k),
+                self.spread(k).map_or_else(|| "-".to_owned(), |v| format!("{v:.4}")),
+                self.cloud_shapes(k),
+                joined[k],
+                open[k],
+                self.even(k),
+                open[k] >= 1.0 && self.even(k),
+            );
+        }
     }
 
     /// The light block `k` holds the painted sky to. Beside the hole, where the block is even and clear of the
