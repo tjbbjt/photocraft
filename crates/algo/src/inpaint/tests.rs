@@ -909,12 +909,12 @@ fn a_blotchy_filled_sky_is_painted_smooth_in_the_pictures_tone() {
 /// cloud), the painted sky meets the haze instead of stepping down to the clear sky's tone beside it.
 #[test]
 fn the_painted_sky_meets_an_even_haze_at_the_holes_edge() {
-    let (w, h, edge) = (400usize, 240usize, 160usize);
+    let (w, h, edge) = (520usize, 240usize, 160usize);
     let px: Vec<Px> = (0..w * h).map(|i| if i % w < edge { Px::Hole } else { Px::Source }).collect();
     let noise = |i: usize| ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as f32 / (1u64 << 24) as f32 * 0.02 - 0.01;
     let sky = |y: usize| [0.3 + 0.1 * y as f32 / h as f32, 0.4, 0.6];
-    // The haze ends four blocks from the hole: where it meets the clear sky inside a block, that block has shapes,
-    // and the pieced fill goes on from it as from a cloud's.
+    // The haze ends well away from the hole: where it meets the clear sky inside a block, that block has shapes, and
+    // near a cloud's shapes neither the pieced fill gives way nor is the picture met as it looks.
     let haze = [0.62, 0.62, 0.66];
     let mut img = vec![0.0f32; w * h * 3];
     for y in 0..h {
@@ -922,11 +922,11 @@ fn the_painted_sky_meets_an_even_haze_at_the_holes_edge() {
             let i = y * w + x;
             let v = if x < edge {
                 sky(y)
-            } else if x >= 360 && y < 60 {
+            } else if x >= 480 && y < 60 {
                 // A cloud with shapes: 8 px squares lighter and darker.
                 let lum = if (x / 8 + y / 8).is_multiple_of(2) { 0.95 } else { 0.78 };
                 [lum, lum, lum + 0.01]
-            } else if x < 280 && y < 160 {
+            } else if x < 344 && y < 160 {
                 haze.map(|c| c + noise(i))
             } else {
                 sky(y).map(|c| c + noise(i))
@@ -943,7 +943,7 @@ fn the_painted_sky_meets_an_even_haze_at_the_holes_edge() {
 /// only its darker ones: the painted sky meets the mix as it looks, not its clear pixels' darker mean.
 #[test]
 fn the_painted_sky_meets_an_even_mix_of_sky_and_haze_as_it_looks() {
-    let (w, h, edge) = (400usize, 240usize, 160usize);
+    let (w, h, edge) = (520usize, 240usize, 160usize);
     let px: Vec<Px> = (0..w * h).map(|i| if i % w < edge { Px::Hole } else { Px::Source }).collect();
     let sky = |y: usize| [0.3 + 0.1 * y as f32 / h as f32, 0.4, 0.6];
     let haze = [0.62, 0.62, 0.66];
@@ -951,10 +951,10 @@ fn the_painted_sky_meets_an_even_mix_of_sky_and_haze_as_it_looks() {
     for y in 0..h {
         for x in 0..w {
             let i = y * w + x;
-            let v = if x >= 360 && y < 60 {
+            let v = if x >= 480 && y < 60 {
                 let lum = if (x / 8 + y / 8).is_multiple_of(2) { 0.95 } else { 0.78 };
                 [lum, lum, lum + 0.01]
-            } else if x >= edge && x < 280 && y < 160 && (x + y).is_multiple_of(2) {
+            } else if x >= edge && x < 344 && y < 160 && (x + y).is_multiple_of(2) {
                 haze
             } else {
                 sky(y)
@@ -972,7 +972,7 @@ fn the_painted_sky_meets_an_even_mix_of_sky_and_haze_as_it_looks() {
 /// in its own tone, not left as the pieced fill as if it were a cloud's edge.
 #[test]
 fn a_haze_with_faint_blobs_beside_the_hole_is_painted_in_its_tone() {
-    let (w, h, edge) = (400usize, 240usize, 160usize);
+    let (w, h, edge) = (520usize, 240usize, 160usize);
     let px: Vec<Px> = (0..w * h).map(|i| if i % w < edge { Px::Hole } else { Px::Source }).collect();
     let sky = |y: usize| [0.3 + 0.1 * y as f32 / h as f32, 0.4, 0.6];
     let blob = |x: usize, y: usize| 0.02 * ((x as f32 / 10.0).sin() * (y as f32 / 10.0).cos());
@@ -980,10 +980,10 @@ fn a_haze_with_faint_blobs_beside_the_hole_is_painted_in_its_tone() {
     for y in 0..h {
         for x in 0..w {
             let i = y * w + x;
-            let v = if x >= 360 && y < 60 {
+            let v = if x >= 480 && y < 60 {
                 let lum = if (x / 8 + y / 8).is_multiple_of(2) { 0.95 } else { 0.78 };
                 [lum, lum, lum + 0.01]
-            } else if x >= edge && x < 280 && y < 160 {
+            } else if x >= edge && x < 344 && y < 160 {
                 [0.62, 0.62, 0.66].map(|c| c + blob(x, y))
             } else {
                 sky(y)
@@ -994,6 +994,36 @@ fn a_haze_with_faint_blobs_beside_the_hole_is_painted_in_its_tone() {
     super::sky_paint::paint(&mut img, &px, (w, h, 3), |_| 200, 1);
     let near = (16..96).flat_map(|y| (144..edge).map(move |x| (y, x))).map(|(y, x)| img[(y * w + x) * 3]).sum::<f32>() / (80 * 16) as f32;
     assert!((near - 0.62).abs() < 0.06, "the fill beside the haze is {near}, the haze 0.62");
+}
+
+/// A cloud the hole cuts has a smooth, even middle, but it isn't a haze: its light isn't spread over the painted sky,
+/// which stays the clear sky's beside it (spread, the cloud's light turned the whole fill grey).
+#[test]
+fn a_cut_clouds_even_middle_does_not_light_the_painted_sky() {
+    let (w, h, edge) = (400usize, 240usize, 160usize);
+    let px: Vec<Px> = (0..w * h).map(|i| if i % w < edge { Px::Hole } else { Px::Source }).collect();
+    let sky = |y: usize| [0.3 + 0.1 * y as f32 / h as f32, 0.4, 0.6];
+    let mut img = vec![0.0f32; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let v = if x < edge {
+                sky(y)
+            } else if x < 224 && y < 96 {
+                [0.85, 0.85, 0.86]
+            } else if x < 240 && y < 112 {
+                // The cloud's edge: its shapes.
+                let lum = if (x / 8 + y / 8).is_multiple_of(2) { 0.9 } else { 0.55 };
+                [lum, lum, lum + 0.02]
+            } else {
+                sky(y)
+            };
+            img[i * 3..i * 3 + 3].copy_from_slice(&v);
+        }
+    }
+    super::sky_paint::paint(&mut img, &px, (w, h, 3), |_| 200, 1);
+    let near = (16..80).flat_map(|y| (96..128).map(move |x| (y, x))).map(|(y, x)| img[(y * w + x) * 3]).sum::<f32>() / (64 * 32) as f32;
+    assert!(near < 0.45, "the fill beside the cloud is {near}, the clear sky about 0.32 and the cloud 0.85");
 }
 
 /// A mask grown by r: each set pixel spreads r px across and down (a square), no farther.

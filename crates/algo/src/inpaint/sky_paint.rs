@@ -188,9 +188,9 @@ impl Blocks {
 
     /// One log line on the blocks beside the hole, for the probe: how many, how many are met as they look (even), how
     /// many are clouds, and how much the cloudy ones spread.
-    fn report(&self) {
+    fn report(&self, open: &[f32]) {
         let beside: Vec<usize> = (0..self.bw * self.bh).filter(|&k| self.seen[k] > 0 && self.beside(k)).collect();
-        let even = beside.iter().filter(|&&k| self.even(k)).count();
+        let even = beside.iter().filter(|&&k| open[k] >= 1.0 && self.even(k)).count();
         let clouds = beside.iter().filter(|&&k| self.cloud_shapes(k)).count();
         let mut cloudy: Vec<f32> = beside.iter().filter(|&&k| self.cloud[k] > 0).filter_map(|&k| self.spread(k)).collect();
         cloudy.sort_by(f32::total_cmp);
@@ -205,11 +205,12 @@ impl Blocks {
         );
     }
 
-    /// The light block `k` holds the painted sky to. Beside the hole, where the block is even, its picture's as it
-    /// looks (a haze the hole meets, or a sky whose clear pixels are only its darker ones): the painted sky meets the
-    /// picture there. Elsewhere its clear sky's, where it has enough.
-    fn lit(&self, k: usize) -> Option<[f32; 3]> {
-        if self.beside(k) && self.even(k) {
+    /// The light block `k` holds the painted sky to. Beside the hole, where the block is even and clear of the
+    /// picture's clouds (`open` 1: a cloud's smooth middle is even too, and its light spread over the fill turned the
+    /// sky grey), its picture's as it looks (a haze the hole meets, or a sky whose clear pixels are only its darker
+    /// ones): the painted sky meets the picture there. Elsewhere its clear sky's, where it has enough.
+    fn lit(&self, k: usize, open: &[f32]) -> Option<[f32; 3]> {
+        if open[k] >= 1.0 && self.beside(k) && self.even(k) {
             return Some([0, 1, 2].map(|c| (self.all[k * 3 + c] / f64::from(self.seen[k])) as f32));
         }
         self.known(k).then(|| [0, 1, 2].map(|c| self.mean(k, c)))
@@ -218,7 +219,7 @@ impl Blocks {
     /// The sky's light per block: a plane in x and y fitted to the known blocks (by least squares, each counting by
     /// its clear sky; evaluated no further than half the known rows above them), and what it leaves of each lit block
     /// ([`Self::lit`]) spread as a membrane. `None` without a known block.
-    fn light(&self) -> Option<Vec<f32>> {
+    fn light(&self, open: &[f32]) -> Option<Vec<f32>> {
         let (bw, bh) = (self.bw, self.bh);
         let known: Vec<usize> = (0..bw * bh).filter(|&k| self.known(k)).collect();
         let (top, bottom) = (known.iter().map(|k| k / bw).min()?, known.iter().map(|k| k / bw).max()?);
@@ -236,7 +237,7 @@ impl Blocks {
         let mut rest = vec![0f32; bw * bh * 3];
         let mut unknown = vec![true; bw * bh];
         for (k, (unknown, rest)) in unknown.iter_mut().zip(rest.as_chunks_mut::<3>().0).enumerate() {
-            if let Some(v) = self.lit(k) {
+            if let Some(v) = self.lit(k, open) {
                 *unknown = false;
                 for (c, (rest, v)) in rest.iter_mut().zip(v).enumerate() {
                     *rest = v - at(k, c);
@@ -360,9 +361,9 @@ pub(super) fn paint(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
     if blocks.holes.iter().all(|n| *n == 0) {
         return 0;
     }
-    blocks.report();
-    let Some(light) = blocks.light() else { return 0 };
     let open = blocks.open();
+    blocks.report(&open);
+    let Some(light) = blocks.light(&open) else { return 0 };
     let tiles = blocks.grain(img, (w, h, ch), &light, seed);
     let dims = (blocks.bw, blocks.bh);
     // Near the horizon the pieced fill stays (the land's edge and the haze above it).
