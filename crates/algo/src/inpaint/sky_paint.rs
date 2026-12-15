@@ -193,13 +193,15 @@ impl Blocks {
         let met: Vec<usize> = beside.iter().copied().filter(|&k| open[k] >= 1.0 && self.even(k)).collect();
         let even = met.len();
         // How many of those are mostly cloud (a haze, or a cloud mass smooth enough to pass for one).
-        let cloudy_met = met.iter().filter(|&&k| 2 * self.cloud[k] >= self.seen[k]).count();
+        let cloudy_met = met.iter().filter(|&&k| self.mostly_cloud(k)).count();
+        let joined = self.clouds();
         let clouds = beside.iter().filter(|&&k| self.cloud_shapes(k)).count();
+        let masses = beside.iter().filter(|&&k| joined[k] && !self.cloud_shapes(k)).count();
         let mut cloudy: Vec<f32> = beside.iter().filter(|&&k| self.cloud[k] > 0).filter_map(|&k| self.spread(k)).collect();
         cloudy.sort_by(f32::total_cmp);
         let at = |q: f32| cloudy.get(((cloudy.len() as f32 - 1.0) * q).round() as usize).copied().unwrap_or(0.0);
         eprintln!(
-            "content-aware fill sky: {} blocks beside the hole, {even} met as they look ({cloudy_met} of them mostly cloud), {clouds} clouds; cloudy ones spread {:.4}/{:.4}/{:.4} (quarter/half/three quarters of {})",
+            "content-aware fill sky: {} blocks beside the hole, {even} met as they look ({cloudy_met} of them mostly cloud), {clouds} clouds and {masses} smooth cloud middles; cloudy ones spread {:.4}/{:.4}/{:.4} (quarter/half/three quarters of {})",
             beside.len(),
             at(0.25),
             at(0.5),
@@ -256,12 +258,40 @@ impl Blocks {
         Some(light)
     }
 
-    /// Per block, how far the pieced fill gives way to the painted sky: 0 at the picture's clouds, 1 from
-    /// [`FROM_CLOUD`] blocks off them (eight ways). An even block is haze, not a cloud, however light.
+    /// Whether block `k` is mostly cloud (by the split; a haze can be too).
+    fn mostly_cloud(&self, k: usize) -> bool {
+        self.seen[k] > 0 && 2 * self.cloud[k] >= self.seen[k]
+    }
+
+    /// The picture's clouds: the blocks with a cloud's shapes, and the mostly cloudy blocks joined to them (eight
+    /// ways) through mostly cloudy blocks, a cloud mass's smooth middle however far from its edge. An even block on
+    /// its own (a haze apart from the clouds) is not a cloud, however light.
+    fn clouds(&self) -> Vec<bool> {
+        let (bw, bh) = (self.bw, self.bh);
+        let mut cloud: Vec<bool> = (0..bw * bh).map(|k| self.cloud_shapes(k)).collect();
+        let mut queue: Vec<usize> = (0..bw * bh).filter(|&k| cloud[k]).collect();
+        while let Some(k) = queue.pop() {
+            let (bx, by) = (k % bw, k / bw);
+            for ny in by.saturating_sub(1)..(by + 2).min(bh) {
+                for nx in bx.saturating_sub(1)..(bx + 2).min(bw) {
+                    let n = ny * bw + nx;
+                    if !cloud[n] && self.mostly_cloud(n) {
+                        cloud[n] = true;
+                        queue.push(n);
+                    }
+                }
+            }
+        }
+        cloud
+    }
+
+    /// Per block, how far the pieced fill gives way to the painted sky: 0 at the picture's clouds ([`Self::clouds`]),
+    /// 1 from [`FROM_CLOUD`] blocks off them (eight ways).
     fn open(&self) -> Vec<f32> {
         let (bw, bh) = (self.bw, self.bh);
         let mut from = vec![f32::MAX; bw * bh];
-        let mut queue: std::collections::VecDeque<usize> = (0..bw * bh).filter(|&k| self.cloud_shapes(k)).collect();
+        let clouds = self.clouds();
+        let mut queue: std::collections::VecDeque<usize> = (0..bw * bh).filter(|&k| clouds[k]).collect();
         queue.iter().for_each(|&k| from[k] = 0.0);
         while let Some(k) = queue.pop_front() {
             let next = from[k] + 1.0;

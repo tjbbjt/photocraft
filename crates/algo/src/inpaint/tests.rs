@@ -1026,6 +1026,37 @@ fn a_cut_clouds_even_middle_does_not_light_the_painted_sky() {
     assert!(near < 0.45, "the fill beside the cloud is {near}, the clear sky about 0.32 and the cloud 0.85");
 }
 
+/// A wide cloud the hole cuts through its smooth middle, far from its shaped edge, is still a cloud: the pieced fill
+/// goes on from it there, not a painted sky met in the cloud's tone.
+#[test]
+fn a_wide_clouds_smooth_middle_keeps_the_pieced_fill() {
+    let (w, h, edge) = (560usize, 240usize, 160usize);
+    let px: Vec<Px> = (0..w * h).map(|i| if i % w < edge { Px::Hole } else { Px::Source }).collect();
+    let sky = |y: usize| [0.3 + 0.1 * y as f32 / h as f32, 0.4, 0.6];
+    let mut img = vec![0.0f32; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let v = if x < edge {
+                // The pieced fill, as it came.
+                [0.5, 0.5, 0.5]
+            } else if x < 400 && y < 128 {
+                [0.85, 0.85, 0.86]
+            } else if x < 416 && y < 144 {
+                // The cloud's far edge: its shapes, 7 blocks from the hole.
+                let lum = if (x / 8 + y / 8).is_multiple_of(2) { 0.9 } else { 0.55 };
+                [lum, lum, lum + 0.02]
+            } else {
+                sky(y)
+            };
+            img[i * 3..i * 3 + 3].copy_from_slice(&v);
+        }
+    }
+    super::sky_paint::paint(&mut img, &px, (w, h, 3), |_| 200, 1);
+    let near = (16..96).flat_map(|y| (144..edge).map(move |x| (y, x))).map(|(y, x)| img[(y * w + x) * 3]).sum::<f32>() / (80 * 16) as f32;
+    assert!((near - 0.5).abs() < 0.05, "the fill beside the cloud's middle is {near}, the pieced fill 0.5 (painted in the cloud's tone, 0.85)");
+}
+
 /// A mask grown by r: each set pixel spreads r px across and down (a square), no farther.
 #[test]
 fn a_mask_grows_by_its_radius_each_way() {
