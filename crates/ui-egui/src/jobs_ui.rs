@@ -747,12 +747,9 @@ fn log_content_aware_fill(outcome: &JobOutcome) {
     }
 }
 
-/// Handles one finished job: optional completion beep, waiting control replies, and the
-/// command-specific open, save, transform and recovery paths.
-fn on_event(app: &mut PhotocraftApp, ctx: &egui::Context, e: JobEvent) {
-    let cancelled_batch = stopped_with_report(&e);
-    // Every finished job in the log, with how long it ran, so a log shows what took the time
-    // (Edit ▸ Fill's Content-Aware too, which logs nothing of its own).
+/// Every finished job in the log, with how long it ran, so a log shows what took the time
+/// (Edit ▸ Fill's Content-Aware too, which logs nothing of its own).
+fn log_job_end(app: &PhotocraftApp, e: &JobEvent) {
     let ran =
         app.session.jobs_with_recent().into_iter().rev().find(|j| j.id == e.id).map(|j| format!(" after {:.1} s", j.elapsed_ms / 1000.0)).unwrap_or_default();
     let how = match &e.outcome {
@@ -764,6 +761,13 @@ fn on_event(app: &mut PhotocraftApp, ctx: &egui::Context, e: JobEvent) {
     if e.command == "edit.contentAwareFill" {
         log_content_aware_fill(&e.outcome);
     }
+}
+
+/// Handles one finished job: optional completion beep, waiting control replies, and the
+/// command-specific open, save, transform and recovery paths.
+fn on_event(app: &mut PhotocraftApp, ctx: &egui::Context, e: JobEvent) {
+    let cancelled_batch = stopped_with_report(&e);
+    log_job_end(app, &e);
     // Preferences ▸ General ▸ Beep When Done (off by default): a finished operation beeps, like
     // the reference application's cue. Cancelling is the user's own action and stays silent.
     if matches!(e.outcome, JobOutcome::Done(_))
