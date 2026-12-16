@@ -9,7 +9,7 @@
 
 use super::Px;
 use std::io::Write as _;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 /// A stage of a sky fill that a probe can leave out ([`leave_out_sky_stages`]), to see which one a flaw comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +34,22 @@ static LEFT_OUT: AtomicU8 = AtomicU8::new(0);
 /// same picture several ways to find which stage a flaw comes from; the app never calls it.
 pub fn leave_out_sky_stages(stages: &[SkyStage]) {
     LEFT_OUT.store(stages.iter().fold(0, |bits, stage| bits | *stage as u8), Ordering::Relaxed);
+}
+
+/// The probe's share of cloud around a hole's block above which the pieced fill goes on there (`u32::MAX`: the
+/// fill's own).
+static CLOUDY_AROUND: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// From now on, the pieced fill goes on deep in a hole where `share` or more of the picture around is cloud (none:
+/// the fill's own share, as always). For a probe trying the fill's tuning on a picture; the app never calls it.
+pub fn set_sky_cloudy_around(share: Option<f32>) {
+    CLOUDY_AROUND.store(share.map_or(u32::MAX, f32::to_bits), Ordering::Relaxed);
+}
+
+/// The probe's share set by [`set_sky_cloudy_around`], if any.
+pub(super) fn cloudy_around() -> Option<f32> {
+    let bits = CLOUDY_AROUND.load(Ordering::Relaxed);
+    (bits != u32::MAX).then(|| f32::from_bits(bits))
 }
 
 /// Whether `stage` is left out.
