@@ -388,7 +388,9 @@ impl Blocks {
             }
         }
         let around = self.clouds_around(&clouds);
-        from.iter().zip(&around).map(|(&d, &share)| smooth((d - 0.5) / FROM_CLOUD) * smooth((CLOUDY_AROUND - share) / (CLOUDY_AROUND - CLEAR_AROUND))).collect()
+        // A probe may try another share (`debug::set_sky_cloudy_around`); the clear one is half of it, as the fill's own.
+        let (cloudy, clear) = super::debug::cloudy_around().map_or((CLOUDY_AROUND, CLEAR_AROUND), |c| (c, c / 2.0));
+        from.iter().zip(&around).map(|(&d, &share)| smooth((d - 0.5) / FROM_CLOUD) * smooth((cloudy - share) / (cloudy - clear).max(1e-3))).collect()
     }
 
     /// Per block, the share of the picture's blocks within [`AROUND`] blocks (a square) that are its clouds

@@ -24,29 +24,38 @@
 //! - lines: straight edges 240 px or longer at any angle (a 4× smaller picture's brightness edges voting for lines), in
 //!   the fill and in the picture (its horizon), and the longest in the fill.
 //!
-//! `caf-crops.png` has, for each way in a row, the same two places at full size: where the first way's fill is
-//! blotchiest, and the fill's top-left corner. Its first row is the picture as given at those places: over a
-//! checkerboard where it is transparent, the fill's edge in magenta. The ways with a fill model (LaMa, MI-GAN) are
+//! `caf-crops.png` has, for each way in a row, the same places at full size: where the first way's fill is
+//! blotchiest, the fill's top-left corner, the left strip's edge at the blotchiest place's height, where the hole
+//! along the top reaches lowest left of the middle, and any `PC_CAF_CROPS` (`x,y;x,y`). Its first row is the picture
+//! as given at those places: over a checkerboard where it is transparent, the fill's edge in magenta. The ways with a
+//! fill model (LaMa, MI-GAN) are
 //! left out, saying so, when the model's file isn't in the models folder.
 
 use super::*;
-use photocraft_algo::inpaint::{SkyStage, leave_out_sky_stages};
+use photocraft_algo::inpaint::{SkyStage, leave_out_sky_stages, set_sky_cloudy_around};
 
-/// The ways the picture is filled: a name, the parameters over the base ones, and the sky stages left out.
-fn ways() -> Vec<(&'static str, Value, Vec<SkyStage>)> {
+/// The ways the picture is filled: a name, the parameters over the base ones, the sky stages left out, and the share
+/// of cloud around above which the pieced fill goes on deep in a hole (none: the fill's own).
+fn ways() -> Vec<(&'static str, Value, Vec<SkyStage>, Option<f32>)> {
     use SkyStage::{CutClouds, EdgeTone, Paint, ToneModel, WholeClouds};
-    // Classic + Depth with and without the sky stages, then the fill models: their fill guiding the photo's pieces
-    // (detail), the photo's pieces copied from near each pixel from the model's layout (stamp), and the model's fill
-    // as it is, scaled up.
-    // The fill models guiding the photo's pieces came out two to three times as blotchy as the picture (round 110),
-    // and are left out; LaMa alone stays to show a smooth sky's layout.
+    // Steps from the fill as it is towards the looks that came out best (round 145: the corner painted without whole
+    // clouds, the right strip's clouds pieced, the horizon continued by LaMa's layout): first the fill as it is, then
+    // without whole clouds, then that with the pieced fill reaching into less cloudy surroundings, then no sky stages,
+    // then LaMa's layout stamped with the photo's pieces with and without the sky stages, then LaMa alone to compare.
     vec![
-        ("every stage, painted sky", json!({}), vec![]),
-        ("every stage, pieced sky", json!({}), vec![Paint]),
-        ("painted sky, no whole clouds", json!({}), vec![WholeClouds]),
-        ("no sky stages", json!({}), vec![ToneModel, CutClouds, WholeClouds, EdgeTone, Paint]),
-        ("LaMa layout, stamped, painted sky", json!({"method": "lama", "stamp": true, "matchDepth": true}), vec![]),
-        ("LaMa alone", json!({"method": "lama", "detail": false}), vec![]),
+        ("every stage, painted sky", json!({}), vec![], None),
+        ("no whole clouds", json!({}), vec![WholeClouds], None),
+        ("no whole clouds, pieced from a third cloud around", json!({}), vec![WholeClouds], Some(0.33)),
+        ("no whole clouds, pieced from a fifth cloud around", json!({}), vec![WholeClouds], Some(0.2)),
+        ("no sky stages", json!({}), vec![ToneModel, CutClouds, WholeClouds, EdgeTone, Paint], None),
+        ("LaMa layout, stamped, no whole clouds", json!({"method": "lama", "stamp": true, "matchDepth": true}), vec![WholeClouds], None),
+        (
+            "LaMa layout, stamped, no sky stages",
+            json!({"method": "lama", "stamp": true, "matchDepth": true}),
+            vec![ToneModel, CutClouds, WholeClouds, EdgeTone, Paint],
+            None,
+        ),
+        ("LaMa alone", json!({"method": "lama", "detail": false}), vec![], None),
     ]
 }
 
@@ -458,9 +467,9 @@ fn crop(px: &[[f32; 4]], (w, h): (usize, usize), (cx, cy): (usize, usize), (cw, 
     (0..ch).flat_map(|y| px[(y0 + y) * w + x0..(y0 + y) * w + x0 + cw].iter().copied()).collect()
 }
 
-/// The crops' first row: the picture as given at the two places `at`, over a checkerboard where it is transparent, with
+/// The crops' first row: the picture as given at the places `at`, over a checkerboard where it is transparent, with
 /// the edge of the fill (`holes`) in magenta.
-fn given_row(given: &[[f32; 4]], holes: &[bool], (w, h): (usize, usize), at: [(usize, usize); 2], size: (usize, usize)) -> Vec<[f32; 4]> {
+fn given_row(given: &[[f32; 4]], holes: &[bool], (w, h): (usize, usize), at: &[(usize, usize)], size: (usize, usize)) -> Vec<[f32; 4]> {
     let shown = |x: usize, y: usize| {
         let i = y * w + x;
         let outside = |inside: bool, j: usize| inside && !holes[j];
@@ -473,8 +482,8 @@ fn given_row(given: &[[f32; 4]], holes: &[bool], (w, h): (usize, usize), at: [(u
     };
     // Placed as `crop` places them.
     let (cw, ch) = (size.0.min(w), size.1.min(h));
-    let origins = at.map(|(cx, cy)| (cx.saturating_sub(cw / 2).min(w - cw), cy.saturating_sub(ch / 2).min(h - ch)));
-    let mut row = Vec::with_capacity((2 * cw + 8) * ch);
+    let origins: Vec<(usize, usize)> = at.iter().map(|&(cx, cy)| (cx.saturating_sub(cw / 2).min(w - cw), cy.saturating_sub(ch / 2).min(h - ch))).collect();
+    let mut row = Vec::with_capacity((at.len() * (cw + 8)) * ch);
     for y in 0..ch {
         for (k, &(x0, y0)) in origins.iter().enumerate() {
             if k > 0 {
@@ -484,6 +493,19 @@ fn given_row(given: &[[f32; 4]], holes: &[bool], (w, h): (usize, usize), at: [(u
         }
     }
     row
+}
+
+/// Where the hole along the picture's left side ends at row `y` (the left strip's edge), if the row starts in the hole.
+fn left_edge(holes: &[bool], (w, h): (usize, usize), y: usize) -> Option<(usize, usize)> {
+    let y = y.min(h.saturating_sub(1));
+    let row = &holes[y * w..(y + 1) * w];
+    (row.first() == Some(&true)).then(|| (row.iter().position(|h| !*h).unwrap_or(w), y))
+}
+
+/// Where the hole along the picture's top reaches lowest between a quarter and a half of the way across (where
+/// clouds are seeded into the top of the fill), if the top is in the hole there.
+fn seed_top(holes: &[bool], (w, h): (usize, usize)) -> Option<(usize, usize)> {
+    (w / 4..w / 2).step_by(16).filter(|&x| holes[x]).map(|x| (x, (0..h).find(|&y| !holes[y * w + x]).unwrap_or(h))).max_by_key(|&(_, depth)| depth)
 }
 
 /// `r`'s width and height, as the pixel arithmetic here takes them.
@@ -607,17 +629,25 @@ fn caf_probe() {
     let rows = mh.min(1400);
     let (uw, uh) = (mw as usize, mh as usize);
     let holes: Vec<bool> = fill.iter().map(|f| *f > 0.0).collect();
-    // The two places cropped in every way: where the first way's fill is blotchiest, and the fill's top-left corner.
+    // The places cropped in every way: where the first way's fill is blotchiest, the fill's top-left corner, the left
+    // edge of the hole at the blotchiest place's height (the left strip above the horizon), and where the top of the
+    // hole is lowest a little left of the middle (where clouds are seeded into the top), each with `PC_CAF_CROPS`'s
+    // `x,y;x,y` after them.
     let corner = {
         let first = holes.iter().position(|h| *h).unwrap_or(0);
         let left = (0..uw).find(|&x| (0..uh).any(|y| holes[y * uw + x])).unwrap_or(0);
         (left, first / uw)
     };
     const CROP: (usize, usize) = (1000, 625);
-    let mut places: Option<[(usize, usize); 2]> = None;
+    let mut places: Option<Vec<(usize, usize)>> = None;
+    let more: Vec<(usize, usize)> = std::env::var("PC_CAF_CROPS")
+        .unwrap_or_default()
+        .split(';')
+        .filter_map(|p| p.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<usize>().ok()?.min(uw - 1), y.trim().parse::<usize>().ok()?.min(uh - 1)))))
+        .collect();
     let mut crops: Vec<Vec<[f32; 4]>> = Vec::new();
     let mut measures = String::new();
-    for (n, (name, over, left_out)) in ways().into_iter().enumerate() {
+    for (n, (name, over, left_out, cloudy)) in ways().into_iter().enumerate() {
         let mut params = json!({"method": "classicDepth"});
         for source in [&over, &extra] {
             if let (Value::Object(base), Value::Object(more)) = (&mut params, source) {
@@ -633,6 +663,7 @@ fn caf_probe() {
             continue;
         }
         leave_out_sky_stages(&left_out);
+        set_sky_cloudy_around(cloudy);
         let mut s = crate::session();
         s.add_document(doc.clone(), None);
         let picked = selection.clone();
@@ -644,6 +675,7 @@ fn caf_probe() {
         let started = std::time::Instant::now();
         let result = s.execute("edit.contentAwareFill", params.clone());
         leave_out_sky_stages(&[]);
+        set_sky_cloudy_around(None);
         eprintln!("caf probe {}: {name} {params} in {:.1} s: {result:?}", n + 1, started.elapsed().as_secs_f32());
         let st = s.active().unwrap();
         let rect = st.doc.bounds();
@@ -659,7 +691,13 @@ fn caf_probe() {
             eprintln!("{line}");
             measures.push_str(&line);
             measures.push('\n');
-            let at = *places.get_or_insert([m.worst, corner]);
+            let at = places.get_or_insert_with(|| {
+                let mut at = vec![m.worst, corner];
+                at.extend(left_edge(&holes, (uw, uh), m.worst.1));
+                at.extend(seed_top(&holes, (uw, uh)));
+                at.extend(&more);
+                at
+            });
             let mut row = Vec::new();
             let pieces: Vec<Vec<[f32; 4]>> = at.iter().map(|&c| crop(&px, (uw, uh), c, CROP)).collect();
             let (cw, ch) = (CROP.0.min(uw), CROP.1.min(uh));
@@ -672,7 +710,7 @@ fn caf_probe() {
                 }
             }
             // The way's number as white squares along the top, as on the sheet.
-            let rw = 2 * cw + 8;
+            let rw = pieces.len() * (cw + 8) - 8;
             for k in 0..n + 1 {
                 for y in 12..24 {
                     for x in 12 + k * 24..24 + k * 24 {
@@ -686,12 +724,13 @@ fn caf_probe() {
         }
     }
     let _ = std::fs::write(out.join("caf-measures.txt"), &measures);
-    if let Some(at) = places {
+    let across = places.as_ref().map_or(2, Vec::len);
+    if let Some(at) = &places {
         crops.insert(0, given_row(&read(&image).0, &holes, (uw, uh), at, CROP));
     }
     if let Some(first) = crops.first() {
         let (cw, ch) = (CROP.0.min(uw), CROP.1.min(uh));
-        let rw = 2 * cw + 8;
+        let rw = across * (cw + 8) - 8;
         let mut all = Vec::with_capacity(first.len() * crops.len());
         for (k, row) in crops.iter().enumerate() {
             if k > 0 {

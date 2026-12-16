@@ -66,7 +66,7 @@ mod solver;
 mod sources;
 mod synthesis;
 
-pub use debug::{SkyStage, leave_out_sky_stages};
+pub use debug::{SkyStage, leave_out_sky_stages, set_sky_cloudy_around};
 
 /// The sky rule ([`sky::SkyRule`]) lays out where cloud and sky go at the coarse levels, up to
 /// this many pixels across; the finer levels only refine that layout, free to copy what matches
