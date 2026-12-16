@@ -1060,6 +1060,34 @@ fn a_wide_clouds_smooth_middle_keeps_the_pieced_fill() {
     assert!((near - 0.5).abs() < 0.05, "the fill beside the cloud's middle is {near}, the pieced fill 0.5 (painted in the cloud's tone, 0.85)");
 }
 
+/// Deep in a hole cut out of a cloudy sky, far from any one cloud's edge, the pieced fill goes on with the clouds
+/// instead of a painted sky: three quarters of the picture around is cloud.
+#[test]
+fn deep_in_a_hole_in_a_cloudy_sky_the_pieced_fill_goes_on() {
+    let (w, h, edge) = (1200usize, 320usize, 400usize);
+    let px: Vec<Px> = (0..w * h).map(|i| if i % w < edge { Px::Hole } else { Px::Source }).collect();
+    let sky = |y: usize| [0.3 + 0.1 * y as f32 / h as f32, 0.4, 0.6];
+    let mut img = vec![0.0f32; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let v = if x < edge {
+                // The pieced fill, as it came.
+                [0.5, 0.5, 0.5]
+            } else if y < 224 && !(x / 64 + y / 64).is_multiple_of(4) {
+                // Clouds on three tiles of four, each with a cloud's shapes.
+                let lum = if (x / 8 + y / 8).is_multiple_of(2) { 0.9 } else { 0.6 };
+                [lum, lum, lum + 0.02]
+            } else {
+                sky(y)
+            };
+            img[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&v);
+        }
+    }
+    super::sky_paint::paint(&mut img, &px, (w, h, 3), |_| 240, 1);
+    let deep = (16..160).flat_map(|y| (96..224).map(move |x| (y, x))).map(|(y, x)| img[(y * w + x) * 3]).sum::<f32>() / (144 * 128) as f32;
+    assert!((deep - 0.5).abs() < 0.03, "the fill 6 or more blocks from the clouds is {deep}, the pieced fill 0.5 (a painted sky is about 0.33)");
+}
+
 /// A mask grown by r: each set pixel spreads r px across and down (a square), no farther.
 #[test]
 fn a_mask_grows_by_its_radius_each_way() {

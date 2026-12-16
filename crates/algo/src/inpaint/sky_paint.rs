@@ -33,6 +33,13 @@ const CLEAR: f32 = 0.3;
 const CLOUD: f32 = 0.5;
 /// Blocks from the picture's clouds over which the pieced fill (going on from them) gives way to the painted sky.
 const FROM_CLOUD: f32 = 3.0;
+/// How far around a block [`Blocks::clouds_around`] looks, blocks (16 is 512 px each way).
+const AROUND: usize = 16;
+/// Where at least this share of the picture around is cloud, the pieced fill goes on there however far
+/// from a cloud; at [`CLEAR_AROUND`] or less, the painted sky is as far from the clouds' reach.
+const CLOUDY_AROUND: f32 = 0.5;
+/// See [`CLOUDY_AROUND`].
+const CLEAR_AROUND: f32 = 0.25;
 /// A block is even (haze or clear sky, faint blobs and all) when the luminance of its [`SUB`] px cells spreads less
 /// than this; at this or more it has a cloud's shapes. The cells count with at least [`SUB_SHARE`] of their pixels
 /// picture.
@@ -223,20 +230,24 @@ impl Blocks {
             return;
         };
         let middle = self.middle_lum();
+        let around = self.clouds_around(joined);
         eprintln!("content-aware fill sky: blocks beside the hole near ({x}, {y}); a cloud's middle needs lum {middle:?}");
+        let here = (y / BLOCK).min(self.bh - 1) * self.bw + (x / BLOCK).min(self.bw - 1);
+        eprintln!("content-aware fill sky: the block at ({x}, {y}): {} px seen, clouds around {:.2}, open {:.2}", self.seen[here], around[here], open[here]);
         for k in (0..self.bw * self.bh).filter(|&k| self.seen[k] > 0 && self.beside(k)) {
             let (cx, cy) = ((k % self.bw) * BLOCK + BLOCK / 2, (k / self.bw) * BLOCK + BLOCK / 2);
             if cx.abs_diff(x) > DESCRIBE_REACH || cy.abs_diff(y) > DESCRIBE_REACH {
                 continue;
             }
             eprintln!(
-                "content-aware fill sky: block at ({cx}, {cy}): {} px seen, {:.0}% cloud, lum {:.3}, spread {}, shapes {}, joined {}, open {:.2}, even {}, met as it looks {}",
+                "content-aware fill sky: block at ({cx}, {cy}): {} px seen, {:.0}% cloud, lum {:.3}, spread {}, shapes {}, joined {}, clouds around {:.2}, open {:.2}, even {}, met as it looks {}",
                 self.seen[k],
                 100.0 * self.cloud[k] as f32 / self.seen[k] as f32,
                 self.lum(k),
                 self.spread(k).map_or_else(|| "-".to_owned(), |v| format!("{v:.4}")),
                 self.cloud_shapes(k),
                 joined[k],
+                around[k],
                 open[k],
                 self.even(k),
                 open[k] >= 1.0 && self.even(k),
@@ -376,7 +387,36 @@ impl Blocks {
                 }
             }
         }
-        from.iter().map(|&d| smooth((d - 0.5) / FROM_CLOUD)).collect()
+        let around = self.clouds_around(&clouds);
+        from.iter().zip(&around).map(|(&d, &share)| smooth((d - 0.5) / FROM_CLOUD) * smooth((CLOUDY_AROUND - share) / (CLOUDY_AROUND - CLEAR_AROUND))).collect()
+    }
+
+    /// Per block, the share of the picture's blocks within [`AROUND`] blocks (a square) that are its clouds
+    /// ([`Self::clouds`]): deep in a hole cut out of a cloudy sky the pieced fill goes on with those clouds, where
+    /// a painted sky would be a flat wall however far from the hole's edge.
+    fn clouds_around(&self, clouds: &[bool]) -> Vec<f32> {
+        let (bw, bh) = (self.bw, self.bh);
+        // Summed counts over (0, 0)..(x, y), one row and column wider.
+        let (sw, sh) = (bw + 1, bh + 1);
+        let (mut seen, mut cloudy) = (vec![0u32; sw * sh], vec![0u32; sw * sh]);
+        for y in 0..bh {
+            for x in 0..bw {
+                let k = y * bw + x;
+                let (s, c) = (u32::from(self.seen[k] > 0), u32::from(self.seen[k] > 0 && clouds[k]));
+                let i = (y + 1) * sw + x + 1;
+                seen[i] = s + seen[i - 1] + seen[i - sw] - seen[i - sw - 1];
+                cloudy[i] = c + cloudy[i - 1] + cloudy[i - sw] - cloudy[i - sw - 1];
+            }
+        }
+        let sum = |t: &[u32], x0: usize, y0: usize, x1: usize, y1: usize| t[y1 * sw + x1] + t[y0 * sw + x0] - t[y0 * sw + x1] - t[y1 * sw + x0];
+        (0..bw * bh)
+            .map(|k| {
+                let (x, y) = (k % bw, k / bw);
+                let (x0, y0, x1, y1) = (x.saturating_sub(AROUND), y.saturating_sub(AROUND), (x + AROUND + 1).min(bw), (y + AROUND + 1).min(bh));
+                let n = sum(&seen, x0, y0, x1, y1);
+                if n == 0 { 0.0 } else { sum(&cloudy, x0, y0, x1, y1) as f32 / n as f32 }
+            })
+            .collect()
     }
 
     /// The grain: up to [`TILES`] tiles of the picture's clear sky less its `light` there, picked by `seed`.
