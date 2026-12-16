@@ -204,9 +204,9 @@ fn thin_holes_are_filled_the_same_on_any_number_of_threads() {
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn results_do_not_depend_on_the_thread_count() {
-    // Big enough for the parallel passes, and for PatchMatch to sweep in wavefronts where
-    // there are fewer bands than threads (never with one thread).
-    let (w, h) = (300, 260);
+    // The coarsest canvas (68 x 61) still clears PAR_MIN. Keep the hole large enough for
+    // wavefronts in the two finer levels with 16 threads, but not with 1 or 3 threads.
+    let (w, h) = (272, 244);
     for (ch, adapt) in [(3, Adapt::NONE), (4, Adapt { gain: (0.9, 1.1), bias: 0.04 })] {
         let img = busy(w, h, ch, 3);
         let hole = disc(w, h, 140.0, 130.0, 40.0);
@@ -423,6 +423,7 @@ fn full_patches_measure_as_clipped_ones() {
                 tmom: Vec::new(),
                 smom: Vec::new(),
                 adapt,
+                unadapted_channel: None,
                 ctl: none,
             };
             s.prepare(keep);
@@ -679,6 +680,7 @@ fn a_nearby_fill_takes_matches_only_within_reach() {
         tmom: Vec::new(),
         smom: Vec::new(),
         adapt: Adapt::NONE,
+        unadapted_channel: None,
         ctl: none,
     };
     s.prepare(false);
@@ -773,6 +775,7 @@ fn the_same_depth_follows_a_tilted_horizon() {
         tmom: Vec::new(),
         smom: Vec::new(),
         adapt: Adapt::NONE,
+        unadapted_channel: None,
         ctl: none,
     };
     s.prepare(false);
@@ -1166,6 +1169,7 @@ fn a_same_depth_fill_takes_matches_only_from_its_rows() {
         tmom: Vec::new(),
         smom: Vec::new(),
         adapt: Adapt::NONE,
+        unadapted_channel: None,
         ctl: none,
     };
     s.prepare(false);

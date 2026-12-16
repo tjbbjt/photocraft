@@ -194,6 +194,8 @@ pub struct CompleteParams {
     pub refine_extent: usize,
     /// Colour adaptation of the copies.
     pub adapt: Adapt,
+    /// A channel to copy without gain or bias, such as alpha.
+    pub unadapted_channel: Option<usize>,
     pub seed: u64,
     /// Copy only from near each hole pixel: no farther than the hole is thick (at least 64 px).
     /// Classic copied whatever matched best from anywhere, a far, smaller-scale stretch of
@@ -226,6 +228,7 @@ impl Default for CompleteParams {
             pm_iters: 2,
             refine_extent: 192,
             adapt: Adapt::NONE,
+            unadapted_channel: None,
             seed: 1,
             nearby: false,
             layout_only: false,
@@ -564,6 +567,7 @@ fn complete_cow<'a>(
             tmom: Vec::new(),
             smom: Vec::new(),
             adapt: p.adapt,
+            unadapted_channel: p.unadapted_channel,
             ctl: *ctl,
         };
         solver.refresh_match();
