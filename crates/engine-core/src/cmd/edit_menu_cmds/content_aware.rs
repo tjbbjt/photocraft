@@ -23,7 +23,16 @@ pub(super) fn can_caf(s: &Session) -> std::result::Result<(), String> {
 /// outputs, keeping the new layer out of the group.
 pub(super) fn can_caf_workspace(s: &Session) -> std::result::Result<(), String> {
     let d = s.active().ok_or("no document open")?;
+    // As in Photoshop (#14251): not available in Indexed Color, nor on a hidden layer or one in a hidden group.
+    if d.doc.mode == photocraft_doc::ColorMode::Indexed {
+        return Err("not available in Indexed Color".into());
+    }
     let id = any_pixel_layer_id(s, d.active_layer.ok_or("no active layer")?)?;
+    if let Some(layer) = d.doc.layer(id)
+        && !d.doc.path_of(id).is_some_and(|path| d.doc.shown_at(&path))
+    {
+        return Err(format!("the layer \"{}\" is hidden", layer.name));
+    }
     if d.doc.layer(id).is_some_and(|l| l.locks.all || l.locks.pixels) {
         return Err(CAF_LOCKED_OUTPUT.into());
     }
@@ -64,7 +73,10 @@ fn rect_param(p: &Value, key: &str, cmd: &str) -> Result<Rect> {
 }
 
 pub(super) fn content_aware_fill(s: &mut Session, p: &Value) -> Result<Value> {
-    content_aware_fill_as(s, p, "edit.contentAwareFill", "Content-Aware Fill")
+    // Run from Edit › Fill's dialog (PhotoCraft's Content-Aware), the History step is Fill's, as when
+    // Fill itself runs.
+    let label = if p.get("fromFill").and_then(Value::as_bool) == Some(true) { "Fill" } else { "Content-Aware Fill" };
+    content_aware_fill_as(s, p, "edit.contentAwareFill", label)
 }
 
 /// Delete and Fill Selection (#1286): Photoshop's one-click removal from the selection-tool
@@ -94,8 +106,9 @@ pub struct CafPlan {
     /// The fill area (selection coverage, after the workspace's lasso edits) over `rect`.
     pub cover: Vec<f32>,
     pub hole: Vec<bool>,
-    /// What may be copied from: the sampling option's area before the brush strokes, and after.
+    /// The sampling option's area before the brush strokes.
     pub base: Vec<bool>,
+    /// What may be copied from, after brush strokes and excluding fully transparent pixels.
     pub source: Vec<bool>,
     pub opts: photocraft_algo::content_aware::FillOptions,
     pub output: String,
@@ -332,6 +345,7 @@ fn caf_params<'a>(doc: &'a Document, id: LayerId, p: &Value, cmd: &str) -> Resul
         rotations: rotation_level(str_or(p, "rotationAdaptation", "none")),
         scale: bool_or(p, "scale", false),
         mirror: bool_or(p, "mirror", false),
+        alpha_channel: None,
         seed: p.get("seed").and_then(Value::as_u64).unwrap_or(1),
         ..FillOptions::default()
     };
@@ -493,6 +507,16 @@ pub fn content_aware_plan_with(doc: &Document, id: LayerId, p: &Value, cmd: &str
         Ok::<(), EngineError>(())
     })?;
     drop((ecover, ehole));
+    // A nearby fill (Classic + Depth, Stamp) takes in the transparent edge's fringe beside the
+    // fill area: a stitched panorama's edge fades out over a few pixels, which the selection of
+    // its transparent area leaves out and which showed as a line along the filled edge.
+    if opts.nearby && fmt.alpha {
+        stop()?;
+        // The frayed band a stitch leaves beside an empty edge: about 0.2% of the picture's longer side (16 px on a
+        // 9000 px panorama), never less than the fringe.
+        let edge_band = CAF_FRINGE.max((w.max(h) as f32 * 0.002).round() as usize);
+        photocraft_algo::inpaint::take_fringe(&mut hole, &mut cover, &img, (w, h, n), CAF_FRINGE, edge_band);
+    }
     // The sampling option's area: Auto keeps what looks like the surroundings within the window,
     // Rectangular the whole window, Custom the given area (or nothing, for the brush to add to).
     let mut base = vec![false; w * h];
@@ -531,7 +555,16 @@ pub fn content_aware_plan_with(doc: &Document, id: LayerId, p: &Value, cmd: &str
     base.par_iter_mut().zip(&hole).for_each(|(b, h)| *b &= !*h);
     let mut source = base.clone();
     paint_strokes(&mut source, rect, &strokes);
-    source.par_iter_mut().zip(&hole).for_each(|(s, h)| *s &= !*h);
+    opts.alpha_channel = fmt.alpha.then(|| n - 1);
+    // Use the alpha of the image actually sampled, including the visible composite when
+    // requested. Apply this after brush strokes so an Add stroke cannot make transparency a donor.
+    if let Some(alpha) = opts.alpha_channel {
+        source.par_iter_mut().zip(&hole).zip(img.par_chunks_exact(n)).for_each(|((s, h), px)| {
+            *s = *s && !*h && px[alpha] > 0.0 && px[alpha].is_finite();
+        });
+    } else {
+        source.par_iter_mut().zip(&hole).for_each(|(s, h)| *s &= !*h);
+    }
     // Nearby fills (Classic + Depth, Stamp) copy from right by the hole, where a transparent
     // edge's fringe is: keep it out (Classic as it was).
     if opts.nearby && fmt.alpha {
@@ -543,6 +576,7 @@ pub fn content_aware_plan_with(doc: &Document, id: LayerId, p: &Value, cmd: &str
         stop()?;
         opts.horizon = photocraft_algo::inpaint::find_horizon(&img, &hole, w, h, n, fmt.mode.color_channels(), None);
     }
+    stop()?;
     Ok(CafPlan { layer: id, rect, window, fmt, img, layer_px, cover, hole, base, source, opts, output, model })
 }
 
@@ -630,7 +664,7 @@ fn content_aware_fill_as(s: &mut Session, p: &Value, cmd: &'static str, label: &
             }
             let CafPlan { layer, rect, fmt, img, layer_px, cover, hole, source, opts, output, model, .. } = plan;
             // Patches come only from the sampling area outside the fill area. With none (a
-            // Rectangular `margin` of 0, a Custom area inside the selection or off the canvas)
+            // Rectangular `margin` of 0, a Custom area inside the selection or only transparency)
             // the fill would be black (#6532), so refuse instead. The workspace's preview builds
             // the same plan and may show an empty area while the Sampling Brush adds to it.
             if !source.iter().any(|s| *s) {
@@ -641,7 +675,7 @@ fn content_aware_fill_as(s: &mut Session, p: &Value, cmd: &'static str, label: &
                 if str_or(&p, "sampling", "auto") == "auto" && whole_canvas() {
                     return Ok(None);
                 }
-                return Err(bad(cmd, "nothing to sample from: the sampling area has no pixels outside the fill area"));
+                return Err(bad(cmd, "nothing to sample from: the sampling area has no usable pixels outside the fill area"));
             }
             let (w, h) = (rect.width() as usize, rect.height() as usize);
             let n = fmt.channels();
@@ -912,6 +946,66 @@ fn mask_bounds(w: usize, h: usize, m: &[bool]) -> (usize, usize, usize, usize) {
 
 /// Write a Content-Aware Fill result (the job's apply step): into the layer, a new layer or a
 /// duplicate, as one undo step.
+/// One pixel of the fill (`filled`) blended over the layer's `original` by the selection's coverage
+/// `c`; with `keep_alpha` (transparency locked) the original alpha stays. With transparency the
+/// colours mix as much as each side is there (straight alpha): a partly selected pixel at a
+/// panorama's empty edge (a selection loaded from transparency is soft there) took the colour of
+/// the transparent pixel under it, often black, and the fill came out darker over its last several
+/// px before the picture, a dark line along the edge.
+fn blend_by_coverage(fmt: &PixelFormat, keep_alpha: bool, filled: &mut [f32], original: &[f32], c: f32) {
+    let a = fmt.mode.color_channels();
+    if fmt.alpha && !keep_alpha && a < filled.len() {
+        let (wo, wf) = (original[a].clamp(0.0, 1.0) * (1.0 - c), filled[a].clamp(0.0, 1.0) * c);
+        let out = wo + wf;
+        for (f, &o) in filled[..a].iter_mut().zip(original) {
+            *f = if out > 0.0 { (o * wo + *f * wf) / out } else { o + (*f - o) * c };
+        }
+        filled[a] = out;
+        for (f, &o) in filled[a + 1..].iter_mut().zip(&original[a + 1..]) {
+            *f = o + (*f - o) * c;
+        }
+        return;
+    }
+    for (ch, (f, &o)) in filled.iter_mut().zip(original).enumerate() {
+        *f = if keep_alpha && ch == a { o } else { o + (*f - o) * c };
+    }
+}
+
+#[cfg(test)]
+mod blend_tests {
+    use super::blend_by_coverage;
+    use photocraft_color::{ColorMode, PixelFormat, SampleType};
+
+    const RGBA: PixelFormat = PixelFormat { mode: ColorMode::Rgb, sample: SampleType::F32, alpha: true };
+
+    /// Half selected over a transparent black pixel, the fill keeps its own colour and takes half
+    /// the opacity: the transparent pixel's black doesn't darken it.
+    #[test]
+    fn a_partly_selected_transparent_pixel_takes_the_fills_colour_not_black() {
+        let mut px = [0.4, 0.5, 0.7, 1.0];
+        blend_by_coverage(&RGBA, false, &mut px, &[0.0, 0.0, 0.0, 0.0], 0.5);
+        assert_eq!(px, [0.4, 0.5, 0.7, 0.5]);
+    }
+
+    /// Over an opaque pixel the blend is the plain mix by coverage, as before.
+    #[test]
+    fn over_an_opaque_pixel_the_fill_mixes_by_coverage() {
+        let mut px = [0.4, 0.6, 0.8, 1.0];
+        blend_by_coverage(&RGBA, false, &mut px, &[0.0, 0.2, 0.4, 1.0], 0.25);
+        for (v, want) in px.iter().zip([0.1, 0.3, 0.5, 1.0]) {
+            assert!((v - want).abs() < 1e-6, "{px:?}");
+        }
+    }
+
+    /// With transparency locked the original alpha stays and the colours mix by coverage.
+    #[test]
+    fn locked_transparency_keeps_the_original_alpha() {
+        let mut px = [1.0, 1.0, 1.0, 1.0];
+        blend_by_coverage(&RGBA, true, &mut px, &[0.0, 0.0, 0.0, 0.3], 0.5);
+        assert_eq!(px, [0.5, 0.5, 0.5, 0.3]);
+    }
+}
+
 fn apply_content_aware_fill(s: &mut Session, label: &str, id: LayerId, output: &str, fmt: PixelFormat, window: Rect, done: FilledWindow) -> Result<Value> {
     let n = fmt.channels();
     let (w, h) = (window.width() as usize, window.height() as usize);
@@ -953,10 +1047,7 @@ fn apply_content_aware_fill(s: &mut Session, label: &str, id: LayerId, output: &
         let surf = writable_surface(doc, target)?;
         // The fill blended in by the coverage (elsewhere it is the original).
         for (k, &(i, c)) in selected.iter().enumerate() {
-            for ch in 0..n {
-                let (j, o) = (i * n + ch, k * n + ch);
-                filled[j] = if keep_alpha && ch == fmt.mode.color_channels() { original[o] } else { original[o] + (filled[j] - original[o]) * c };
-            }
+            blend_by_coverage(&fmt, keep_alpha, &mut filled[i * n..(i + 1) * n], &original[k * n..(k + 1) * n], c);
         }
         surf.write_region(window, &filled);
         if deselect {
