@@ -474,44 +474,40 @@ mod disk_choice {
 
     use crate::prefs::ScratchDisk;
 
-    /// The enabled scratch disks in the order listed, as Photoshop goes down its scratch disks,
-    /// then the app's own cache folder; skipping any that can't help. A folder whose parent is
-    /// missing (a drive that isn't mounted, or that a Flatpak can't see) is skipped rather than
-    /// created on the system disk, and so is a folder held in RAM (tmpfs, as the system temp
-    /// folder is on Fedora and inside a Flatpak): a scratch file there frees no memory, it only
-    /// moves the tiles to another part of RAM. The cache folder is the fallback, so a machine
-    /// whose only listed disk is "(system temp)" still spills to a real disk.
+    /// The enabled scratch disks in the order listed, then the system's temporary folder
+    /// ([`super::system_temp_dir`], disk-backed where it can be); of the listed ones, skipping any
+    /// that can't help:
+    /// a folder whose parent is missing (a drive that isn't mounted, or that a Flatpak can't see)
+    /// is skipped rather than created on the system disk, and so is a folder kept in memory (on
+    /// Linux, a `tmpfs` or `ramfs` mount): a scratch file there frees no memory. Only the first
+    /// enabled disk was used, and a drive that wasn't there paused the scratch disk.
     pub(super) fn candidates(disks: &[ScratchDisk]) -> Vec<PathBuf> {
-        candidates_with(disks, cache_base().map(|base| own_folder(&base)))
+        #[cfg(target_os = "linux")]
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
+        let mountinfo = String::new();
+        candidates_with(disks, &mountinfo, super::system_temp_dir())
     }
 
-    /// [`candidates`] with `cache` as the app's own folder.
-    pub(super) fn candidates_with(disks: &[ScratchDisk], cache: Option<PathBuf>) -> Vec<PathBuf> {
-        let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
-        let listed = disks.iter().filter(|d| d.enabled && !d.path.trim().is_empty()).map(|d| resolve(d.path.trim()));
-        listed.chain(cache).filter(|dir| reachable(dir) && !ram_backed(&mounts, dir)).collect()
-    }
-
-    fn resolve(path: &str) -> PathBuf {
-        if path == "(system temp)" { super::system_temp_dir() } else { PathBuf::from(path) }
-    }
-
-    /// `$XDG_CACHE_HOME` (inside a Flatpak, the app's own cache folder, on the home disk), or
-    /// `~/.cache`.
-    fn cache_base() -> Option<PathBuf> {
-        std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-    }
-
-    /// `photocraft/scratch` in the cache folder `base`, made if it isn't there. It is the app's own
-    /// folder, so it is created rather than taken for a drive that isn't mounted: in a fresh
-    /// Flatpak only the cache folder itself exists, and without this the scratch disk was off.
-    pub(super) fn own_folder(base: &Path) -> PathBuf {
-        let dir = base.join("photocraft").join("scratch");
-        let _ = std::fs::create_dir_all(&dir);
-        dir
+    /// [`candidates`] with the mount table `mountinfo` (`/proc/self/mountinfo`, empty elsewhere) and
+    /// `temp` as the system's temporary folder.
+    pub(super) fn candidates_with(disks: &[ScratchDisk], mountinfo: &str, temp: PathBuf) -> Vec<PathBuf> {
+        let listed = disks.iter().filter(|d| d.enabled && !d.path.trim().is_empty()).map(|d| match d.path.trim() {
+            "(system temp)" => temp.clone(),
+            path => PathBuf::from(path),
+        });
+        let mut out: Vec<PathBuf> = Vec::new();
+        for dir in listed {
+            if !out.contains(&dir) && reachable(&dir) && !in_memory(mountinfo, &dir) {
+                out.push(dir);
+            }
+        }
+        // The temporary folder last, as it is: where it can't be on disk it is still where the
+        // scratch disk went before (system_temp_dir already moved it off memory where it could).
+        if !out.contains(&temp) {
+            out.push(temp);
+        }
+        out
     }
 
     /// The folder exists, or its parent does (it is created when the scratch file opens).
@@ -519,96 +515,55 @@ mod disk_choice {
         dir.is_dir() || dir.parent().is_some_and(Path::is_dir)
     }
 
-    /// Whether `dir` lies on a filesystem held in memory, by the longest mount point containing
-    /// it in `mounts` (`/proc/self/mounts`). Unknown (no mount table): not.
-    pub(super) fn ram_backed(mounts: &str, dir: &Path) -> bool {
-        let dir = std::fs::canonicalize(dir)
-            .or_else(|_| dir.parent().map_or(Err(()), |p| std::fs::canonicalize(p).map_err(|_| ())))
-            .unwrap_or_else(|_| dir.to_path_buf());
-        mount_type(mounts, &dir).is_some_and(|t| matches!(t.as_str(), "tmpfs" | "ramfs"))
-    }
-
-    /// The filesystem type of the longest mount point in `mounts` that contains `dir`.
-    pub(super) fn mount_type(mounts: &str, dir: &Path) -> Option<String> {
-        mounts
-            .lines()
-            .filter_map(|line| {
-                let mut fields = line.split_whitespace();
-                let (_, point, kind) = (fields.next()?, fields.next()?, fields.next()?);
-                // The table escapes spaces and other separators as octal (`\040`).
-                let point = PathBuf::from(unescape(point));
-                dir.starts_with(&point).then(|| (point.components().count(), kind.to_string()))
-            })
-            .max_by_key(|(depth, _)| *depth)
-            .map(|(_, kind)| kind)
-    }
-
-    fn unescape(field: &str) -> String {
-        let mut out = String::with_capacity(field.len());
-        let mut rest = field;
-        while let Some(i) = rest.find('\\') {
-            out.push_str(&rest[..i]);
-            let code = rest.get(i + 1..i + 4).and_then(|o| u8::from_str_radix(o, 8).ok());
-            match code {
-                Some(byte) => {
-                    out.push(char::from(byte));
-                    rest = &rest[i + 4..];
-                }
-                None => {
-                    out.push('\\');
-                    rest = &rest[i + 1..];
-                }
-            }
+    /// Whether `dir` (or, not made yet, its parent) is on a memory-backed mount in `mountinfo`.
+    fn in_memory(mountinfo: &str, dir: &Path) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let real = std::fs::canonicalize(dir).or_else(|e| dir.parent().map_or(Err(e), std::fs::canonicalize)).unwrap_or_else(|_| dir.to_path_buf());
+            photocraft_raster::memory::system::memory_backed_in(mountinfo, &real)
         }
-        out.push_str(rest);
-        out
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (mountinfo, dir);
+            false
+        }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
 
-        const MOUNTS: &str = "/dev/nvme0n1p3 / btrfs rw 0 0\ntmpfs /tmp tmpfs rw 0 0\n/dev/sda1 /run/media/pce/My\\040Drive ext4 rw 0 0\n";
-
-        #[test]
-        fn the_longest_mount_point_decides() {
-            assert_eq!(mount_type(MOUNTS, Path::new("/tmp/photocraft")).as_deref(), Some("tmpfs"));
-            assert_eq!(mount_type(MOUNTS, Path::new("/home/pce/.cache")).as_deref(), Some("btrfs"));
-            assert_eq!(mount_type(MOUNTS, Path::new("/run/media/pce/My Drive/scratch")).as_deref(), Some("ext4"));
-            // A sibling whose name only starts the same isn't inside it.
-            assert_eq!(mount_type(MOUNTS, Path::new("/tmpx")).as_deref(), Some("btrfs"));
+        /// `/proc/self/mountinfo` lines: the root on btrfs, `/tmp` in memory.
+        fn mountinfo(tmp: &Path) -> String {
+            format!("22 1 0:21 / / rw - btrfs /dev/nvme0n1p3 rw\n35 22 0:32 / {} rw - tmpfs tmpfs rw\n", tmp.display())
         }
 
         #[test]
-        fn ram_backed_folders_and_unmounted_drives_are_skipped() {
-            let real = std::env::temp_dir().join(format!("pc-scratch-choice-{}", std::process::id()));
-            std::fs::create_dir_all(&real).unwrap();
+        fn disks_are_tried_in_order_skipping_missing_drives_and_memory() {
+            let base = std::env::temp_dir().join(format!("pc-scratch-choice-{}", std::process::id()));
+            let (disk, ram, temp) = (base.join("disk"), base.join("ram"), base.join("temp"));
+            for d in [&disk, &ram, &temp] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            let real = |d: &Path| std::fs::canonicalize(d).unwrap();
+            let table = mountinfo(&real(&ram));
             let disks = [
                 ScratchDisk { path: "/nonexistent-drive/_SCRATCH".into(), enabled: true },
-                ScratchDisk { path: real.display().to_string(), enabled: false },
-                ScratchDisk { path: real.display().to_string(), enabled: true },
+                ScratchDisk { path: ram.display().to_string(), enabled: true },
+                ScratchDisk { path: disk.display().to_string(), enabled: false },
+                ScratchDisk { path: disk.join("scratch").display().to_string(), enabled: true },
+                ScratchDisk { path: "(system temp)".into(), enabled: true },
             ];
-            let got = candidates(&disks);
-            assert!(!got.iter().any(|d| d.starts_with("/nonexistent-drive")), "an unmounted drive is skipped: {got:?}");
-            let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
-            assert_eq!(got.first() == Some(&real), !ram_backed(&mounts, &real), "a listed disk comes first unless it's in RAM: {got:?}");
-            assert!(got.iter().all(|d| !ram_backed(&mounts, d)), "nothing held in RAM: {got:?}");
-            let _ = std::fs::remove_dir(&real);
+            let got = candidates_with(&disks, &table, temp.clone());
+            assert_eq!(got, vec![disk.join("scratch"), temp], "a missing drive, a folder in memory and a disabled disk are skipped; the temp folder once");
+            let _ = std::fs::remove_dir_all(&base);
         }
 
-        /// The cache folder is used even when its `photocraft` folder doesn't exist yet (a fresh
-        /// Flatpak): it is made, not skipped as an unmounted drive.
+        /// With nothing listed that can help, the system's temporary folder is still tried.
         #[test]
-        fn the_cache_folder_is_made_when_missing() {
-            let base = std::env::temp_dir().join(format!("pc-scratch-cache-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&base);
-            std::fs::create_dir_all(&base).unwrap();
-            let own = own_folder(&base);
-            assert!(own.is_dir(), "made: {own:?}");
-            let got = candidates_with(&[], Some(own.clone()));
-            let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
-            assert_eq!(got.contains(&own), !ram_backed(&mounts, &own), "the cache folder is a candidate unless it's in RAM: {got:?}");
-            let _ = std::fs::remove_dir_all(&base);
+        fn the_temp_folder_comes_last() {
+            let temp = std::env::temp_dir();
+            assert_eq!(candidates_with(&[], "", temp.clone()), vec![temp]);
         }
     }
 }
