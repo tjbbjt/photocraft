@@ -1,6 +1,6 @@
 use super::optimizer::{WebOutput, optimize_for_output, quick_export_xmp, web_document, web_exif, web_warnings};
 use super::settings::WebSettings;
-use super::{EngineError, Result, Session, Value, bad, json, other, write_file};
+use super::{EngineError, Result, Session, Value, bad, join, json, other, write_file};
 
 // ---------- Export Preferences / Quick Export ----------
 
