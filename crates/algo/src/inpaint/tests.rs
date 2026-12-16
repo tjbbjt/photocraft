@@ -1061,10 +1061,11 @@ fn a_wide_clouds_smooth_middle_keeps_the_pieced_fill() {
 }
 
 /// Deep in a hole cut out of a cloudy sky, far from any one cloud's edge, the pieced fill goes on with the clouds
-/// instead of a painted sky: three quarters of the picture around is cloud.
+/// instead of a painted sky: three quarters of the picture around is cloud. Farther off the sky is clear, so the
+/// picture's sky as a whole is a third cloud (cloud over most of it gives no split at all).
 #[test]
 fn deep_in_a_hole_in_a_cloudy_sky_the_pieced_fill_goes_on() {
-    let (w, h, edge) = (1200usize, 320usize, 400usize);
+    let (w, h, edge) = (1600usize, 320usize, 400usize);
     let px: Vec<Px> = (0..w * h).map(|i| if i % w < edge { Px::Hole } else { Px::Source }).collect();
     let sky = |y: usize| [0.3 + 0.1 * y as f32 / h as f32, 0.4, 0.6];
     let mut img = vec![0.0f32; w * h * 3];
@@ -1073,7 +1074,7 @@ fn deep_in_a_hole_in_a_cloudy_sky_the_pieced_fill_goes_on() {
             let v = if x < edge {
                 // The pieced fill, as it came.
                 [0.5, 0.5, 0.5]
-            } else if y < 224 && !(x / 64 + y / 64).is_multiple_of(4) {
+            } else if x < 912 && y < 224 && !(x / 64 + y / 64).is_multiple_of(4) {
                 // Clouds on three tiles of four, each with a cloud's shapes.
                 let lum = if (x / 8 + y / 8).is_multiple_of(2) { 0.9 } else { 0.6 };
                 [lum, lum, lum + 0.02]
