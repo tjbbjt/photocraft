@@ -73,7 +73,10 @@ fn rect_param(p: &Value, key: &str, cmd: &str) -> Result<Rect> {
 }
 
 pub(super) fn content_aware_fill(s: &mut Session, p: &Value) -> Result<Value> {
-    content_aware_fill_as(s, p, "edit.contentAwareFill", "Content-Aware Fill")
+    // Run from Edit › Fill's dialog (PhotoCraft's Content-Aware), the History step is Fill's, as when
+    // Fill itself runs.
+    let label = if p.get("fromFill").and_then(Value::as_bool) == Some(true) { "Fill" } else { "Content-Aware Fill" };
+    content_aware_fill_as(s, p, "edit.contentAwareFill", label)
 }
 
 /// Delete and Fill Selection (#1286): Photoshop's one-click removal from the selection-tool

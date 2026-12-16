@@ -339,6 +339,7 @@ pub fn photocraft_params(f: &DialogFields, held: &Value) -> Option<Value> {
         "edgeGrow": px("edgeGrow", EDGE_GROW),
         "edgeFeather": px("edgeFeather", EDGE_FEATHER),
         "output": "current",
+        "fromFill": true,
     });
     if let Some(layer) = held.get("layer").filter(|l| l.is_u64()) {
         p["layer"] = layer.clone();

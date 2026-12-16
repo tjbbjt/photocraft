@@ -71,6 +71,7 @@ fn photocraft_content_aware_runs_the_content_aware_fill_command() {
     assert_eq!(p["matchDepth"], true, "at the same depth unless told not to");
     assert_eq!(p["edgeGrow"], json!(EDGE_GROW));
     assert_eq!(p["edgeFeather"], json!(12.0));
+    assert_eq!(p["fromFill"], true, "the History step is named Fill");
     f.set("stamp", false);
     assert_eq!(photocraft_params(&f, &pixels).unwrap()["stamp"], false);
     assert_eq!(photocraft_params(&f, &json!({"target": "mask"})), None, "a mask is Fill's (which refuses it)");
