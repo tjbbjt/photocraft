@@ -1409,23 +1409,6 @@ pub(super) fn horizon_line(img: &[f32], px: &[Px], w: usize, h: usize, ch: usize
     super::horizon::find(img, &hole, w, h, ch, ch.min(3), None)
 }
 
-/// [`horizon_line`] through a model's layout: on the picture with `guide` (the model's fill at
-/// full size) in the hole, so where the hole cuts the horizon the line runs on as the model laid
-/// it out rather than straight across. Without a guide of the picture's size, [`horizon_line`].
-pub(super) fn guided_horizon_line(img: &[f32], px: &[Px], guide: &[f32], w: usize, h: usize, ch: usize) -> Option<Vec<f32>> {
-    let n = w * h;
-    if guide.len() < n * ch || img.len() < n * ch || px.len() < n {
-        return horizon_line(img, px, w, h, ch);
-    }
-    let mut laid = img[..n * ch].to_vec();
-    for (i, k) in px.iter().take(n).enumerate() {
-        if *k == Px::Hole {
-            laid[i * ch..(i + 1) * ch].copy_from_slice(&guide[i * ch..(i + 1) * ch]);
-        }
-    }
-    super::horizon::find(&laid, &vec![false; n], w, h, ch, ch.min(3), None)
-}
-
 /// How often each part of the picture is copied, for a nearby fill: Classic takes whatever
 /// matches best, and in a hole along a border the same few pieces nearby match best again and
 /// again, in rows and streaks. Counted per block of a patch's size, from the matches of the pass
