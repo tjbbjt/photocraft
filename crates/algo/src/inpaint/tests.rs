@@ -1742,3 +1742,34 @@ fn a_transparent_edges_fringe_is_taken_into_the_fill() {
     assert!(!hole[5 * w + 40], "the opaque picture is not");
     assert!(!hole[10 * w + 50], "a soft pixel away from the fill area is not");
 }
+
+/// Stamping a model's layout, the horizon in the hole follows the layout: a ridge that the model
+/// carries up into the hole is where the fill measures depth from there, not a line run straight
+/// across from the picture, which dropped the ridge.
+#[test]
+fn a_stamped_fills_horizon_follows_the_models_ridge_into_the_hole() {
+    let (w, h, ch) = (128usize, 64usize, 3usize);
+    // Sky above row 40, ground below, with a little texture; the hole is the right quarter.
+    let ground = |x: usize, y: usize, top: usize| if y >= top { 0.1 + 0.02 * ((x * 7 + y * 3) % 5) as f32 } else { 0.8 };
+    let mut img = vec![0.0f32; w * h * ch];
+    let mut guide = vec![0.0f32; w * h * ch];
+    let mut px = vec![super::Px::Known; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            // The model carries the ridge up to row 24 across the hole.
+            let (v, g) = (ground(x, y, 40), ground(x, y, if x >= 96 { 24 } else { 40 }));
+            img[i * ch..(i + 1) * ch].fill(v);
+            guide[i * ch..(i + 1) * ch].fill(g);
+            if x >= 96 {
+                px[i] = super::Px::Hole;
+            }
+        }
+    }
+    let laid = super::solver::guided_horizon_line(&img, &px, &guide, w, h, ch).expect("a horizon through the layout");
+    let across = super::solver::horizon_line(&img, &px, w, h, ch);
+    assert!((laid[120] - 24.0).abs() < 6.0, "the horizon follows the model's ridge in the hole: {}", laid[120]);
+    if let Some(across) = across {
+        assert!((laid[120] - 24.0).abs() < (across[120] - 24.0).abs(), "closer to the ridge than a line across: {} vs {}", laid[120], across[120]);
+    }
+}

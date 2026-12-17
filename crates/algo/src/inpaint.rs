@@ -454,7 +454,14 @@ fn complete_cow<'a>(
     let mut sky_top: Option<Vec<i32>> = None;
     let ri = r as i32;
     // The horizon, found once on the whole picture when not given: each level measures from it.
-    let found = if p.nearby && p.same_depth && p.horizon.is_none() { solver::horizon_line(&levels[0].img, &levels[0].px, w, h, ch) } else { None };
+    // Stamping a model's layout, through the layout: where the hole cuts the horizon it runs on as
+    // the model laid it out (a ridge rising into the hole keeps rising), so the rows copied at the
+    // same depth follow it; found on the picture alone, it ran straight across and the ridge fell.
+    let found = match guide {
+        _ if !(p.nearby && p.same_depth && p.horizon.is_none()) => None,
+        Some((g, _)) => solver::guided_horizon_line(&levels[0].img, &levels[0].px, g, w, h, ch),
+        None => solver::horizon_line(&levels[0].img, &levels[0].px, w, h, ch),
+    };
     let horizon_given = p.horizon.as_ref().or(found.as_ref());
     for li in (0..nlev).rev() {
         ctl.check()?;
