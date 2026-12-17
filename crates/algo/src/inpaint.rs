@@ -82,6 +82,22 @@ pub(crate) use common::Rng;
 pub use common::{Adapt, Px};
 use common::{Level, SOURCE_MOMENTS_MAX};
 pub use horizon::{Hint, find as find_horizon};
+
+/// [`find_horizon`] through a model's layout: on `img` with `guide` (the model's fill at the
+/// picture's size, `ch` channels) in the `hole`, so where the hole cuts the horizon the line runs
+/// on as the model laid it out (a ridge rising into the hole keeps rising) rather than straight
+/// across. Without a guide of the picture's size, [`find_horizon`] with the hole left out.
+pub fn find_horizon_through(img: &[f32], hole: &[bool], guide: &[f32], w: usize, h: usize, ch: usize, cc: usize) -> Option<Vec<f32>> {
+    let n = w * h;
+    if guide.len() < n * ch || img.len() < n * ch || hole.len() < n {
+        return find_horizon(img, hole, w, h, ch, cc, None);
+    }
+    let mut laid = img[..n * ch].to_vec();
+    for (i, _) in hole.iter().take(n).enumerate().filter(|(_, in_hole)| **in_hole) {
+        laid[i * ch..(i + 1) * ch].copy_from_slice(&guide[i * ch..(i + 1) * ch]);
+    }
+    find_horizon(&laid, &vec![false; n], w, h, ch, cc, None)
+}
 pub use levels::{dilate_mask, drop_fringe, seamless_levels, take_fringe};
 pub(crate) use solver::fit;
 #[cfg(test)]
@@ -459,7 +475,10 @@ fn complete_cow<'a>(
     // same depth follow it; found on the picture alone, it ran straight across and the ridge fell.
     let found = match guide {
         _ if !(p.nearby && p.same_depth && p.horizon.is_none()) => None,
-        Some((g, _)) => solver::guided_horizon_line(&levels[0].img, &levels[0].px, g, w, h, ch),
+        Some((g, _)) => {
+            let hole: Vec<bool> = levels[0].px.iter().map(|k| *k == Px::Hole).collect();
+            find_horizon_through(&levels[0].img, &hole, g, w, h, ch, ch.min(3))
+        }
         None => solver::horizon_line(&levels[0].img, &levels[0].px, w, h, ch),
     };
     let horizon_given = p.horizon.as_ref().or(found.as_ref());

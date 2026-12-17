@@ -1755,7 +1755,7 @@ fn a_stamped_fills_horizon_follows_the_models_ridge_into_the_hole() {
     let ridge = |x: usize| if x >= 160 { 40 - (x - 160) / 4 } else { 40 };
     let mut img = vec![0.0f32; w * h * ch];
     let mut guide = vec![0.0f32; w * h * ch];
-    let mut px = vec![super::Px::Known; w * h];
+    let mut hole = vec![false; w * h];
     for y in 0..h {
         for x in 0..w {
             let i = y * w + x;
@@ -1763,12 +1763,12 @@ fn a_stamped_fills_horizon_follows_the_models_ridge_into_the_hole() {
             img[i * ch..(i + 1) * ch].fill(v);
             guide[i * ch..(i + 1) * ch].fill(g);
             if x >= 160 {
-                px[i] = super::Px::Hole;
+                hole[i] = true;
             }
         }
     }
-    let laid = super::solver::guided_horizon_line(&img, &px, &guide, w, h, ch).expect("a horizon through the layout");
-    let across = super::solver::horizon_line(&img, &px, w, h, ch);
+    let laid = find_horizon_through(&img, &hole, &guide, w, h, ch, ch).expect("a horizon through the layout");
+    let across = find_horizon(&img, &hole, w, h, ch, ch, None);
     // At x 232 the model's ridge is at row 22.
     assert!((laid[232] - 22.0).abs() < 5.0, "the horizon follows the model's ridge in the hole: {}", laid[232]);
     if let Some(across) = across {

@@ -826,6 +826,19 @@ pub fn caf_fill(
     photocraft_algo::inpaint::match_guide_tones(w, h, n, fmt.mode.color_channels(), &mut g, hole, (32.0 * scale).round() as usize);
     ctl.check()?;
     if model.detail {
+        // Copying at the same depth, the depth is measured from the horizon as the model laid it
+        // out: where the hole cuts a ridge, the line runs on with the model's ridge. Found with the
+        // hole left out (the plan's), it ran straight across and the fill dropped the ridge.
+        let through;
+        let opts = if opts.same_depth {
+            through = photocraft_algo::content_aware::FillOptions {
+                horizon: photocraft_algo::inpaint::find_horizon_through(&img, hole, &g, w, h, n, cc).or_else(|| opts.horizon.clone()),
+                ..opts.clone()
+            };
+            &through
+        } else {
+            opts
+        };
         let out = photocraft_algo::content_aware::fill_guided_owned(w, h, n, img, hole, source, &g, scale, opts, ctl)?;
         ctl.check()?;
         return Ok(levels(out));
