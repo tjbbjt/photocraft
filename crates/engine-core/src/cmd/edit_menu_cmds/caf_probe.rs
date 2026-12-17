@@ -38,23 +38,24 @@ use photocraft_algo::inpaint::{SkyStage, leave_out_sky_stages, set_sky_cloudy_ar
 /// of cloud around above which the pieced fill goes on deep in a hole (none: the fill's own).
 fn ways() -> Vec<(&'static str, Value, Vec<SkyStage>, Option<f32>)> {
     use SkyStage::{CutClouds, EdgeTone, Paint, ToneModel, WholeClouds};
-    // Steps from the fill as it is towards the looks that came out best (round 145: the corner painted without whole
-    // clouds, the right strip's clouds pieced, the horizon continued by LaMa's layout): first the fill as it is, then
-    // without whole clouds, then that with the pieced fill reaching into less cloudy surroundings, then no sky stages,
-    // then LaMa's layout stamped with the photo's pieces with and without the sky stages, then LaMa alone to compare.
+    // Steps from the fill as it is towards the looks that came out best. Round 147: the corner
+    // best painted without whole clouds (2), the left strip and the right strip's clouds best with
+    // LaMa's layout stamped and no sky stages (3), and only LaMa continuing the right horizon's
+    // ridge: stamped from the same depth, nothing in the photo is as high as the ridge, so the
+    // fill dropped it. So: LaMa's layout stamped from any depth (4, 5), and LaMa with the detail
+    // rebuilt from the photo instead of stamped (6, 7), then LaMa alone to compare.
+    let lama_stamped = json!({"method": "lama", "stamp": true, "matchDepth": true});
+    let lama_any_depth = json!({"method": "lama", "stamp": true, "matchDepth": false});
+    let lama_detail = json!({"method": "lama", "detail": true});
+    let no_sky = vec![ToneModel, CutClouds, WholeClouds, EdgeTone, Paint];
     vec![
         ("every stage, painted sky", json!({}), vec![], None),
         ("no whole clouds", json!({}), vec![WholeClouds], None),
-        ("no whole clouds, pieced from a third cloud around", json!({}), vec![WholeClouds], Some(0.33)),
-        ("no whole clouds, pieced from a fifth cloud around", json!({}), vec![WholeClouds], Some(0.2)),
-        ("no sky stages", json!({}), vec![ToneModel, CutClouds, WholeClouds, EdgeTone, Paint], None),
-        ("LaMa layout, stamped, no whole clouds", json!({"method": "lama", "stamp": true, "matchDepth": true}), vec![WholeClouds], None),
-        (
-            "LaMa layout, stamped, no sky stages",
-            json!({"method": "lama", "stamp": true, "matchDepth": true}),
-            vec![ToneModel, CutClouds, WholeClouds, EdgeTone, Paint],
-            None,
-        ),
+        ("LaMa layout, stamped, no sky stages", lama_stamped, no_sky.clone(), None),
+        ("LaMa layout, stamped from any depth, no sky stages", lama_any_depth.clone(), no_sky.clone(), None),
+        ("LaMa layout, stamped from any depth, no whole clouds", lama_any_depth, vec![WholeClouds], None),
+        ("LaMa, detail from the photo, no sky stages", lama_detail.clone(), no_sky, None),
+        ("LaMa, detail from the photo, every stage", lama_detail, vec![], None),
         ("LaMa alone", json!({"method": "lama", "detail": false}), vec![], None),
     ]
 }
