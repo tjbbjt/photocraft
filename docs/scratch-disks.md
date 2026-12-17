@@ -13,19 +13,9 @@ working buffers reduce the live tile allowance. The separate `performance.gpuMem
 setting limits graphics resources. Memory virtual address-space usage is diagnostic data,
 not a measurement of committed memory or a substitute for scratch storage.
 
-Enable directories in Preferences → Scratch Disks. `(system temp)` selects the operating
-system's temporary directory (on Linux, a disk-backed one when /tmp is kept in memory). The
-enabled directories are tried in the order listed: the first that exists (or whose parent does;
-a drive that isn't mounted is skipped, not created on the system disk), isn't kept in memory,
-and takes the scratch file is used. A disabled directory, `(system temp)` included, is never
-used; with none enabled there is no scratch disk. When none takes the scratch file, the first
-that passed the checks stays paused and is retried; when none passed, spilling is off until an
-enabled directory passes, checked again every 5 s to 60 s. A later directory in use is kept while
-it works; when it pauses, an earlier one that is back takes over. Changing preferences waits at
-most 2 s for the whole choice, which finishes in the background if it takes longer; a check
-stuck on a mount keeps its thread (at most four) and isn't started again for that folder until
-it returns. Changing directories creates a new scratch file; old disk-backed tiles keep their
-old file alive.
+Enable a directory in Preferences → Scratch Disks. `(system temp)` selects the operating
+system's temporary directory. Only the first enabled, nonempty directory is used. Changing
+directories creates a new scratch file; old disk-backed tiles keep their old file alive.
 The development override `PHOTOCRAFT_TILE_BUDGET_MB` fixes the tile allowance for stress tests.
 
 Scratch extents are LZ4 compressed, CRC-checked and reused after a tile is released. Closing
