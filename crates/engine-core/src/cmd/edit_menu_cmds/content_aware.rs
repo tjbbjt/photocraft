@@ -971,7 +971,17 @@ fn blend_by_coverage(fmt: &PixelFormat, keep_alpha: bool, filled: &mut [f32], or
         let (wo, wf) = (original[a].clamp(0.0, 1.0) * (1.0 - c), filled[a].clamp(0.0, 1.0) * c);
         let out = wo + wf;
         for (f, &o) in filled[..a].iter_mut().zip(original) {
-            *f = if out > 0.0 { (o * wo + *f * wf) / out } else { o + (*f - o) * c };
+            // Where only one side is there, its colour as it is: mixed by weight, a translucent
+            // fill's colour came back a rounding step off (`f * wf / wf`).
+            *f = if wo == 0.0 && wf > 0.0 {
+                *f
+            } else if wf == 0.0 && wo > 0.0 {
+                o
+            } else if out > 0.0 {
+                (o * wo + *f * wf) / out
+            } else {
+                o + (*f - o) * c
+            };
         }
         filled[a] = out;
         for (f, &o) in filled[a + 1..].iter_mut().zip(&original[a + 1..]) {
@@ -1008,6 +1018,19 @@ mod blend_tests {
         for (v, want) in px.iter().zip([0.1, 0.3, 0.5, 1.0]) {
             assert!((v - want).abs() < 1e-6, "{px:?}");
         }
+    }
+
+    /// Fully selected, a translucent fill's colour is kept exactly: only the fill is there, so
+    /// nothing is mixed (weighing it by its own alpha and dividing back came out a rounding step
+    /// off).
+    #[test]
+    fn a_fully_selected_translucent_fill_keeps_its_colour_exactly() {
+        let mut px = [0.2, 0.4, 0.6, 0.01];
+        blend_by_coverage(&RGBA, false, &mut px, &[0.0, 0.0, 0.0, 0.0], 1.0);
+        assert_eq!(px, [0.2, 0.4, 0.6, 0.01]);
+        let mut over = [0.2, 0.4, 0.6, 0.01];
+        blend_by_coverage(&RGBA, false, &mut over, &[0.9, 0.9, 0.9, 1.0], 1.0);
+        assert_eq!(over, [0.2, 0.4, 0.6, 0.01]);
     }
 
     /// With transparency locked the original alpha stays and the colours mix by coverage.
