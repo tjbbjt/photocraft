@@ -593,8 +593,6 @@ fn write(px: &[[f32; 4]], (w, h): (i32, i32), path: &std::path::Path) {
     std::fs::write(path, bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 }
 
-#[test]
-#[ignore = "a probe run by hand: pc-check.sh caf"]
 /// What the probe writes as it goes: the sheet, the crops and the measures, each way added by [`Board::show`].
 struct Board {
     out: std::path::PathBuf,
@@ -730,30 +728,31 @@ fn cloudy_around(given: &[[f32; 4]], holes: &[bool], (w, h): (usize, usize)) -> 
 /// the spread (standard deviation) of `l` over its known pixels.
 fn block_stats(l: &[f32], holes: &[bool], (w, h): (usize, usize), b: usize) -> (Vec<bool>, Vec<f32>, Vec<f32>) {
     let (bw, bh) = (w.div_ceil(b), h.div_ceil(b));
-    let mut known = vec![false; bw * bh];
-    let mut mean = vec![0.0f32; bw * bh];
-    let mut spread = vec![0.0f32; bw * bh];
-    for k in 0..bw * bh {
-        let (bx, by) = (k % bw, k / bw);
-        let (mut n, mut s, mut s2, mut all) = (0usize, 0.0f64, 0.0f64, 0usize);
-        for y in by * b..((by + 1) * b).min(h) {
-            for i in y * w + bx * b..y * w + ((bx + 1) * b).min(w) {
-                all += 1;
-                if !holes[i] {
-                    let v = f64::from(l[i]);
-                    n += 1;
-                    s += v;
-                    s2 += v * v;
+    let stats: Vec<Option<(f32, f32)>> = (0..bw * bh)
+        .map(|k| {
+            let (bx, by) = (k % bw, k / bw);
+            let (mut n, mut s, mut s2, mut all) = (0usize, 0.0f64, 0.0f64, 0usize);
+            for y in by * b..((by + 1) * b).min(h) {
+                let row = y * w + bx * b..y * w + ((bx + 1) * b).min(w);
+                for (&v, &hole) in l[row.clone()].iter().zip(&holes[row]) {
+                    all += 1;
+                    if !hole {
+                        let v = f64::from(v);
+                        n += 1;
+                        s += v;
+                        s2 += v * v;
+                    }
                 }
             }
-        }
-        if n * 2 >= all {
-            let m = s / n as f64;
-            known[k] = true;
-            mean[k] = m as f32;
-            spread[k] = (s2 / n as f64 - m * m).max(0.0).sqrt() as f32;
-        }
-    }
+            (n * 2 >= all).then(|| {
+                let m = s / n as f64;
+                (m as f32, (s2 / n as f64 - m * m).max(0.0).sqrt() as f32)
+            })
+        })
+        .collect();
+    let known = stats.iter().map(Option::is_some).collect();
+    let mean = stats.iter().map(|st| st.map_or(0.0, |(m, _)| m)).collect();
+    let spread = stats.iter().map(|st| st.map_or(0.0, |(_, d)| d)).collect();
     (known, mean, spread)
 }
 
@@ -817,6 +816,8 @@ fn joins(
     out
 }
 
+#[test]
+#[ignore = "a probe run by hand: pc-check.sh caf"]
 fn caf_probe() {
     let (Ok(image), Ok(mask), Ok(out)) = (std::env::var("PC_CAF_IMAGE"), std::env::var("PC_CAF_MASK"), std::env::var("PC_CAF_OUT")) else {
         return;
@@ -906,7 +907,7 @@ fn caf_probe() {
     }
     // The joins of the fills kept above.
     if let (Some(open), Some(cloudy)) = (kept.get(OPEN), kept.get(CLOUDY)) {
-        let lama = kept.get(LAMA).map(|p| unpack(p));
+        let lama = kept.get(LAMA).map(Vec::as_slice).map(unpack);
         let around = cloudy_around(&read(&image).0, &board.holes, (uw, uh));
         // The cloud map the joins go by, white where the fill is copied from any depth, as `caf-cloudy.png`.
         let map: Vec<[f32; 4]> = around
