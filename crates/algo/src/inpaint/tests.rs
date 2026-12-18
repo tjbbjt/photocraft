@@ -1799,3 +1799,17 @@ fn relighting_an_even_picture_changes_nothing() {
     super::seams::relight(&mut img, &px, (w, h, ch), &active, 8, 16, 0.1);
     assert_eq!(img, before, "the fill");
 }
+
+/// Evened to the edge, a fill a step darker than the picture all round comes up to it: no line
+/// at the edge, and the middle of the hole eases to the picture's level too.
+#[test]
+fn a_fill_evened_to_the_edge_meets_the_picture() {
+    let (w, h, ch) = (64usize, 48usize, 3usize);
+    let hole: Vec<bool> = (0..w * h).map(|i| (16..48).contains(&(i % w)) && (12..36).contains(&(i / w))).collect();
+    let given = vec![0.6f32; w * h * ch];
+    let mut fill: Vec<f32> = (0..w * h).flat_map(|i| [if hole[i] { 0.4 } else { 0.6 }; 3]).collect();
+    even_to_edge(&mut fill, &given, &hole, w, h, ch, ch);
+    for (i, px) in fill.chunks(ch).enumerate() {
+        assert!((px[0] - 0.6).abs() < 0.01, "pixel {i}: {}", px[0]);
+    }
+}
