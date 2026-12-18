@@ -57,6 +57,13 @@ XL are missing (gap G10). Remaining: 300–500 h including PSD fidelity.
 | Photoshop Raw (.raw) | R/W | no | no | |
 | Camera raw (via Camera Raw 18.7) | R | partial | – | See below |
 
+PSD paragraph type with matching `Txt2` text and a rendered first line keeps Photoshop's
+recorded baseline for the edit-mode redraw (#10999, 2026-11-03). The public `Project.psd` with its
+exact requested face changes from 902,648,399×88 to 901,649,401×88 on entry. Its cached pixels
+remain the import and Cancel image; the baseline also survives a resolution change, PSD save,
+reopen and another no-typing edit. Font substitution still changes width. No corpus floor or
+overall parity percentage changes.
+
 ## Camera raw
 
 Photoshop opens raws through Camera Raw 18.7 (the bundle registers cr2, crw, dcr, dng, erf, mos,
@@ -178,6 +185,7 @@ The original reference entry retains its source date and historical totals; curr
 | 2026-11-13 | minor | PSD Gradient Fill layers (`GdFl`) and Gradient Overlay effects (`GrFl`) with Smoothness above 0, a method other than Classic or Lab stops (an overlay also with midpoints off the middle) keep Photoshop's own gradient: colour stops, midpoints, Smoothness, method and opacity stops, as the Gradient Map has since #8351. The compositors still render the ~97 stops baked from it; the Properties and Layer Style editors show and edit Photoshop's 2–3 stops and bake again, and a PSD save writes that gradient back (`Intr`, `gradientsInterpolationMethod` / `gs99`), so read → write → read keeps it. `.pcraft` keeps it too (#13557) |
 | 2026-11-07 | minor | GIF: an Indexed Color document saves with its own colour table instead of a palette rebuilt from the colours present, so unused entries, the entry order, the index-to-colour relationship and the transparent index survive File › Save As and Save a Copy (#11824). GIF colour tables hold 2^n entries: the document's entries keep their slots and the rest is padded with black, as the palette BMP table is. An RGB document's GIF still quantizes, and Save for Web still rebuilds the palette when asked |
 | 2026-11-07 | minor | Fujifilm compressed RAF (lossless and lossy, X-Trans and Bayer) decodes instead of falling back to the embedded JPEG preview (#7377) |
+| 2026-11-03 | minor | PSD paragraph type: matching `Txt2` first-line baseline drives edit layout (#10999); exact-face public file stays within 1 px vertically and 2 px in width, with no font file committed; resolution change and PSD save/reopen retain the baseline |
 | 2026-11-07 | minor | Photoshop PDF read: pages import as raster artboards through the shared craft-pdf (Hayro) renderer, up to 16 pages, 8192 px per side and 64M px per page; editable text/vectors and PDFium are gone. Write is unchanged. |
 | 2026-11-06 | minor | Smart objects: Layer > Smart Objects > Replace Contents fills the frame each instance already had (position, rotation and size kept), and because the fit maps each replacement's box exactly onto it the same frame is filled again by every later replacement and by the one read back from a .pcraft or PSD save; the contents' warp is re-based on the new source space, so warped art still spans its warped frame (a stretched fit stores a preset as its exact mesh, a cylinder keeps its warpCylinder values). warnings say when a frame couldn't be measured (transform kept) or the contents' shape was stretched to fill the frame; an AI, PDF or EPS replacement file is refused with a message naming layer.smartObjects.updateVectorSource instead of codec: unrecognized image format (#11529) |
 | 2026-11-06 | minor | Scripted PSD/PSB saves take `maximizeCompatibility` (Save, Save As, Save a Copy, `app.save`, serve `doc.save`, MCP `doc_save`/`doc_export`, Batch, Image Processor, Layers to Files) over Preferences › File Handling for one save, and the CLI `--no-maximize-compatibility` (#8064). Layer channels and the merged image were already RLE (ZIP with prediction at 32-bit), as Photoshop writes them (#8645) |
