@@ -872,7 +872,7 @@ fn a_model_guide_lays_out_the_fill() {
     let opts = photocraft_algo::content_aware::FillOptions::default();
     let none = photocraft_raster::Interrupt::NONE;
     for detail in [true, false] {
-        let model = FillModel { method: "lama".into(), detail };
+        let model = FillModel { method: "lama".into(), detail, even: false };
         let out = caf_fill(w, h, &fmt, img.clone(), &hole, &source, &opts, Some((&model, &guide)), &none).unwrap();
         let px = |x: usize, y: usize| &out[(y * w + x) * 4..(y * w + x) * 4 + 4];
         assert!(px(48, 10)[0] > 0.6 && px(48, 10)[2] < 0.3, "detail {detail}: red above, got {:?}", px(48, 10));
@@ -934,12 +934,12 @@ fn a_stamped_model_fill_is_classic_nearby_around_the_models_layout() {
     let plan = |p: Value| content_aware_plan(&st.doc, id, &p, "edit.contentAwareFill").unwrap();
     for m in ["lama", "migan", "mix"] {
         let stamped = plan(json!({"method": m, "stamp": true, "detail": false}));
-        assert_eq!(stamped.model, Some(FillModel { method: m.into(), detail: true }));
+        assert_eq!(stamped.model, Some(FillModel { method: m.into(), detail: true, even: false }));
         assert!(stamped.opts.nearby && stamped.opts.layout_only && !stamped.opts.same_depth, "{m}");
         assert!(plan(json!({"method": m, "stamp": true, "matchDepth": true})).opts.same_depth, "{m}");
         assert!(!plan(json!({"method": m, "matchDepth": true})).opts.same_depth, "{m}: only when stamping");
         let own = plan(json!({"method": m, "detail": false}));
-        assert_eq!(own.model, Some(FillModel { method: m.into(), detail: false }));
+        assert_eq!(own.model, Some(FillModel { method: m.into(), detail: false, even: false }));
         assert!(!own.opts.nearby && !own.opts.layout_only, "{m}");
     }
     let classic = plan(json!({"method": "classic", "stamp": true, "matchDepth": true}));

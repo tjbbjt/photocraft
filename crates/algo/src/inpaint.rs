@@ -83,6 +83,57 @@ pub use common::{Adapt, Px};
 use common::{Level, SOURCE_MOMENTS_MAX};
 pub use horizon::{Hint, find as find_horizon};
 
+/// `fill`, the picture with a fill in `hole` (`ch` channels, the first `cc` colour), evened to
+/// the picture `given` at the hole's edge, a seamless clone: along the edge, the difference
+/// between the picture just outside and the fill just inside is carried smoothly over the whole
+/// hole (worked out on 8 px blocks, spread back over the pixels) and added to the fill's colour,
+/// so the fill meets the picture with no line and its exposure eases into the picture's. Only
+/// the hole's pixels change; the other channels are left as they are.
+pub fn even_to_edge(fill: &mut [f32], given: &[f32], hole: &[bool], w: usize, h: usize, ch: usize, cc: usize) {
+    const B: usize = 8;
+    let cc = cc.min(ch);
+    if w == 0 || h == 0 || cc == 0 || fill.len() < w * h * ch || given.len() < w * h * ch || hole.len() < w * h {
+        return;
+    }
+    let (bw, bh) = (w.div_ceil(B), h.div_ceil(B));
+    let mut sum = vec![0.0f64; bw * bh * cc];
+    let mut count = vec![0u32; bw * bh];
+    for y in 0..h {
+        for x in 0..w {
+            let p = y * w + x;
+            if !hole[p] {
+                continue;
+            }
+            let near = [(x > 0).then(|| p - 1), (x + 1 < w).then(|| p + 1), (y > 0).then(|| p - w), (y + 1 < h).then(|| p + w)];
+            let k = (y / B) * bw + x / B;
+            for q in near.into_iter().flatten().filter(|&q| !hole[q]) {
+                for c in 0..cc {
+                    sum[k * cc + c] += f64::from(given[q * ch + c] - fill[p * ch + c]);
+                }
+                count[k] += 1;
+            }
+        }
+    }
+    if count.iter().all(|n| *n == 0) {
+        return;
+    }
+    let known: Vec<f32> = (0..bw * bh * cc).map(|i| if count[i / cc] > 0 { (sum[i] / f64::from(count[i / cc])) as f32 } else { 0.0 }).collect();
+    let unknown: Vec<bool> = count.iter().map(|n| *n == 0).collect();
+    let field = crate::poisson::membrane_fill(bw, bh, cc, &known, &unknown);
+    let at = |bx: isize, by: isize, c: usize| field[((by.clamp(0, bh as isize - 1) as usize) * bw + bx.clamp(0, bw as isize - 1) as usize) * cc + c];
+    for (p, px) in fill.chunks_exact_mut(ch).take(w * h).enumerate().filter(|(p, _)| hole[*p]) {
+        let (x, y) = (p % w, p / w);
+        let (fx, fy) = ((x as f32 + 0.5) / B as f32 - 0.5, (y as f32 + 0.5) / B as f32 - 0.5);
+        let (x0, y0) = (fx.floor() as isize, fy.floor() as isize);
+        let (tx, ty) = (fx - fx.floor(), fy - fy.floor());
+        for (c, v) in px.iter_mut().enumerate().take(cc) {
+            let top = at(x0, y0, c) * (1.0 - tx) + at(x0 + 1, y0, c) * tx;
+            let bottom = at(x0, y0 + 1, c) * (1.0 - tx) + at(x0 + 1, y0 + 1, c) * tx;
+            *v = (*v + top * (1.0 - ty) + bottom * ty).clamp(0.0, 1.0);
+        }
+    }
+}
+
 /// [`find_horizon`] through a model's layout: on `img` with `guide` (the model's fill at the
 /// picture's size, `ch` channels) in the `hole`, so where the hole cuts the horizon the line runs
 /// on as the model laid it out (a ridge rising into the hole keeps rising) rather than straight

@@ -123,6 +123,9 @@ pub struct CafPlan {
 pub struct FillModel {
     pub method: String,
     pub detail: bool,
+    /// The model's fill evened to the picture at the hole's edge before it guides
+    /// ([`photocraft_algo::inpaint::even_to_edge`]).
+    pub even: bool,
 }
 
 /// The longest side a window is shrunk to before a model fills it.
@@ -370,7 +373,7 @@ fn caf_params<'a>(doc: &'a Document, id: LayerId, p: &Value, cmd: &str) -> Resul
             opts.nearby = stamp;
             opts.layout_only = stamp;
             opts.same_depth = stamp && bool_or(p, "matchDepth", false);
-            Some(FillModel { method: m.to_string(), detail: stamp || bool_or(p, "detail", true) })
+            Some(FillModel { method: m.to_string(), detail: stamp || bool_or(p, "detail", true), even: bool_or(p, "evenGuide", false) })
         }
         other => return Err(bad(cmd, format!("unknown method `{other}` (classic|classicDepth|lama|migan|mix)"))),
     };
@@ -824,6 +827,9 @@ pub fn caf_fill(
     // a lighter, flatter fill guided the matching to light, smooth pieces and came out hazy.
     let scale = w as f32 / guide.w.max(1) as f32;
     photocraft_algo::inpaint::match_guide_tones(w, h, n, fmt.mode.color_channels(), &mut g, hole, (32.0 * scale).round() as usize);
+    if model.even {
+        photocraft_algo::inpaint::even_to_edge(&mut g, &img, hole, w, h, n, cc);
+    }
     ctl.check()?;
     if model.detail {
         // Copying at the same depth, the depth is measured from the horizon as the model laid it
