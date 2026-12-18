@@ -724,10 +724,10 @@ fn evened_to_the_edge(fill: &[[f32; 4]], given: &[[f32; 4]], holes: &[bool], (w,
         let (fx, fy) = ((x as f32 + 0.5) / B as f32 - 0.5, (y as f32 + 0.5) / B as f32 - 0.5);
         let (x0, y0) = (fx.floor() as isize, fy.floor() as isize);
         let (tx, ty) = (fx - fx.floor(), fy - fy.floor());
-        for c in 0..3 {
+        for (c, v) in px.iter_mut().enumerate().take(3) {
             let top = at(x0, y0, c) * (1.0 - tx) + at(x0 + 1, y0, c) * tx;
             let bottom = at(x0, y0 + 1, c) * (1.0 - tx) + at(x0 + 1, y0 + 1, c) * tx;
-            px[c] = (px[c] + top * (1.0 - ty) + bottom * ty).clamp(0.0, 1.0);
+            *v = (*v + top * (1.0 - ty) + bottom * ty).clamp(0.0, 1.0);
         }
     }
     out
