@@ -900,6 +900,8 @@ mod pencil_behind_clear_refused_tests;
 #[cfg(test)]
 mod pencil_pressure_toggles_tests;
 #[cfg(test)]
+mod quick_export_artboards_tests;
+#[cfg(test)]
 mod rasterize_prompt_smart_fill_history_name_tests;
 #[cfg(test)]
 mod sharpen_bar_pressure_size_tests;

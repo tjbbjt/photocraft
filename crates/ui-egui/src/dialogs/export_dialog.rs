@@ -1636,11 +1636,25 @@ pub(crate) fn quick_export_asks_for_path(session: &photocraft_engine::Session) -
 /// file system) it falls back to a PNG download through the export service.
 pub fn quick_export_png(app: &mut PhotocraftApp) -> Result<Value, String> {
     if !cfg!(target_arch = "wasm32") {
+        // A document with artboards writes one file per board (#12902): a saved document's go into
+        // the location's folder when there is one, else a folder is chosen. The engine refuses a
+        // board file that would replace the document's own.
+        let boards = app.session.active().is_some_and(|d| !d.doc.artboards().is_empty());
+        let saved = app.session.active().is_some_and(|d| d.path.is_some());
         // The assets folder location writes without asking, saved or not (#13794), except when
         // that would replace the document's own file: then the save dialog asks, so replacing it
         // is the user's choice (#6599).
-        if !quick_export_asks_for_path(&app.session) {
+        let write_now =
+            if boards { saved && photocraft_engine::web_cmds::quick_export_target(&app.session).is_some() } else { !quick_export_asks_for_path(&app.session) };
+        if write_now {
             return quick_export(app, json!({}));
+        }
+        if boards {
+            let doc = app.session.active().ok_or("no document")?.doc.id;
+            return app.ask_folder(move |app, dir| {
+                app.refocus(doc)?;
+                quick_export(app, json!({"dir": dir}))
+            });
         }
         let format = app.session.prefs().export.quick_export_format;
         let fmt = serde_json::to_value(format).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "png".into());
@@ -1659,12 +1673,29 @@ pub fn quick_export_png(app: &mut PhotocraftApp) -> Result<Value, String> {
     pick_and_export(app, f)
 }
 
-/// Runs Quick Export with `p` (an explicit `path`, or none for the document's folder).
+/// Runs Quick Export with `p` (an explicit `path`, or none for the document's folder). As a
+/// background job it says what it wrote when it lands ([`quick_export_done`]).
 fn quick_export(app: &mut PhotocraftApp, p: Value) -> Result<Value, String> {
     let r = app.run("file.export.quickExport", p)?;
-    let template = "Exported {path}";
-    app.ui.status = crate::i18n::fmt(tl!(template), &[("path", r["path"].as_str().unwrap_or_default())]);
+    if r.get("pending").and_then(Value::as_bool) != Some(true) {
+        quick_export_done(app, &r);
+    }
     Ok(r)
+}
+
+/// The status line for a finished Quick Export's result `r`.
+pub(crate) fn quick_export_done(app: &mut PhotocraftApp, r: &Value) {
+    app.ui.status = match r.get("files").and_then(Value::as_array) {
+        // One file per artboard (#12902).
+        Some(files) => {
+            let template = "Exported {n} files";
+            crate::i18n::fmt(tl!(template), &[("n", &files.len().to_string())])
+        }
+        None => {
+            let template = "Exported {path}";
+            crate::i18n::fmt(tl!(template), &[("path", r["path"].as_str().unwrap_or_default())])
+        }
+    };
 }
 
 /// Can Share work on this system? Windows only for now. Other systems: add them here
