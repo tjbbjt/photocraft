@@ -700,7 +700,7 @@ fn evened_to_the_edge(fill: &[[f32; 4]], given: &[[f32; 4]], holes: &[bool], (w,
     let mut flat: Vec<f32> = fill.iter().flatten().copied().collect();
     let given: Vec<f32> = given.iter().flatten().copied().collect();
     photocraft_algo::inpaint::even_to_edge(&mut flat, &given, holes, w, h, 4, 3);
-    flat.chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]).collect()
+    flat.as_chunks::<4>().0.to_vec()
 }
 
 /// `detail` in the hole with its tones and broad shapes taken from `tones`: what `tones` has
