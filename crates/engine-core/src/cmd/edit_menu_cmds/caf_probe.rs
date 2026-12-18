@@ -34,26 +34,23 @@
 use super::*;
 use photocraft_algo::inpaint::{SkyStage, leave_out_sky_stages, set_sky_cloudy_around};
 
+/// The fill best in open sky, the one best among clouds, and LaMa alone: the joins are made from them ([`joins`]).
+const OPEN: &str = "LaMa layout and horizon, stamped, no whole clouds";
+const CLOUDY: &str = "LaMa layout, stamped from any depth";
+const LAMA: &str = "LaMa alone";
+
 /// The ways the picture is filled: a name, the parameters over the base ones, the sky stages left out, and the share
 /// of cloud around above which the pieced fill goes on deep in a hole (none: the fill's own).
 fn ways() -> Vec<(&'static str, Value, Vec<SkyStage>, Option<f32>)> {
-    use SkyStage::{CutClouds, EdgeTone, Paint, ToneModel, WholeClouds};
-    // Steps from the fill as it is towards the looks that came out best. Round 148: LaMa's
-    // layout stamped from any depth (6) held the right ridge's height and filled the left strip
-    // and the top with clouds, but blotched the corner, where the painted sky (2) is best; LaMa
-    // with the photo's detail (7) carried the ridge up as LaMa does, with a patchy sky. Stamped
-    // from the same depth, the depth is now measured from the horizon as LaMa laid it out in the
-    // hole, so the ridge should run on there while the sky stages paint the open sky (3-5).
-    let lama_stamped = json!({"method": "lama", "stamp": true, "matchDepth": true});
+    use SkyStage::WholeClouds;
+    // Round 152, judged by eye: the strips' clouds best copied from any depth (OPEN fails there), the open corner and
+    // the top best with LaMa's layout and horizon and the painted sky without whole clouds (CLOUDY blotches there).
+    // The fills the joins are made from ([`joins`]), then LaMa alone, whose smooth tones even the joins out.
     vec![
         ("every stage, painted sky", json!({}), vec![], None),
-        ("no whole clouds", json!({}), vec![WholeClouds], None),
-        ("LaMa layout and horizon, stamped, every stage", lama_stamped.clone(), vec![], None),
-        ("LaMa layout and horizon, stamped, no whole clouds", lama_stamped.clone(), vec![WholeClouds], None),
-        ("LaMa layout and horizon, stamped, no sky stages", lama_stamped, vec![ToneModel, CutClouds, WholeClouds, EdgeTone, Paint], None),
-        ("LaMa layout, stamped from any depth", json!({"method": "lama", "stamp": true, "matchDepth": false}), vec![], None),
-        ("LaMa, detail from the photo", json!({"method": "lama", "detail": true}), vec![], None),
-        ("LaMa alone", json!({"method": "lama", "detail": false}), vec![], None),
+        (OPEN, json!({"method": "lama", "stamp": true, "matchDepth": true}), vec![WholeClouds], None),
+        (CLOUDY, json!({"method": "lama", "stamp": true, "matchDepth": false}), vec![], None),
+        (LAMA, json!({"method": "lama", "detail": false}), vec![], None),
     ]
 }
 
@@ -598,6 +595,228 @@ fn write(px: &[[f32; 4]], (w, h): (i32, i32), path: &std::path::Path) {
 
 #[test]
 #[ignore = "a probe run by hand: pc-check.sh caf"]
+/// What the probe writes as it goes: the sheet, the crops and the measures, each way added by [`Board::show`].
+struct Board {
+    out: std::path::PathBuf,
+    size: (usize, usize),
+    holes: Vec<bool>,
+    rows: i32,
+    corner: (usize, usize),
+    more: Vec<(usize, usize)>,
+    sheet: Vec<(Vec<[f32; 4]>, i32)>,
+    crops: Vec<Vec<[f32; 4]>>,
+    places: Option<Vec<(usize, usize)>>,
+    measures: String,
+}
+
+impl Board {
+    fn note(&mut self, line: &str) {
+        eprintln!("{line}");
+        self.measures.push_str(line);
+        self.measures.push('\n');
+    }
+
+    /// Writes way `n` (from 1), `name`, at the picture's size: its file, its place on the sheet, its measures and its
+    /// row of crops.
+    fn show(&mut self, px: &[[f32; 4]], n: usize, name: &str) {
+        let (uw, uh) = self.size;
+        let dims = (uw as i32, uh as i32);
+        write(px, dims, &self.out.join(format!("caf-{n}.png")));
+        keep_debug_pictures(&self.out, n);
+        self.sheet.push(shrunk(px, dims, self.rows, n));
+        let m = measure(px, &self.holes, (uw, uh));
+        self.note(&format!("caf probe {n} measure: {name}: {m}"));
+        let (holes, corner, more) = (&self.holes, self.corner, &self.more);
+        let at = self.places.get_or_insert_with(|| {
+            let mut at = vec![m.worst, corner];
+            at.extend(left_edge(holes, (uw, uh), m.worst.1));
+            at.extend(seed_top(holes, (uw, uh)));
+            at.extend(more);
+            at
+        });
+        let mut row = Vec::new();
+        let pieces: Vec<Vec<[f32; 4]>> = at.iter().map(|&c| crop(px, (uw, uh), c, CROP)).collect();
+        let (cw, ch) = (CROP.0.min(uw), CROP.1.min(uh));
+        for y in 0..ch {
+            for (k, piece) in pieces.iter().enumerate() {
+                if k > 0 {
+                    row.extend(std::iter::repeat_n([0.15, 0.15, 0.15, 1.0], 8));
+                }
+                row.extend_from_slice(&piece[y * cw..(y + 1) * cw]);
+            }
+        }
+        // The way's number as white squares along the top, as on the sheet.
+        let rw = pieces.len() * (cw + 8) - 8;
+        for k in 0..n {
+            for y in 12..24 {
+                for x in 12 + k * 24..24 + k * 24 {
+                    if x < rw {
+                        row[y * rw + x] = [1.0, 1.0, 1.0, 1.0];
+                    }
+                }
+            }
+        }
+        self.crops.push(row);
+    }
+}
+
+/// The size the crops are, at most.
+const CROP: (usize, usize) = (1000, 625);
+
+/// A fill kept for the joins, at 16 bits a channel (full-size pictures at 32 bits would take too much memory).
+fn pack(px: &[[f32; 4]]) -> Vec<[u16; 4]> {
+    px.iter().map(|p| p.map(|v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16)).collect()
+}
+
+fn unpack(px: &[[u16; 4]]) -> Vec<[f32; 4]> {
+    px.iter().map(|p| p.map(|v| f32::from(v) / 65535.0)).collect()
+}
+
+/// For each pixel, how much of the picture around it is cloud, 0 to 1: the share of the known 32 px blocks within
+/// 24 blocks that are cloud (brighter than half the blocks and busier than twice the typical block, or among the
+/// brightest tenth), spread to the pixels between block middles. A hole's block with no known block that near
+/// counts as open sky.
+fn cloudy_around(given: &[[f32; 4]], holes: &[bool], (w, h): (usize, usize)) -> Vec<f32> {
+    const B: usize = 32;
+    const REACH: usize = 24;
+    let (bw, bh) = (w.div_ceil(B), h.div_ceil(B));
+    let (known, mean, spread) = block_stats(&luma(given), holes, (w, h), B);
+    let pick = |v: &[f32], q: f32| {
+        let mut v: Vec<f32> = v.iter().zip(&known).filter(|(_, k)| **k).map(|(v, _)| *v).collect();
+        v.sort_by(f32::total_cmp);
+        v.get(((v.len() as f32 * q) as usize).min(v.len().saturating_sub(1))).copied().unwrap_or(0.0)
+    };
+    let (bright, brightest, busy) = (pick(&mean, 0.5), pick(&mean, 0.9), 2.0 * pick(&spread, 0.5));
+    let cloud: Vec<bool> = (0..bw * bh).map(|k| known[k] && ((mean[k] > bright && spread[k] > busy) || mean[k] > brightest)).collect();
+    // Summed areas of the known blocks and of the cloud ones.
+    let sum = |f: &dyn Fn(usize) -> bool| {
+        let mut t = vec![0u32; (bw + 1) * (bh + 1)];
+        for by in 0..bh {
+            for bx in 0..bw {
+                t[(by + 1) * (bw + 1) + bx + 1] = u32::from(f(by * bw + bx)) + t[by * (bw + 1) + bx + 1] + t[(by + 1) * (bw + 1) + bx] - t[by * (bw + 1) + bx];
+            }
+        }
+        t
+    };
+    let (tk, tc) = (sum(&|k| known[k]), sum(&|k| cloud[k]));
+    let within = |t: &[u32], bx: usize, by: usize| {
+        let (x0, y0, x1, y1) = (bx.saturating_sub(REACH), by.saturating_sub(REACH), (bx + REACH + 1).min(bw), (by + REACH + 1).min(bh));
+        t[y1 * (bw + 1) + x1] + t[y0 * (bw + 1) + x0] - t[y0 * (bw + 1) + x1] - t[y1 * (bw + 1) + x0]
+    };
+    let share: Vec<f32> = (0..bw * bh)
+        .map(|k| {
+            let (bx, by) = (k % bw, k / bw);
+            let n = within(&tk, bx, by);
+            if n == 0 { 0.0 } else { within(&tc, bx, by) as f32 / n as f32 }
+        })
+        .collect();
+    let at = |bx: isize, by: isize| share[(by.clamp(0, bh as isize - 1) as usize) * bw + bx.clamp(0, bw as isize - 1) as usize];
+    let mut out = vec![0.0f32; w * h];
+    for y in 0..h {
+        let fy = (y as f32 + 0.5) / B as f32 - 0.5;
+        let (y0, ty) = (fy.floor() as isize, fy - fy.floor());
+        for x in 0..w {
+            let fx = (x as f32 + 0.5) / B as f32 - 0.5;
+            let (x0, tx) = (fx.floor() as isize, fx - fx.floor());
+            let top = at(x0, y0) * (1.0 - tx) + at(x0 + 1, y0) * tx;
+            let bottom = at(x0, y0 + 1) * (1.0 - tx) + at(x0 + 1, y0 + 1) * tx;
+            out[y * w + x] = top * (1.0 - ty) + bottom * ty;
+        }
+    }
+    out
+}
+
+/// For each `b` px block of the picture whose pixels are mostly known (not in `holes`): that it is, and the mean and
+/// the spread (standard deviation) of `l` over its known pixels.
+fn block_stats(l: &[f32], holes: &[bool], (w, h): (usize, usize), b: usize) -> (Vec<bool>, Vec<f32>, Vec<f32>) {
+    let (bw, bh) = (w.div_ceil(b), h.div_ceil(b));
+    let mut known = vec![false; bw * bh];
+    let mut mean = vec![0.0f32; bw * bh];
+    let mut spread = vec![0.0f32; bw * bh];
+    for k in 0..bw * bh {
+        let (bx, by) = (k % bw, k / bw);
+        let (mut n, mut s, mut s2, mut all) = (0usize, 0.0f64, 0.0f64, 0usize);
+        for y in by * b..((by + 1) * b).min(h) {
+            for i in y * w + bx * b..y * w + ((bx + 1) * b).min(w) {
+                all += 1;
+                if !holes[i] {
+                    let v = f64::from(l[i]);
+                    n += 1;
+                    s += v;
+                    s2 += v * v;
+                }
+            }
+        }
+        if n * 2 >= all {
+            let m = s / n as f64;
+            known[k] = true;
+            mean[k] = m as f32;
+            spread[k] = (s2 / n as f64 - m * m).max(0.0).sqrt() as f32;
+        }
+    }
+    (known, mean, spread)
+}
+
+/// `v` (one value a pixel) averaged over a `2r+1` square, edges clamped.
+fn box_blur(v: &[f32], (w, h): (usize, usize), r: usize) -> Vec<f32> {
+    let pass = |src: &[f32], n: usize, stride: usize, lines: usize, step: usize| {
+        let mut dst = vec![0.0f32; src.len()];
+        let r = r as isize;
+        for line in 0..lines {
+            let base = line * step;
+            let get = |i: isize| src[base + (i.clamp(0, n as isize - 1) as usize) * stride];
+            let mut acc: f64 = (-r..=r).map(|i| f64::from(get(i))).sum();
+            for i in 0..n as isize {
+                dst[base + i as usize * stride] = (acc / (2 * r + 1) as f64) as f32;
+                acc += f64::from(get(i + r + 1)) - f64::from(get(i - r));
+            }
+        }
+        dst
+    };
+    let across = pass(v, w, 1, h, w);
+    pass(&across, h, w, w, 1)
+}
+
+/// The joins, by `around` ([`cloudy_around`]): the cloudy-sky fill where the picture around is cloud and the open-sky fill elsewhere, blended between
+/// a fifth and a third of cloud around; then that with the joins evened out by LaMa's smooth tones: the difference of
+/// the two blurred over `r` px, at most `most` of it, so the tones of neighbouring copied patches meet without LaMa's
+/// soft clouds being painted in.
+fn joins(
+    open: &[[f32; 4]],
+    cloudy: &[[f32; 4]],
+    lama: Option<&[[f32; 4]]>,
+    around: &[f32],
+    holes: &[bool],
+    size: (usize, usize),
+) -> Vec<(String, Vec<[f32; 4]>)> {
+    let woven: Vec<[f32; 4]> = (0..open.len())
+        .map(|i| {
+            if !holes[i] {
+                return open[i];
+            }
+            let t = ((around[i] - 0.2) / (0.33 - 0.2)).clamp(0.0, 1.0);
+            let t = t * t * (3.0 - 2.0 * t);
+            std::array::from_fn(|c| if c == 3 { 1.0 } else { open[i][c] * (1.0 - t) + cloudy[i][c] * t })
+        })
+        .collect();
+    let mut out = vec![("joined: clouds copied from any depth, open sky painted".to_string(), woven.clone())];
+    if let Some(lama) = lama {
+        for (r, most) in [(96usize, 0.04f32), (32, 0.03)] {
+            let mut evened = woven.clone();
+            for c in 0..3 {
+                let ours: Vec<f32> = woven.iter().map(|p| p[c]).collect();
+                let theirs: Vec<f32> = lama.iter().map(|p| p[c]).collect();
+                let (ours, theirs) = (box_blur(&ours, size, r), box_blur(&theirs, size, r));
+                for i in (0..evened.len()).filter(|&i| holes[i]) {
+                    evened[i][c] = (evened[i][c] + (theirs[i] - ours[i]).clamp(-most, most)).clamp(0.0, 1.0);
+                }
+            }
+            out.push((format!("joined, evened by LaMa's tones over {r} px"), evened));
+        }
+    }
+    out
+}
+
 fn caf_probe() {
     let (Ok(image), Ok(mask), Ok(out)) = (std::env::var("PC_CAF_IMAGE"), std::env::var("PC_CAF_MASK"), std::env::var("PC_CAF_OUT")) else {
         return;
@@ -615,7 +834,7 @@ fn caf_probe() {
     };
     let (mw, mh) = size(doc.bounds());
     assert_eq!(fill.len(), (mw * mh) as usize, "the mask is the picture's size");
-    // A run with nothing to fill writes the picture back unchanged eight times: say so instead.
+    // A run with nothing to fill writes the picture back unchanged every time: say so instead.
     assert!(
         fill.iter().any(|f| *f > 0.0),
         "nothing to fill: {}",
@@ -623,7 +842,6 @@ fn caf_probe() {
     );
     let mut selection = Surface::new(PixelFormat::GRAY8);
     selection.write_region(Rect::new(0, 0, mw, mh), &fill);
-    let mut sheet: Vec<(Vec<[f32; 4]>, i32)> = Vec::new();
     let rows = mh.min(1400);
     let (uw, uh) = (mw as usize, mh as usize);
     let holes: Vec<bool> = fill.iter().map(|f| *f > 0.0).collect();
@@ -636,16 +854,17 @@ fn caf_probe() {
         let left = (0..uw).find(|&x| (0..uh).any(|y| holes[y * uw + x])).unwrap_or(0);
         (left, first / uw)
     };
-    const CROP: (usize, usize) = (1000, 625);
-    let mut places: Option<Vec<(usize, usize)>> = None;
     let more: Vec<(usize, usize)> = std::env::var("PC_CAF_CROPS")
         .unwrap_or_default()
         .split(';')
         .filter_map(|p| p.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<usize>().ok()?.min(uw - 1), y.trim().parse::<usize>().ok()?.min(uh - 1)))))
         .collect();
-    let mut crops: Vec<Vec<[f32; 4]>> = Vec::new();
-    let mut measures = String::new();
-    for (n, (name, over, left_out, cloudy)) in ways().into_iter().enumerate() {
+    let mut board =
+        Board { out: out.clone(), size: (uw, uh), holes, rows, corner, more, sheet: Vec::new(), crops: Vec::new(), places: None, measures: String::new() };
+    let mut kept: std::collections::HashMap<&str, Vec<[u16; 4]>> = std::collections::HashMap::new();
+    let mut n = 0;
+    for (name, over, left_out, cloudy) in ways() {
+        n += 1;
         let mut params = json!({"method": "classicDepth"});
         for source in [&over, &extra] {
             if let (Value::Object(base), Value::Object(more)) = (&mut params, source) {
@@ -654,10 +873,7 @@ fn caf_probe() {
         }
         let missing = missing_models(&params);
         if !missing.is_empty() {
-            let line = format!("caf probe {}: {name} left out: no {}", n + 1, missing.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" or "));
-            eprintln!("{line}");
-            measures.push_str(&line);
-            measures.push('\n');
+            board.note(&format!("caf probe {n}: {name} left out: no {}", missing.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" or ")));
             continue;
         }
         leave_out_sky_stages(&left_out);
@@ -674,53 +890,42 @@ fn caf_probe() {
         let result = s.execute("edit.contentAwareFill", params.clone());
         leave_out_sky_stages(&[]);
         set_sky_cloudy_around(None);
-        eprintln!("caf probe {}: {name} {params} in {:.1} s: {result:?}", n + 1, started.elapsed().as_secs_f32());
+        eprintln!("caf probe {n}: {name} {params} in {:.1} s: {result:?}", started.elapsed().as_secs_f32());
         let st = s.active().unwrap();
         let rect = st.doc.bounds();
         let mut px = vec![[0.0; 4]; (rect.width() * rect.height()) as usize];
         st.doc.layers.iter().find_map(|layer| layer.surface()).unwrap().read_rgba_into(rect, &mut px);
-        write(&px, size(rect), &out.join(format!("caf-{}.png", n + 1)));
-        keep_debug_pictures(&out, n + 1);
-        sheet.push(shrunk(&px, size(rect), rows, n + 1));
-        let (rw, rh) = (rect.width() as usize, rect.height() as usize);
-        if (rw, rh) == (uw, uh) {
-            let m = measure(&px, &holes, (uw, uh));
-            let line = format!("caf probe {} measure: {name}: {m}", n + 1);
-            eprintln!("{line}");
-            measures.push_str(&line);
-            measures.push('\n');
-            let at = places.get_or_insert_with(|| {
-                let mut at = vec![m.worst, corner];
-                at.extend(left_edge(&holes, (uw, uh), m.worst.1));
-                at.extend(seed_top(&holes, (uw, uh)));
-                at.extend(&more);
-                at
-            });
-            let mut row = Vec::new();
-            let pieces: Vec<Vec<[f32; 4]>> = at.iter().map(|&c| crop(&px, (uw, uh), c, CROP)).collect();
-            let (cw, ch) = (CROP.0.min(uw), CROP.1.min(uh));
-            for y in 0..ch {
-                for (k, piece) in pieces.iter().enumerate() {
-                    if k > 0 {
-                        row.extend(std::iter::repeat_n([0.15, 0.15, 0.15, 1.0], 8));
-                    }
-                    row.extend_from_slice(&piece[y * cw..(y + 1) * cw]);
-                }
-            }
-            // The way's number as white squares along the top, as on the sheet.
-            let rw = pieces.len() * (cw + 8) - 8;
-            for k in 0..n + 1 {
-                for y in 12..24 {
-                    for x in 12 + k * 24..24 + k * 24 {
-                        if x < rw {
-                            row[y * rw + x] = [1.0, 1.0, 1.0, 1.0];
-                        }
-                    }
-                }
-            }
-            crops.push(row);
+        if (rect.width() as usize, rect.height() as usize) != (uw, uh) {
+            board.note(&format!("caf probe {n}: {name} came back {}x{}, not the picture's size", rect.width(), rect.height()));
+            continue;
+        }
+        if [OPEN, CLOUDY, LAMA].contains(&name) {
+            kept.insert(name, pack(&px));
+        }
+        board.show(&px, n, name);
+    }
+    // The joins of the fills kept above.
+    if let (Some(open), Some(cloudy)) = (kept.get(OPEN), kept.get(CLOUDY)) {
+        let lama = kept.get(LAMA).map(|p| unpack(p));
+        let around = cloudy_around(&read(&image).0, &board.holes, (uw, uh));
+        // The cloud map the joins go by, white where the fill is copied from any depth, as `caf-cloudy.png`.
+        let map: Vec<[f32; 4]> = around
+            .iter()
+            .zip(&board.holes)
+            .map(|(a, h)| {
+                let t = ((a - 0.2) / (0.33 - 0.2)).clamp(0.0, 1.0);
+                let v = if *h { 0.15 + 0.85 * t } else { 0.05 };
+                [v, v, v, 1.0]
+            })
+            .collect();
+        let (small, sw) = shrunk(&map, (mw, mh), rows, 0);
+        write(&small, (sw, rows), &out.join("caf-cloudy.png"));
+        for (name, px) in joins(&unpack(open), &unpack(cloudy), lama.as_deref(), &around, &board.holes, (uw, uh)) {
+            n += 1;
+            board.show(&px, n, &name);
         }
     }
+    let Board { sheet, mut crops, places, measures, holes, .. } = board;
     let _ = std::fs::write(out.join("caf-measures.txt"), &measures);
     let across = places.as_ref().map_or(2, Vec::len);
     if let Some(at) = &places {
