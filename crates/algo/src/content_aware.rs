@@ -61,6 +61,10 @@ pub struct FillOptions {
     /// The horizon to measure the depth from, a row per column of the image (found in it when
     /// `None`): [`crate::inpaint::find_horizon`], along a line the user drew or on its own.
     pub horizon: Option<Vec<f32>>,
+    /// A guided fill leaves this many of its finest levels unsteered: the guide places things at
+    /// the coarser levels (its own resolution and below) and the photo's pieces match freely, as
+    /// Classic's do, at the finer ones, keeping their sharpness. 0: the guide steers every level.
+    pub guide_finest: usize,
 }
 
 impl Default for FillOptions {
@@ -76,6 +80,7 @@ impl Default for FillOptions {
             layout_only: false,
             same_depth: false,
             horizon: None,
+            guide_finest: 0,
         }
     }
 }
@@ -707,6 +712,7 @@ pub fn fill_guided_owned(
         layout_only: opts.layout_only,
         same_depth: opts.same_depth,
         horizon: opts.horizon.clone().filter(|hz| hz.len() == w),
+        guide_finest: opts.guide_finest,
         ..Default::default()
     };
     let roles: Vec<Px> = par::map(w * h, true, |i| {

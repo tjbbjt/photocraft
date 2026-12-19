@@ -284,6 +284,8 @@ pub struct CompleteParams {
     /// it per level when `None`): a fill in pieces measures every piece from the whole picture's
     /// horizon, which a piece of sky alone doesn't show.
     pub horizon: Option<Vec<f32>>,
+    /// A guided fill's finest levels left unsteered (see `FillOptions::guide_finest`).
+    pub guide_finest: usize,
 }
 
 impl Default for CompleteParams {
@@ -301,6 +303,7 @@ impl Default for CompleteParams {
             layout_only: false,
             same_depth: false,
             horizon: None,
+            guide_finest: 0,
         }
     }
 }
@@ -577,7 +580,8 @@ fn complete_cow<'a>(
             None => fill_hole_with_membrane(&mut limg, &lpx, (lw, lh, ch), r, thin),
         }
         // A guided fill's guide at this level, and how many of this level's pixels soft it is.
-        let steer = guides.is_some() && !p.layout_only;
+        // From `guide_finest` down the photo's pieces match freely, keeping their sharpness.
+        let steer = guides.is_some() && !p.layout_only && li >= p.guide_finest;
         let guide_here: Option<(&[f32], usize)> = guides
             .as_ref()
             .filter(|_| steer)

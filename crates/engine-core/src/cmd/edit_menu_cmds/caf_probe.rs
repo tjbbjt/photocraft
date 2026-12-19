@@ -34,27 +34,27 @@
 use super::*;
 use photocraft_algo::inpaint::{SkyStage, leave_out_sky_stages, set_sky_cloudy_around};
 
-/// The fills the joins are made from ([`joins`]): stamped from LaMa's layout evened to the edge,
-/// guided by it at every level, and LaMa alone.
-const STAMPED: &str = "stamped from LaMa evened, no sky stages";
-const GUIDED: &str = "photo's detail guided by LaMa evened, no whole clouds";
+/// LaMa alone, kept for its fill evened to the edge ([`joins`]).
 const LAMA: &str = "LaMa alone";
 
 /// The ways the picture is filled: a name, the parameters over the base ones, the sky stages left out, and the share
 /// of cloud around above which the pieced fill goes on deep in a hole (none: the fill's own).
 fn ways() -> Vec<(&'static str, Value, Vec<SkyStage>, Option<f32>)> {
-    use SkyStage::{CutClouds, EdgeTone, Paint, ToneModel, WholeClouds};
-    // Round 157, judged by eye: LaMa evened to the edge best (it lays out the clouds and the horizon), but all
-    // blurry, where the stamps should give the detail; copying from any depth brought the roads back into the sky;
-    // the top cloud bad in all but the stamped way (2). So: the photo's pieces stamped or matched against LaMa's
-    // fill evened to the edge (`evenGuide`), and joins taking LaMa's tones and shapes and the stamps' detail.
-    let no_sky = vec![ToneModel, CutClouds, WholeClouds, EdgeTone, Paint];
+    use SkyStage::WholeClouds;
+    // Round 161, judged by eye: getting worse; the stamps' quality comes first, and LaMa should say where they go.
+    // Stamped, LaMa only started the hole off (its layout faded); matched against LaMa at every level, the pieces
+    // went soft to match it (patchy). So LaMa now places the stamps at the coarse levels, at its own resolution and
+    // below (`guideFinest`: the finest levels left free), and the stamps match freely above it, from nearby at the
+    // same depth; and LaMa at twice the size (`modelSide` 4096), alone and placing the stamps a level finer.
+    let placed =
+        |finest: u64, side: u64| json!({"method": "lama", "stamp": true, "matchDepth": true, "evenGuide": true, "guideFinest": finest, "modelSide": side});
     vec![
         ("every stage, painted sky", json!({}), vec![], None),
-        ("LaMa layout and horizon, stamped, no whole clouds", json!({"method": "lama", "stamp": true, "matchDepth": true}), vec![WholeClouds], None),
-        (STAMPED, json!({"method": "lama", "stamp": true, "matchDepth": true, "evenGuide": true}), no_sky, None),
-        ("stamped from LaMa evened, no whole clouds", json!({"method": "lama", "stamp": true, "matchDepth": true, "evenGuide": true}), vec![WholeClouds], None),
-        (GUIDED, json!({"method": "lama", "detail": true, "evenGuide": true}), vec![WholeClouds], None),
+        ("stamped, LaMa starting the hole off, no whole clouds", json!({"method": "lama", "stamp": true, "matchDepth": true}), vec![WholeClouds], None),
+        ("stamps placed by LaMa down to quarter size, no whole clouds", placed(2, 2048), vec![WholeClouds], None),
+        ("stamps placed by LaMa down to eighth size, no whole clouds", placed(3, 2048), vec![WholeClouds], None),
+        ("stamps placed by LaMa at 4096 down to half size, no whole clouds", placed(1, 4096), vec![WholeClouds], None),
+        ("LaMa alone at 4096", json!({"method": "lama", "detail": false, "modelSide": 4096}), vec![], None),
         (LAMA, json!({"method": "lama", "detail": false}), vec![], None),
     ]
 }
@@ -675,26 +675,6 @@ fn unpack(px: &[[u16; 4]]) -> Vec<[f32; 4]> {
     px.iter().map(|p| p.map(|v| f32::from(v) / 65535.0)).collect()
 }
 
-/// `v` (one value a pixel) averaged over a `2r+1` square, edges clamped.
-fn box_blur(v: &[f32], (w, h): (usize, usize), r: usize) -> Vec<f32> {
-    let pass = |src: &[f32], n: usize, stride: usize, lines: usize, step: usize| {
-        let mut dst = vec![0.0f32; src.len()];
-        let r = r as isize;
-        for line in 0..lines {
-            let base = line * step;
-            let get = |i: isize| src[base + (i.clamp(0, n as isize - 1) as usize) * stride];
-            let mut acc: f64 = (-r..=r).map(|i| f64::from(get(i))).sum();
-            for i in 0..n as isize {
-                dst[base + i as usize * stride] = (acc / (2 * r + 1) as f64) as f32;
-                acc += f64::from(get(i + r + 1)) - f64::from(get(i - r));
-            }
-        }
-        dst
-    };
-    let across = pass(v, w, 1, h, w);
-    pass(&across, h, w, w, 1)
-}
-
 /// `fill` evened to the picture at the hole's edge ([`photocraft_algo::inpaint::even_to_edge`]).
 fn evened_to_the_edge(fill: &[[f32; 4]], given: &[[f32; 4]], holes: &[bool], (w, h): (usize, usize)) -> Vec<[f32; 4]> {
     let mut flat: Vec<f32> = fill.iter().flatten().copied().collect();
@@ -703,42 +683,9 @@ fn evened_to_the_edge(fill: &[[f32; 4]], given: &[[f32; 4]], holes: &[bool], (w,
     flat.as_chunks::<4>().0.to_vec()
 }
 
-/// `detail` in the hole with its tones and broad shapes taken from `tones`: what `tones` has
-/// coarser than a `2r+1` px blur in place of `detail`'s own, so the fill keeps the copied pieces'
-/// grain and edges where a soft fill lays out the light and the clouds.
-fn tones_from(tones: &[[f32; 4]], detail: &[[f32; 4]], holes: &[bool], size: (usize, usize), r: usize) -> Vec<[f32; 4]> {
-    let mut out = detail.to_vec();
-    for c in 0..3 {
-        let fine: Vec<f32> = detail.iter().map(|p| p[c]).collect();
-        let broad: Vec<f32> = tones.iter().map(|p| p[c]).collect();
-        let (fine_soft, broad_soft) = (box_blur(&fine, size, r), box_blur(&broad, size, r));
-        for (p, px) in out.iter_mut().enumerate().filter(|(p, _)| holes[*p]) {
-            px[c] = (px[c] + broad_soft[p] - fine_soft[p]).clamp(0.0, 1.0);
-        }
-    }
-    out
-}
-
-/// The joins: LaMa evened to the edge (round 157's pick, soft), then the stamped and the guided
-/// fills with their tones and broad shapes from it, so LaMa lays out the light and the clouds and
-/// the photo's pieces give every detail finer than about 24 px.
-fn joins(
-    stamped: &[[f32; 4]],
-    guided: &[[f32; 4]],
-    lama: Option<&[[f32; 4]]>,
-    given: &[[f32; 4]],
-    holes: &[bool],
-    size: (usize, usize),
-) -> Vec<(String, Vec<[f32; 4]>)> {
-    let Some(lama) = lama else { return Vec::new() };
-    let evened = evened_to_the_edge(lama, given, holes, size);
-    let stamped = tones_from(&evened, stamped, holes, size, 12);
-    let guided = tones_from(&evened, guided, holes, size, 12);
-    vec![
-        ("LaMa evened to the edge".to_string(), evened),
-        ("stamped, tones from LaMa evened".to_string(), stamped),
-        ("guided, tones from LaMa evened".to_string(), guided),
-    ]
+/// The joins: LaMa evened to the edge (round 157's pick), to compare the stamped ways against.
+fn joins(lama: &[[f32; 4]], given: &[[f32; 4]], holes: &[bool], size: (usize, usize)) -> Vec<(String, Vec<[f32; 4]>)> {
+    vec![("LaMa evened to the edge".to_string(), evened_to_the_edge(lama, given, holes, size))]
 }
 
 #[test]
@@ -825,16 +772,15 @@ fn caf_probe() {
             board.note(&format!("caf probe {n}: {name} came back {}x{}, not the picture's size", rect.width(), rect.height()));
             continue;
         }
-        if [STAMPED, GUIDED, LAMA].contains(&name) {
+        if name == LAMA {
             kept.insert(name, pack(&px));
         }
         board.show(&px, n, name);
     }
     // The joins of the fills kept above.
-    if let (Some(stamped), Some(guided)) = (kept.get(STAMPED), kept.get(GUIDED)) {
-        let lama = kept.get(LAMA).map(Vec::as_slice).map(unpack);
+    if let Some(lama) = kept.get(LAMA) {
         let given = read(&image).0;
-        for (name, px) in joins(&unpack(stamped), &unpack(guided), lama.as_deref(), &given, &board.holes, (uw, uh)) {
+        for (name, px) in joins(&unpack(lama), &given, &board.holes, (uw, uh)) {
             n += 1;
             board.show(&px, n, &name);
         }
