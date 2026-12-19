@@ -126,6 +126,8 @@ pub struct FillModel {
     /// The model's fill evened to the picture at the hole's edge before it guides
     /// ([`photocraft_algo::inpaint::even_to_edge`]).
     pub even: bool,
+    /// The longest side the model fills at ([`MODEL_SIDE`] unless asked).
+    pub side: usize,
 }
 
 /// The longest side a window is shrunk to before a model fills it.
@@ -369,11 +371,17 @@ fn caf_params<'a>(doc: &'a Document, id: LayerId, p: &Value, cmd: &str) -> Resul
             // Stamp: Classic fills, copying only from near each hole pixel, started from the
             // model's layout; the model's fill decides where things go, the photo's pieces fill.
             // Match depth: from about the same rows, as ground the same distance away.
+            // Guide finest: the model steers the matching down to this many levels from the finest
+            // (its own resolution), and the photo's pieces match freely above it; with stamp, the
+            // stamps still come from nearby, now placed by the model at the coarse levels.
             let stamp = bool_or(p, "stamp", false);
+            let guide_finest = p.get("guideFinest").and_then(Value::as_u64).map(|n| n.min(16) as usize);
             opts.nearby = stamp;
-            opts.layout_only = stamp;
+            opts.layout_only = stamp && guide_finest.is_none();
+            opts.guide_finest = guide_finest.unwrap_or(0);
             opts.same_depth = stamp && bool_or(p, "matchDepth", false);
-            Some(FillModel { method: m.to_string(), detail: stamp || bool_or(p, "detail", true), even: bool_or(p, "evenGuide", false) })
+            let side = p.get("modelSide").and_then(Value::as_u64).map_or(MODEL_SIDE, |s| (s as usize).clamp(512, 8192));
+            Some(FillModel { method: m.to_string(), detail: stamp || bool_or(p, "detail", true), even: bool_or(p, "evenGuide", false), side })
         }
         other => return Err(bad(cmd, format!("unknown method `{other}` (classic|classicDepth|lama|migan|mix)"))),
     };
@@ -736,7 +744,8 @@ pub fn model_guide(plan: &CafPlan, ctl: &photocraft_raster::Interrupt) -> Result
     }
     let (w, h) = (plan.rect.width() as usize, plan.rect.height() as usize);
     let n = plan.fmt.channels();
-    let f = w.max(h).div_ceil(MODEL_SIDE).max(1);
+    let side = plan.model.as_ref().map_or(MODEL_SIDE, |m| m.side);
+    let f = w.max(h).div_ceil(side).max(1);
     let (gw, gh) = (w.div_ceil(f), h.div_ceil(f));
     let blocks: Vec<([u8; 3], bool)> = (0..gw * gh)
         .into_par_iter()
