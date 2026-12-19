@@ -459,10 +459,6 @@ fn chamfer(from: &[bool], w: usize, h: usize) -> Vec<f32> {
     d
 }
 
-/// The least pull [`relight`] makes: a fifteenth of a 16-bit step. Below it the difference
-/// between lightings is the averaging's rounding.
-const LEAST_PULL: f32 = 1e-6;
-
 /// Relights in one of two ways, from the lighting (brightness averaged over `radius` px).
 ///
 /// With no `active` pixels (before a fill): the picture's even areas (sky, haze: not texture or
@@ -646,12 +642,7 @@ pub(super) fn relight(img: &mut [f32], px: &[Px], dims: (usize, usize, usize), a
         for x in x0..=x1 {
             if let Some(corr) = which(x, y) {
                 for c in 0..ch {
-                    // A pull this small is the averaging's rounding, not light: the pixel stays
-                    // exactly as it was (a fill copying one sample copies it exactly).
-                    let d = sample(corr, x, y, c);
-                    if d.abs() >= LEAST_PULL {
-                        row[x * ch + c] += d;
-                    }
+                    row[x * ch + c] += sample(corr, x, y, c);
                 }
             }
         }
