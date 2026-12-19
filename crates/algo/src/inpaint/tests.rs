@@ -1776,30 +1776,6 @@ fn a_stamped_fills_horizon_follows_the_models_ridge_into_the_hole() {
     }
 }
 
-/// Relighting an even picture's fill changes nothing at all: the lightings differ there only by
-/// the averaging's rounding, which isn't light (a fill copying one translucent sample came out a
-/// rounding step off, so the copy wasn't the sample).
-#[test]
-fn relighting_an_even_picture_changes_nothing() {
-    let (w, h, ch) = (96usize, 64usize, 4usize);
-    let colour = [0.2f32, 0.4, 0.6, 0.01];
-    let mut img = Vec::with_capacity(w * h * ch);
-    for _ in 0..w * h {
-        img.extend_from_slice(&colour);
-    }
-    let px: Vec<super::Px> =
-        (0..w * h).map(|i| if (33..46).contains(&(i % w)) && (24..40).contains(&(i / w)) { super::Px::Hole } else { super::Px::Source }).collect();
-    let before = img.clone();
-    // Before a fill: the band beside the hole.
-    let relit = super::seams::relight(&mut img, &px, (w, h, ch), &vec![false; w * h], 8, 16, 0.1);
-    assert_eq!(img, before, "the band beside the hole");
-    relit.put_back(&mut img, ch);
-    // After a fill: the fill itself.
-    let active: Vec<bool> = px.iter().map(|p| *p == super::Px::Hole).collect();
-    super::seams::relight(&mut img, &px, (w, h, ch), &active, 8, 16, 0.1);
-    assert_eq!(img, before, "the fill");
-}
-
 /// Evened to the edge, a fill a step darker than the picture all round comes up to it: no line
 /// at the edge, and the middle of the hole eases to the picture's level too.
 #[test]
