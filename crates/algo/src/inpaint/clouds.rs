@@ -362,7 +362,7 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
     }
     // As much cloud as the known sky has, by share of the room.
     let share = cloud_mask.iter().filter(|c| **c).count() as f32 / sky_cells.len().max(1) as f32;
-    let mut wanted = share * room.len() as f32;
+    let mut wanted = share * room.len() as f32 * super::debug::cloud_amount();
     let mean_cells = clouds.iter().map(|c| sizes[c.id as usize] as f32).sum::<f32>() / clouds.len() as f32;
     let tries = TRIES * ((wanted / mean_cells.max(1.0)).ceil().max(0.0) as usize + 1);
     let unit = |rng: &mut Rng| (rng.next() >> 11) as f32 / (1u64 << 53) as f32;

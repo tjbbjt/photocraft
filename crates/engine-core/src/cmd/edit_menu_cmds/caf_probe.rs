@@ -40,7 +40,7 @@
 //! left out, saying so, when the model's file isn't in the models folder.
 
 use super::*;
-use photocraft_algo::inpaint::{SkyStage, leave_out_sky_stages, set_sky_cloudy_around};
+use photocraft_algo::inpaint::{SkyStage, leave_out_sky_stages, set_sky_cloud_amount};
 
 /// LaMa alone, kept for its fill evened to the edge ([`joins`]).
 const LAMA: &str = "LaMa alone";
@@ -48,32 +48,25 @@ const LAMA: &str = "LaMa alone";
 /// The ways the picture is filled: a name, the parameters over the base ones, the sky stages left out, and the share
 /// of cloud around above which the pieced fill goes on deep in a hole (none: the fill's own).
 ///
-/// Round 168, every mix of the sky stages: the edge tone stage drew the left strip in horizontal streaks, and only
-/// the whole clouds stage put clouds there; LaMa down to eighth size left the ridge cleaner than down to
-/// thirty-second. The best together: way 10 (eighth size, every stage but the edge tone). What was left was where a
-/// cloud the picture's edge cuts was capped with a whole cloud: drawn only in the hole, a cap ended in a straight
-/// line along the picture's edge (the wedge in the top-left corner). Caps now fade out toward picture that is not
-/// their cloud; these ways are round 168's best with caps and without, to see what they still add.
+/// Round 170, judged by eye: without caps was better (ways 3 and 5, and 11 with no whole clouds), and a cap still
+/// cut the top-left corner's cloud in a straight line; but the cloud the top edge cuts got a better end with caps
+/// (way 6). Still: the fill by the ridge lost detail and showed a line where it starts, the cut cloud at the top
+/// ended in a band of blocks instead of blue sky, and the left strip got too few clouds. So round 170's picks again,
+/// way 10 with caps (whose debug pictures show where each stamp went), and way 10 without caps with two and three
+/// times as much cloud stamped. Each way's fill is `(name, parameters, stages left out, cloud amount)`.
 fn ways() -> Vec<(String, Value, Vec<SkyStage>, Option<f32>)> {
     use SkyStage::{CloudCaps, EdgeTone, ToneModel, WholeClouds};
-    let placed = |finest: u64| json!({"method": "lama", "stamp": true, "matchDepth": true, "evenGuide": false, "guideFinest": finest});
-    let mut ways = vec![("every stage, painted sky".to_string(), json!({}), vec![], None)];
-    // Round 168's way, what it left out, and its name.
-    let best: [(u64, Vec<SkyStage>, &str); 4] = [
-        (3, vec![EdgeTone], "eighth size, every stage but the edge tone (way 10)"),
-        (3, vec![EdgeTone, ToneModel], "eighth size, cut clouds, whole clouds and paint (way 11)"),
-        (5, vec![EdgeTone], "thirty-second size, every stage but the edge tone (way 42)"),
-        (5, vec![EdgeTone, ToneModel], "thirty-second size, cut clouds, whole clouds and paint (way 43)"),
-    ];
-    for (finest, left_out, name) in best {
-        ways.push((format!("placed down to {name}"), placed(finest), left_out.clone(), None));
-        let mut no_caps = left_out;
-        no_caps.push(CloudCaps);
-        ways.push((format!("placed down to {name}, no caps"), placed(finest), no_caps, None));
-    }
-    ways.push(("every stage, painted sky, no caps".to_string(), json!({}), vec![CloudCaps], None));
-    ways.push(("placed down to eighth size, no whole clouds (round 168's way 14)".to_string(), placed(3), vec![EdgeTone, WholeClouds], None));
-    ways
+    let placed = json!({"method": "lama", "stamp": true, "matchDepth": true, "evenGuide": false, "guideFinest": 3});
+    let way = |name: &str, left_out: Vec<SkyStage>, amount: Option<f32>| (name.to_string(), placed.clone(), left_out, amount);
+    vec![
+        ("every stage, painted sky".to_string(), json!({}), vec![], None),
+        way("eighth size, every stage but the edge tone, with caps (round 170's 2)", vec![EdgeTone], None),
+        way("eighth size, every stage but the edge tone, no caps (round 170's 3)", vec![EdgeTone, CloudCaps], None),
+        way("eighth size, no tone model, no caps (round 170's 5)", vec![EdgeTone, ToneModel, CloudCaps], None),
+        way("eighth size, no whole clouds (round 170's 11)", vec![EdgeTone, WholeClouds], None),
+        way("eighth size, no caps, twice the clouds", vec![EdgeTone, CloudCaps], Some(2.0)),
+        way("eighth size, no caps, three times the clouds", vec![EdgeTone, CloudCaps], Some(3.0)),
+    ]
 }
 
 /// The model files `params`' method needs that aren't in the models folder.
@@ -580,6 +573,34 @@ fn shrunk(px: &[[f32; 4]], (w, h): (i32, i32), th: i32, n: usize) -> (Vec<[f32; 
 /// With `PHOTOCRAFT_CAF_DEBUG`, each fill writes its marked pictures as `caf-debug-*.ppm` beside the scratch folder (else
 /// in the temporary folder), named by size only, so the next way's overwrite them: way `n`'s go to `out` as
 /// `caf-<n>-debug-*.ppm`.
+/// The debug picture at `from` (binary PPM, 8 bits a channel) written as PNG at `to`; false if it isn't one.
+fn ppm_as_png(from: &std::path::Path, to: &std::path::Path) -> bool {
+    let Ok(bytes) = std::fs::read(from) else { return false };
+    // The header: P6, width, height and largest value, each after white space; then one white space and the pixels.
+    let mut fields = Vec::new();
+    let mut at = 0;
+    while fields.len() < 4 && at < bytes.len() {
+        while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+        }
+        let start = at;
+        while bytes.get(at).is_some_and(|b| !b.is_ascii_whitespace()) {
+            at += 1;
+        }
+        fields.push(String::from_utf8_lossy(&bytes[start..at]).into_owned());
+    }
+    at += 1;
+    let [kind, w, h, max] = fields.as_slice() else { return false };
+    let (Ok(w), Ok(h)) = (w.parse::<usize>(), h.parse::<usize>()) else { return false };
+    if kind.as_str() != "P6" || max.as_str() != "255" || bytes.len() < at + w * h * 3 {
+        return false;
+    }
+    let px: Vec<[f32; 4]> =
+        bytes[at..at + w * h * 3].as_chunks::<3>().0.iter().map(|p| [f32::from(p[0]) / 255.0, f32::from(p[1]) / 255.0, f32::from(p[2]) / 255.0, 1.0]).collect();
+    write(&px, (w as i32, h as i32), to);
+    true
+}
+
 fn keep_debug_pictures(out: &std::path::Path, n: usize) {
     let scratch = photocraft_raster::spill::stats().dir.and_then(|d| d.parent().map(std::path::Path::to_path_buf));
     for dir in scratch.into_iter().chain([std::env::temp_dir()]) {
@@ -690,7 +711,12 @@ impl Board {
             let mine = [format!("caf-{n}.png"), format!("caf-{n}-debug-")];
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name == mine[0] || name.starts_with(&mine[1]) {
+                if let Some(stem) = name.strip_suffix(".ppm").filter(|_| name.starts_with(&mine[1])) {
+                    // A debug picture as PNG, which an attachment can carry.
+                    if ppm_as_png(&entry.path(), &self.out.join(format!("{stem}.png"))) {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                } else if name == mine[0] || name.starts_with(&mine[1]) {
                     let _ = std::fs::rename(entry.path(), self.out.join(&name));
                 }
             }
@@ -812,7 +838,7 @@ fn caf_probe() {
     };
     let mut kept: Option<Vec<[u16; 4]>> = None;
     let mut n = 0;
-    for (name, over, left_out, cloudy) in ways() {
+    for (name, over, left_out, amount) in ways() {
         n += 1;
         let mut params = json!({"method": "classicDepth"});
         for source in [&over, &extra] {
@@ -826,7 +852,7 @@ fn caf_probe() {
             continue;
         }
         leave_out_sky_stages(&left_out);
-        set_sky_cloudy_around(cloudy);
+        set_sky_cloud_amount(amount);
         let mut s = crate::session();
         s.add_document(doc.clone(), None);
         let picked = selection.clone();
@@ -838,7 +864,7 @@ fn caf_probe() {
         let started = std::time::Instant::now();
         let result = s.execute("edit.contentAwareFill", params.clone());
         leave_out_sky_stages(&[]);
-        set_sky_cloudy_around(None);
+        set_sky_cloud_amount(None);
         eprintln!("caf probe {n}: {name} {params} in {:.1} s: {result:?}", started.elapsed().as_secs_f32());
         let st = s.active().unwrap();
         let rect = st.doc.bounds();

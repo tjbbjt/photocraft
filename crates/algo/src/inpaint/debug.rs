@@ -49,6 +49,21 @@ pub fn set_sky_cloudy_around(share: Option<f32>) {
     CLOUDY_AROUND.store(share.map_or(u32::MAX, f32::to_bits), Ordering::Relaxed);
 }
 
+/// The probe's multiple of how much cloud whole clouds stamp (`u32::MAX`: as much as the known sky has).
+static CLOUD_AMOUNT: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// From now on, whole clouds stamp `amount` times as much cloud as the known sky has (none: as much, as always). For
+/// a probe trying the fill's tuning on a picture; the app never calls it.
+pub fn set_sky_cloud_amount(amount: Option<f32>) {
+    CLOUD_AMOUNT.store(amount.map_or(u32::MAX, f32::to_bits), Ordering::Relaxed);
+}
+
+/// The multiple set by [`set_sky_cloud_amount`], 1 if none.
+pub(super) fn cloud_amount() -> f32 {
+    let bits = CLOUD_AMOUNT.load(Ordering::Relaxed);
+    if bits == u32::MAX { 1.0 } else { f32::from_bits(bits) }
+}
+
 /// The probe's share set by [`set_sky_cloudy_around`], if any.
 pub(super) fn cloudy_around() -> Option<f32> {
     let bits = CLOUDY_AROUND.load(Ordering::Relaxed);
