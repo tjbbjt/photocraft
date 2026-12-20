@@ -30,6 +30,8 @@
 //! at the end of `caf-measures.txt`) and only the best `PC_CAF_TOP`, and the first way if it isn't among them, get
 //! their `caf-<n>.png`, a place on the sheet and a row of crops, best first. The rest are left in no file.
 //!
+//! `caf-crops-<k>.png` has place `k` alone at full size for each way shown, two a row, the picture as given first.
+//!
 //! `caf-crops.png` has, for each way shown in a row, the same places at full size: where the first way's fill is
 //! blotchiest, the fill's top-left corner, the left strip's edge at the blotchiest place's height, where the hole
 //! along the top reaches lowest left of the middle, and any `PC_CAF_CROPS` (`x,y;x,y`). Its first row is the picture
@@ -46,31 +48,34 @@ const LAMA: &str = "LaMa alone";
 /// The ways the picture is filled: a name, the parameters over the base ones, the sky stages left out, and the share
 /// of cloud around above which the pieced fill goes on deep in a hole (none: the fill's own).
 ///
-/// Round 164: LaMa placing the stamps down to eighth size (`guideFinest` 3) came out least blotchy, with the best seam
-/// and no streaks; quarter size streaked, and LaMa at 4096 was no better and twice as slow. Instead of a few ways
-/// picked from it, every mix around it: how far down LaMa places the stamps, which sky stages run, and whether LaMa's
-/// fill is evened to the edge first.
+/// Round 166, judged by eye: how far down LaMa places the stamps hardly mattered; the sky stages did. With them all
+/// but the whole clouds (ways 2, 3, 9, 15) the fill near the ridge looked best but lacked detail close up; with none
+/// (way 12) the left strip got clouds and the top blended without blocks, but a cloud was smeared where the sky should
+/// stay blue. So LaMa placing the stamps down to eighth size with every mix of the sky stages run and left out, to
+/// tell which stage keeps the blue and which flattens the detail, and way 12 again.
 fn ways() -> Vec<(String, Value, Vec<SkyStage>, Option<f32>)> {
     use SkyStage::{CutClouds, EdgeTone, Paint, ToneModel, WholeClouds};
-    let skies = [
-        ("no whole clouds", vec![WholeClouds]),
-        ("no whole clouds, not painted", vec![WholeClouds, Paint]),
-        ("no sky stages", vec![ToneModel, CutClouds, WholeClouds, EdgeTone, Paint]),
-    ];
+    let stages = [(ToneModel, "tone model"), (CutClouds, "cut clouds"), (WholeClouds, "whole clouds"), (EdgeTone, "edge tone"), (Paint, "paint")];
+    let placed = |even: bool| json!({"method": "lama", "stamp": true, "matchDepth": true, "evenGuide": even, "guideFinest": 3});
     let mut ways = vec![("every stage, painted sky".to_string(), json!({}), vec![], None)];
-    for (finest, size) in [(2u64, "quarter"), (3, "eighth"), (4, "sixteenth"), (5, "thirty-second")] {
-        for (sky, left_out) in &skies {
-            for even in [true, false] {
-                ways.push((
-                    format!("placed down to {size} size, {sky}, guide {}", if even { "evened" } else { "not evened" }),
-                    json!({"method": "lama", "stamp": true, "matchDepth": true, "evenGuide": even, "guideFinest": finest}),
-                    left_out.clone(),
-                    None,
-                ));
+    for mix in 0..1usize << stages.len() {
+        let (mut left_out, mut run) = (Vec::new(), Vec::new());
+        for (k, (stage, name)) in stages.iter().enumerate() {
+            if mix & (1 << k) != 0 {
+                left_out.push(*stage);
+            } else {
+                run.push(*name);
             }
         }
+        let run = if run.is_empty() { "none".to_string() } else { run.join(", ") };
+        ways.push((format!("placed down to eighth size, guide not evened, sky stages run: {run}"), placed(false), left_out, None));
     }
-    ways.push((LAMA.to_string(), json!({"method": "lama", "detail": false}), vec![], None));
+    ways.push((
+        "placed down to eighth size, guide evened, sky stages run: none (round 166's way 12)".to_string(),
+        placed(true),
+        stages.iter().map(|(st, _)| *st).collect(),
+        None,
+    ));
     ways
 }
 
@@ -879,7 +884,7 @@ fn caf_probe() {
         }
         board.note(&line);
     }
-    for way in shown {
+    for &way in &shown {
         board.display(way);
     }
     let _ = std::fs::remove_dir_all(&all);
@@ -901,6 +906,33 @@ fn caf_probe() {
         }
         let total = (crops.len() * ch + (crops.len() - 1) * 8) as i32;
         write(&all, (rw as i32, total), &out.join("caf-crops.png"));
+    }
+    // Each place in its own file at full size, two ways a row, each with its way's number as white squares (none: the
+    // picture as given), to be looked at closely.
+    if places.is_some() && !crops.is_empty() {
+        let (cw, ch) = (CROP.0.min(uw), CROP.1.min(uh));
+        let rw = across * (cw + 8) - 8;
+        let numbers: Vec<usize> = std::iter::once(0).chain(shown.iter().copied()).collect();
+        let fw = 2 * (cw + 8) - 8;
+        let fh = crops.len().div_ceil(2) * (ch + 8) - 8;
+        for k in 0..across {
+            let mut all = vec![[0.15, 0.15, 0.15, 1.0]; fw * fh];
+            for (t, (row, &way)) in crops.iter().zip(&numbers).enumerate() {
+                let (x0, y0) = ((t % 2) * (cw + 8), (t / 2) * (ch + 8));
+                for y in 0..ch {
+                    let from = y * rw + k * (cw + 8);
+                    all[(y0 + y) * fw + x0..][..cw].copy_from_slice(&row[from..from + cw]);
+                }
+                for s in 0..way {
+                    for y in 12..24 {
+                        for x in (12 + s * 24..24 + s * 24).filter(|x| *x < cw) {
+                            all[(y0 + y) * fw + x0 + x] = [1.0, 1.0, 1.0, 1.0];
+                        }
+                    }
+                }
+            }
+            write(&all, (fw as i32, fh as i32), &out.join(format!("caf-crops-{}.png", k + 1)));
+        }
     }
     let gap = 8;
     let total: i32 = sheet.iter().map(|(_, w)| w + gap).sum::<i32>() - gap;
