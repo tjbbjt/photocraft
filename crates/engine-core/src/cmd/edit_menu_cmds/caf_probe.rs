@@ -52,27 +52,32 @@ const LAMA: &str = "LaMa alone";
 /// but the whole clouds (ways 2, 3, 9, 15) the fill near the ridge looked best but lacked detail close up; with none
 /// (way 12) the left strip got clouds and the top blended without blocks, but a cloud was smeared where the sky should
 /// stay blue. So LaMa placing the stamps down to eighth size with every mix of the sky stages run and left out, to
-/// tell which stage keeps the blue and which flattens the detail, and way 12 again.
+/// tell which stage keeps the blue and which flattens the detail, and way 12 again. Then, close up: way 12 built
+/// cloud shapes on both sides but its stamps join with hard edges; way 20 (LaMa down to thirty-second size, every
+/// stage but the whole clouds) was best along the top but flattened the cut-off cloud there into grey. So every mix
+/// at both eighth and thirty-second size.
 fn ways() -> Vec<(String, Value, Vec<SkyStage>, Option<f32>)> {
     use SkyStage::{CutClouds, EdgeTone, Paint, ToneModel, WholeClouds};
     let stages = [(ToneModel, "tone model"), (CutClouds, "cut clouds"), (WholeClouds, "whole clouds"), (EdgeTone, "edge tone"), (Paint, "paint")];
-    let placed = |even: bool| json!({"method": "lama", "stamp": true, "matchDepth": true, "evenGuide": even, "guideFinest": 3});
+    let placed = |finest: u64, even: bool| json!({"method": "lama", "stamp": true, "matchDepth": true, "evenGuide": even, "guideFinest": finest});
     let mut ways = vec![("every stage, painted sky".to_string(), json!({}), vec![], None)];
-    for mix in 0..1usize << stages.len() {
-        let (mut left_out, mut run) = (Vec::new(), Vec::new());
-        for (k, (stage, name)) in stages.iter().enumerate() {
-            if mix & (1 << k) != 0 {
-                left_out.push(*stage);
-            } else {
-                run.push(*name);
+    for (finest, size) in [(3u64, "eighth"), (5, "thirty-second")] {
+        for mix in 0..1usize << stages.len() {
+            let (mut left_out, mut run) = (Vec::new(), Vec::new());
+            for (k, (stage, name)) in stages.iter().enumerate() {
+                if mix & (1 << k) != 0 {
+                    left_out.push(*stage);
+                } else {
+                    run.push(*name);
+                }
             }
+            let run = if run.is_empty() { "none".to_string() } else { run.join(", ") };
+            ways.push((format!("placed down to {size} size, guide not evened, sky stages run: {run}"), placed(finest, false), left_out, None));
         }
-        let run = if run.is_empty() { "none".to_string() } else { run.join(", ") };
-        ways.push((format!("placed down to eighth size, guide not evened, sky stages run: {run}"), placed(false), left_out, None));
     }
     ways.push((
         "placed down to eighth size, guide evened, sky stages run: none (round 166's way 12)".to_string(),
-        placed(true),
+        placed(3, true),
         stages.iter().map(|(st, _)| *st).collect(),
         None,
     ));
