@@ -8,6 +8,7 @@
 //! - `PC_CAF_OUT`: the folder the results go in: `caf-1.png` … and `caf-sheet.png`, the results in order from the
 //!   left, each with as many white squares at its top as its number.
 //! - `PC_CAF_PARAMS` (optional): JSON merged into every fill's parameters (`{"method": "classic"}`).
+//! - `PC_CAF_TOP` (optional, 10 if not given): how many of the best ways are shown (below).
 //!
 //! Without the three paths it does nothing.
 //!
@@ -24,7 +25,12 @@
 //! - lines: straight edges 240 px or longer at any angle (a 4× smaller picture's brightness edges voting for lines), in
 //!   the fill and in the picture (its horizon), and the longest in the fill.
 //!
-//! `caf-crops.png` has, for each way in a row, the same places at full size: where the first way's fill is
+//! The ways are a grid of the guided fill's settings, too many to look at, so all of them are ranked by their
+//! measures (the sum of their places by blotch, seam, straight runs, edge step and texture, lowest best; the ranking
+//! at the end of `caf-measures.txt`) and only the best `PC_CAF_TOP`, and the first way if it isn't among them, get
+//! their `caf-<n>.png`, a place on the sheet and a row of crops, best first. The rest are left in no file.
+//!
+//! `caf-crops.png` has, for each way shown in a row, the same places at full size: where the first way's fill is
 //! blotchiest, the fill's top-left corner, the left strip's edge at the blotchiest place's height, where the hole
 //! along the top reaches lowest left of the middle, and any `PC_CAF_CROPS` (`x,y;x,y`). Its first row is the picture
 //! as given at those places: over a checkerboard where it is transparent, the fill's edge in magenta. The ways with a
@@ -39,22 +45,33 @@ const LAMA: &str = "LaMa alone";
 
 /// The ways the picture is filled: a name, the parameters over the base ones, the sky stages left out, and the share
 /// of cloud around above which the pieced fill goes on deep in a hole (none: the fill's own).
-fn ways() -> Vec<(&'static str, Value, Vec<SkyStage>, Option<f32>)> {
+///
+/// Round 164: LaMa placing the stamps down to eighth size (`guideFinest` 3) came out least blotchy, with the best seam
+/// and no streaks; quarter size streaked, and LaMa at 4096 was no better and twice as slow. Instead of a few ways
+/// picked from it, every mix around it: how far down LaMa places the stamps, which sky stages run, and whether LaMa's
+/// fill is evened to the edge first.
+fn ways() -> Vec<(String, Value, Vec<SkyStage>, Option<f32>)> {
     use SkyStage::{CutClouds, EdgeTone, Paint, ToneModel, WholeClouds};
-    // Round 164: LaMa placing the stamps down to eighth size (`guideFinest` 3) came out least blotchy (0.48), with
-    // the best seam and no streaks (quarter size and LaMa at 4096 streaked; LaMa at 4096 alone was no better and
-    // twice as slow). The left strip stayed open sky: the painted sky overrides where LaMa put clouds. So from it:
-    // without the painting, without any sky stage, LaMa a level coarser, and the guide not evened.
-    let placed = |finest: u64, even: bool| json!({"method": "lama", "stamp": true, "matchDepth": true, "evenGuide": even, "guideFinest": finest});
-    vec![
-        ("every stage, painted sky", json!({}), vec![], None),
-        ("stamps placed by LaMa down to eighth size, no whole clouds", placed(3, true), vec![WholeClouds], None),
-        ("placed down to eighth size, no whole clouds, not painted", placed(3, true), vec![WholeClouds, Paint], None),
-        ("placed down to eighth size, no sky stages", placed(3, true), vec![ToneModel, CutClouds, WholeClouds, EdgeTone, Paint], None),
-        ("placed down to sixteenth size, no whole clouds", placed(4, true), vec![WholeClouds], None),
-        ("placed down to eighth size, guide not evened, no whole clouds", placed(3, false), vec![WholeClouds], None),
-        (LAMA, json!({"method": "lama", "detail": false}), vec![], None),
-    ]
+    let skies = [
+        ("no whole clouds", vec![WholeClouds]),
+        ("no whole clouds, not painted", vec![WholeClouds, Paint]),
+        ("no sky stages", vec![ToneModel, CutClouds, WholeClouds, EdgeTone, Paint]),
+    ];
+    let mut ways = vec![("every stage, painted sky".to_string(), json!({}), vec![], None)];
+    for (finest, size) in [(2u64, "quarter"), (3, "eighth"), (4, "sixteenth"), (5, "thirty-second")] {
+        for (sky, left_out) in &skies {
+            for even in [true, false] {
+                ways.push((
+                    format!("placed down to {size} size, {sky}, guide {}", if even { "evened" } else { "not evened" }),
+                    json!({"method": "lama", "stamp": true, "matchDepth": true, "evenGuide": even, "guideFinest": finest}),
+                    left_out.clone(),
+                    None,
+                ));
+            }
+        }
+    }
+    ways.push((LAMA.to_string(), json!({"method": "lama", "detail": false}), vec![], None));
+    ways
 }
 
 /// The model files `params`' method needs that aren't in the models folder.
@@ -596,9 +613,12 @@ fn write(px: &[[f32; 4]], (w, h): (i32, i32), path: &std::path::Path) {
     std::fs::write(path, bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 }
 
-/// What the probe writes as it goes: the sheet, the crops and the measures, each way added by [`Board::show`].
+/// What the probe writes as it goes: every way's fill and measures ([`Board::record`]), then the sheet and crops of
+/// the ways shown ([`Board::display`]).
 struct Board {
     out: std::path::PathBuf,
+    /// Where every way's fill waits until the best are picked (removed at the end).
+    all: std::path::PathBuf,
     size: (usize, usize),
     holes: Vec<bool>,
     rows: i32,
@@ -608,6 +628,8 @@ struct Board {
     crops: Vec<Vec<[f32; 4]>>,
     places: Option<Vec<(usize, usize)>>,
     measures: String,
+    /// Each way recorded: its number, name and measures.
+    recorded: Vec<(usize, String, Measures)>,
 }
 
 impl Board {
@@ -617,26 +639,64 @@ impl Board {
         self.measures.push('\n');
     }
 
-    /// Writes way `n` (from 1), `name`, at the picture's size: its file, its place on the sheet, its measures and its
-    /// row of crops.
-    fn show(&mut self, px: &[[f32; 4]], n: usize, name: &str) {
+    /// Way `n` (from 1), `name`, at the picture's size: its fill set aside, its debug pictures with it, and its
+    /// measures. The first way recorded picks the places cropped.
+    fn record(&mut self, px: &[[f32; 4]], n: usize, name: &str) {
         let (uw, uh) = self.size;
-        let dims = (uw as i32, uh as i32);
-        write(px, dims, &self.out.join(format!("caf-{n}.png")));
-        keep_debug_pictures(&self.out, n);
-        self.sheet.push(shrunk(px, dims, self.rows, n));
+        write(px, (uw as i32, uh as i32), &self.all.join(format!("caf-{n}.png")));
+        keep_debug_pictures(&self.all, n);
         let m = measure(px, &self.holes, (uw, uh));
         self.note(&format!("caf probe {n} measure: {name}: {m}"));
         let (holes, corner, more) = (&self.holes, self.corner, &self.more);
-        let at = self.places.get_or_insert_with(|| {
+        self.places.get_or_insert_with(|| {
             let mut at = vec![m.worst, corner];
             at.extend(left_edge(holes, (uw, uh), m.worst.1));
             at.extend(seed_top(holes, (uw, uh)));
-            at.extend(more);
+            at.extend(more.iter().copied());
             at
         });
+        self.recorded.push((n, name.to_string(), m));
+    }
+
+    /// The recorded ways' numbers, best first: each measure (lowest best) gives every way its place, and the places
+    /// are summed.
+    fn ranked(&self) -> Vec<(usize, usize)> {
+        let scores: Vec<[f32; 5]> = self
+            .recorded
+            .iter()
+            .map(|(_, _, m)| {
+                [m.blotch_fill.1 / m.blotch_picture.1.max(1e-6), m.seam, (m.straight_fill - m.straight_picture).max(0.0), m.step, (1.0 - m.texture).abs()]
+            })
+            .collect();
+        let mut sums = vec![0usize; scores.len()];
+        for k in 0..5 {
+            for (sum, a) in sums.iter_mut().zip(&scores) {
+                *sum += scores.iter().filter(|b| b[k] < a[k]).count();
+            }
+        }
+        let mut order: Vec<usize> = (0..scores.len()).collect();
+        order.sort_by_key(|&i| (sums[i], i));
+        order.into_iter().map(|i| (i, sums[i])).collect()
+    }
+
+    /// Way `n` shown: its fill and debug pictures moved to `out`, a place on the sheet and a row of crops.
+    fn display(&mut self, n: usize) {
+        let (uw, uh) = self.size;
+        let from = self.all.join(format!("caf-{n}.png"));
+        let px = read(&from.to_string_lossy()).0;
+        if let Ok(entries) = std::fs::read_dir(&self.all) {
+            let mine = [format!("caf-{n}.png"), format!("caf-{n}-debug-")];
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == mine[0] || name.starts_with(&mine[1]) {
+                    let _ = std::fs::rename(entry.path(), self.out.join(&name));
+                }
+            }
+        }
+        self.sheet.push(shrunk(&px, (uw as i32, uh as i32), self.rows, n));
+        let at = self.places.clone().unwrap_or_default();
         let mut row = Vec::new();
-        let pieces: Vec<Vec<[f32; 4]>> = at.iter().map(|&c| crop(px, (uw, uh), c, CROP)).collect();
+        let pieces: Vec<Vec<[f32; 4]>> = at.iter().map(|&c| crop(&px, (uw, uh), c, CROP)).collect();
         let (cw, ch) = (CROP.0.min(uw), CROP.1.min(uh));
         for y in 0..ch {
             for (k, piece) in pieces.iter().enumerate() {
@@ -730,9 +790,25 @@ fn caf_probe() {
         .split(';')
         .filter_map(|p| p.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<usize>().ok()?.min(uw - 1), y.trim().parse::<usize>().ok()?.min(uh - 1)))))
         .collect();
-    let mut board =
-        Board { out: out.clone(), size: (uw, uh), holes, rows, corner, more, sheet: Vec::new(), crops: Vec::new(), places: None, measures: String::new() };
-    let mut kept: std::collections::HashMap<&str, Vec<[u16; 4]>> = std::collections::HashMap::new();
+    let all = out.join("caf-all-ways");
+    let _ = std::fs::remove_dir_all(&all);
+    std::fs::create_dir_all(&all).unwrap_or_else(|e| panic!("{}: {e}", all.display()));
+    let top: usize = std::env::var("PC_CAF_TOP").ok().and_then(|t| t.trim().parse().ok()).unwrap_or(10).max(1);
+    let mut board = Board {
+        out: out.clone(),
+        all: all.clone(),
+        size: (uw, uh),
+        holes,
+        rows,
+        corner,
+        more,
+        sheet: Vec::new(),
+        crops: Vec::new(),
+        places: None,
+        measures: String::new(),
+        recorded: Vec::new(),
+    };
+    let mut kept: Option<Vec<[u16; 4]>> = None;
     let mut n = 0;
     for (name, over, left_out, cloudy) in ways() {
         n += 1;
@@ -771,18 +847,42 @@ fn caf_probe() {
             continue;
         }
         if name == LAMA {
-            kept.insert(name, pack(&px));
+            kept = Some(pack(&px));
         }
-        board.show(&px, n, name);
+        board.record(&px, n, &name);
     }
-    // The joins of the fills kept above.
-    if let Some(lama) = kept.get(LAMA) {
+    // The joins of the fill kept above.
+    if let Some(lama) = kept.take() {
         let given = read(&image).0;
-        for (name, px) in joins(&unpack(lama), &given, &board.holes, (uw, uh)) {
+        for (name, px) in joins(&unpack(&lama), &given, &board.holes, (uw, uh)) {
             n += 1;
-            board.show(&px, n, &name);
+            board.record(&px, n, &name);
         }
     }
+    // The ranking, and the best ways (and the first) shown, best first.
+    let ranked = board.ranked();
+    board.note(&format!("caf probe ranking ({} ways; the sum of each way's places by blotch, seam, straight, step and texture):", ranked.len()));
+    let mut shown = Vec::new();
+    for (place, &(i, sum)) in ranked.iter().enumerate() {
+        let (way, name, m) = &board.recorded[i];
+        let line = format!(
+            "  {:>2}. way {way} ({sum}): {name}: blotch p90 ratio {:.2}, seam {:.4}, straight {:.2}/1000, step {:.4}, texture {:.2}",
+            place + 1,
+            m.blotch_fill.1 / m.blotch_picture.1.max(1e-6),
+            m.seam,
+            m.straight_fill,
+            m.step,
+            m.texture
+        );
+        if place < top || *way == 1 {
+            shown.push(*way);
+        }
+        board.note(&line);
+    }
+    for way in shown {
+        board.display(way);
+    }
+    let _ = std::fs::remove_dir_all(&all);
     let Board { sheet, mut crops, places, measures, holes, .. } = board;
     let _ = std::fs::write(out.join("caf-measures.txt"), &measures);
     let across = places.as_ref().map_or(2, Vec::len);
@@ -815,5 +915,5 @@ fn caf_probe() {
         x0 += w + gap;
     }
     write(&all, (total, rows), &out.join("caf-sheet.png"));
-    eprintln!("caf probe: {} ways written to {}", sheet.len(), out.display());
+    eprintln!("caf probe: {} ways shown in {}", sheet.len(), out.display());
 }

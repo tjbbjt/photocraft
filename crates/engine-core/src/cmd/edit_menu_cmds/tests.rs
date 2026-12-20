@@ -949,3 +949,17 @@ fn a_stamped_model_fill_is_classic_nearby_around_the_models_layout() {
     assert_eq!(depth.opts.color_adaptation, photocraft_algo::inpaint::Adapt::NONE, "nearby fills adapt no colours");
     assert_ne!(classic.opts.color_adaptation, photocraft_algo::inpaint::Adapt::NONE, "Classic keeps its colour adaptation");
 }
+
+#[test]
+fn a_kept_model_fill_is_only_reused_for_exactly_what_it_was_given() {
+    use super::content_aware::model_key;
+    let (rgb, hole) = (vec![10u8; 12], vec![false, true, false, false]);
+    let key = model_key("lama", 2, 2, &rgb, &hole);
+    assert_eq!(key, model_key("lama", 2, 2, &rgb, &hole));
+    assert_ne!(key, model_key("lama", 2, 2, &rgb, &[false, true, true, false]));
+    assert_ne!(key, model_key("migan", 2, 2, &rgb, &hole));
+    let mut other = rgb.clone();
+    other[5] = 11;
+    assert_ne!(key, model_key("lama", 2, 2, &other, &hole));
+    assert_ne!(key, model_key("lama", 4, 1, &rgb, &hole));
+}

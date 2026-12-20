@@ -771,8 +771,29 @@ pub fn model_guide(plan: &CafPlan, ctl: &photocraft_raster::Interrupt) -> Result
     }
     let rgb: Vec<u8> = blocks.iter().flat_map(|(c, _)| *c).collect();
     let hole: Vec<bool> = blocks.iter().map(|(_, h)| *h).collect();
-    let filled = run_model(&model.method, gw, gh, &rgb, &hole, ctl)?;
+    let filled = run_model_kept(&model.method, gw, gh, &rgb, &hole, ctl)?;
     Ok(Some(ModelGuide { w: gw, h: gh, rgb: filled }))
+}
+
+/// What a model fill is keyed by: the model and exactly what it was given.
+pub(super) fn model_key(method: &str, w: usize, h: usize, rgb: &[u8], hole: &[bool]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut k = std::collections::hash_map::DefaultHasher::new();
+    (method, w, h, rgb, hole).hash(&mut k);
+    k.finish()
+}
+
+/// [`run_model`], keeping the last fill: filling the same selection again with other settings (or the probe's many
+/// ways) runs the model once.
+fn run_model_kept(method: &str, w: usize, h: usize, rgb: &[u8], hole: &[bool], ctl: &photocraft_raster::Interrupt) -> Result<Vec<u8>> {
+    static LAST: std::sync::Mutex<Option<(u64, Vec<u8>)>> = std::sync::Mutex::new(None);
+    let key = model_key(method, w, h, rgb, hole);
+    if let Some((_, filled)) = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().filter(|(k, _)| *k == key) {
+        return Ok(filled.clone());
+    }
+    let filled = run_model(method, w, h, rgb, hole, ctl)?;
+    *LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key, filled.clone()));
+    Ok(filled)
 }
 
 /// A model's name for messages.
