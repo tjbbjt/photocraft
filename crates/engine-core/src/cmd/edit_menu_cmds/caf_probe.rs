@@ -40,21 +40,19 @@ const LAMA: &str = "LaMa alone";
 /// The ways the picture is filled: a name, the parameters over the base ones, the sky stages left out, and the share
 /// of cloud around above which the pieced fill goes on deep in a hole (none: the fill's own).
 fn ways() -> Vec<(&'static str, Value, Vec<SkyStage>, Option<f32>)> {
-    use SkyStage::WholeClouds;
-    // Round 161, judged by eye: getting worse; the stamps' quality comes first, and LaMa should say where they go.
-    // Stamped, LaMa only started the hole off (its layout faded); matched against LaMa at every level, the pieces
-    // went soft to match it (patchy). So LaMa now places the stamps at the coarse levels, at its own resolution and
-    // below (`guideFinest`: the finest levels left free), and the stamps match freely above it, from nearby at the
-    // same depth; and LaMa at twice the size (`modelSide` 4096), alone and placing the stamps a level finer.
-    let placed =
-        |finest: u64, side: u64| json!({"method": "lama", "stamp": true, "matchDepth": true, "evenGuide": true, "guideFinest": finest, "modelSide": side});
+    use SkyStage::{CutClouds, EdgeTone, Paint, ToneModel, WholeClouds};
+    // Round 164: LaMa placing the stamps down to eighth size (`guideFinest` 3) came out least blotchy (0.48), with
+    // the best seam and no streaks (quarter size and LaMa at 4096 streaked; LaMa at 4096 alone was no better and
+    // twice as slow). The left strip stayed open sky: the painted sky overrides where LaMa put clouds. So from it:
+    // without the painting, without any sky stage, LaMa a level coarser, and the guide not evened.
+    let placed = |finest: u64, even: bool| json!({"method": "lama", "stamp": true, "matchDepth": true, "evenGuide": even, "guideFinest": finest});
     vec![
         ("every stage, painted sky", json!({}), vec![], None),
-        ("stamped, LaMa starting the hole off, no whole clouds", json!({"method": "lama", "stamp": true, "matchDepth": true}), vec![WholeClouds], None),
-        ("stamps placed by LaMa down to quarter size, no whole clouds", placed(2, 2048), vec![WholeClouds], None),
-        ("stamps placed by LaMa down to eighth size, no whole clouds", placed(3, 2048), vec![WholeClouds], None),
-        ("stamps placed by LaMa at 4096 down to half size, no whole clouds", placed(1, 4096), vec![WholeClouds], None),
-        ("LaMa alone at 4096", json!({"method": "lama", "detail": false, "modelSide": 4096}), vec![], None),
+        ("stamps placed by LaMa down to eighth size, no whole clouds", placed(3, true), vec![WholeClouds], None),
+        ("placed down to eighth size, no whole clouds, not painted", placed(3, true), vec![WholeClouds, Paint], None),
+        ("placed down to eighth size, no sky stages", placed(3, true), vec![ToneModel, CutClouds, WholeClouds, EdgeTone, Paint], None),
+        ("placed down to sixteenth size, no whole clouds", placed(4, true), vec![WholeClouds], None),
+        ("placed down to eighth size, guide not evened, no whole clouds", placed(3, false), vec![WholeClouds], None),
         (LAMA, json!({"method": "lama", "detail": false}), vec![], None),
     ]
 }
