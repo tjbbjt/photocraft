@@ -1443,6 +1443,23 @@ fn clouds_go_into_a_wide_filled_sky_and_nowhere_else() {
     super::clouds::stamp(&mut other, &px, (w, h, 3), |_| 200, 8, 8);
     assert!(other != img);
 }
+/// A cap goes on from the cloud it caps, but fades out toward picture that is anything else: drawn only in the
+/// hole, it ended in a straight line along the picture's edge wherever it reached past its cloud.
+#[test]
+fn a_cloud_cap_fades_out_toward_picture_that_is_not_its_cloud() {
+    let (lw, lh) = (20, 16);
+    // The picture is the top four rows and the hole the rest; cloud 3 is cells 2..6 of the picture's last row.
+    let known: Vec<bool> = (0..lw * lh).map(|c| c / lw < 4).collect();
+    let ids: Vec<u32> = (0..lw * lh).map(|c| if c / lw == 3 && (2..6).contains(&(c % lw)) { 3 } else { super::sky::NONE }).collect();
+    let m = super::clouds::cap_matte(&known, &ids, 3, lw, lh);
+    let at = |x: usize, y: usize| m[y * lw + x];
+    assert_eq!(at(4, 4), 1.0, "goes on from its cloud");
+    assert_eq!(at(4, 6), 1.0, "and on below it");
+    assert!(at(15, 4) < 0.1, "beside the picture's sky: {}", at(15, 4));
+    assert!(at(15, 4) < at(15, 7) && at(15, 7) < 1.0, "fading in away from it: {} {}", at(15, 4), at(15, 7));
+    assert_eq!(at(15, 15), 1.0, "far from the picture");
+}
+
 #[test]
 fn a_narrow_hole_gets_no_stamp() {
     let (w, h) = (420, 220);
