@@ -48,39 +48,31 @@ const LAMA: &str = "LaMa alone";
 /// The ways the picture is filled: a name, the parameters over the base ones, the sky stages left out, and the share
 /// of cloud around above which the pieced fill goes on deep in a hole (none: the fill's own).
 ///
-/// Round 166, judged by eye: how far down LaMa places the stamps hardly mattered; the sky stages did. With them all
-/// but the whole clouds (ways 2, 3, 9, 15) the fill near the ridge looked best but lacked detail close up; with none
-/// (way 12) the left strip got clouds and the top blended without blocks, but a cloud was smeared where the sky should
-/// stay blue. So LaMa placing the stamps down to eighth size with every mix of the sky stages run and left out, to
-/// tell which stage keeps the blue and which flattens the detail, and way 12 again. Then, close up: way 12 built
-/// cloud shapes on both sides but its stamps join with hard edges; way 20 (LaMa down to thirty-second size, every
-/// stage but the whole clouds) was best along the top but flattened the cut-off cloud there into grey. So every mix
-/// at both eighth and thirty-second size.
+/// Round 168, every mix of the sky stages: the edge tone stage drew the left strip in horizontal streaks, and only
+/// the whole clouds stage put clouds there; LaMa down to eighth size left the ridge cleaner than down to
+/// thirty-second. The best together: way 10 (eighth size, every stage but the edge tone). What was left was where a
+/// cloud the picture's edge cuts was capped with a whole cloud: drawn only in the hole, a cap ended in a straight
+/// line along the picture's edge (the wedge in the top-left corner). Caps now fade out toward picture that is not
+/// their cloud; these ways are round 168's best with caps and without, to see what they still add.
 fn ways() -> Vec<(String, Value, Vec<SkyStage>, Option<f32>)> {
-    use SkyStage::{CutClouds, EdgeTone, Paint, ToneModel, WholeClouds};
-    let stages = [(ToneModel, "tone model"), (CutClouds, "cut clouds"), (WholeClouds, "whole clouds"), (EdgeTone, "edge tone"), (Paint, "paint")];
-    let placed = |finest: u64, even: bool| json!({"method": "lama", "stamp": true, "matchDepth": true, "evenGuide": even, "guideFinest": finest});
+    use SkyStage::{CloudCaps, EdgeTone, ToneModel, WholeClouds};
+    let placed = |finest: u64| json!({"method": "lama", "stamp": true, "matchDepth": true, "evenGuide": false, "guideFinest": finest});
     let mut ways = vec![("every stage, painted sky".to_string(), json!({}), vec![], None)];
-    for (finest, size) in [(3u64, "eighth"), (5, "thirty-second")] {
-        for mix in 0..1usize << stages.len() {
-            let (mut left_out, mut run) = (Vec::new(), Vec::new());
-            for (k, (stage, name)) in stages.iter().enumerate() {
-                if mix & (1 << k) != 0 {
-                    left_out.push(*stage);
-                } else {
-                    run.push(*name);
-                }
-            }
-            let run = if run.is_empty() { "none".to_string() } else { run.join(", ") };
-            ways.push((format!("placed down to {size} size, guide not evened, sky stages run: {run}"), placed(finest, false), left_out, None));
-        }
+    // Round 168's way, what it left out, and its name.
+    let best: [(u64, Vec<SkyStage>, &str); 4] = [
+        (3, vec![EdgeTone], "eighth size, every stage but the edge tone (way 10)"),
+        (3, vec![EdgeTone, ToneModel], "eighth size, cut clouds, whole clouds and paint (way 11)"),
+        (5, vec![EdgeTone], "thirty-second size, every stage but the edge tone (way 42)"),
+        (5, vec![EdgeTone, ToneModel], "thirty-second size, cut clouds, whole clouds and paint (way 43)"),
+    ];
+    for (finest, left_out, name) in best {
+        ways.push((format!("placed down to {name}"), placed(finest), left_out.clone(), None));
+        let mut no_caps = left_out;
+        no_caps.push(CloudCaps);
+        ways.push((format!("placed down to {name}, no caps"), placed(finest), no_caps, None));
     }
-    ways.push((
-        "placed down to eighth size, guide evened, sky stages run: none (round 166's way 12)".to_string(),
-        placed(3, true),
-        stages.iter().map(|(st, _)| *st).collect(),
-        None,
-    ));
+    ways.push(("every stage, painted sky, no caps".to_string(), json!({}), vec![CloudCaps], None));
+    ways.push(("placed down to eighth size, no whole clouds (round 168's way 14)".to_string(), placed(3), vec![EdgeTone, WholeClouds], None));
     ways
 }
 
