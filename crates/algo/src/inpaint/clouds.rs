@@ -499,6 +499,9 @@ pub(super) fn cap_matte(known: &[bool], ids: &[u32], id: u32, lw: usize, lh: usi
                     steps[n] = next;
                     from_cloud[n] = from_cloud[c];
                     queue.push_back(n);
+                } else if steps[n] == next && from_cloud[c] {
+                    // As near the cloud as other picture: the cap goes on there (it is still queued, so this carries on).
+                    from_cloud[n] = true;
                 }
             }
         }
