@@ -54,6 +54,8 @@ const MIN_CAP_CELLS: usize = 3;
 /// A cut cloud is capped only with a whole cloud within this much of its brightness: a faint wisp the edge cuts (a
 /// haze blob) capped with the nearest bright cloud got a bright cloud that ended at the picture's edge.
 const CAP_LUM_GAP: f32 = 0.15;
+/// Cells over which a cap fades out toward picture that is not the cloud it caps ([`cap_matte`]).
+const CAP_FADE: usize = AWAY;
 /// A cloud is cut by the edge only where the edge runs through its body: the cut is at least this
 /// share of the cloud's width [`INWARD`] cells in from it. A rounded top that just touches the
 /// edge (a cut of a few cells where the cloud is wide below) is whole, and gets no cloud past it.
@@ -341,7 +343,8 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
         .filter(|&k| cut[k] && sizes[k] >= MIN_CELLS && grey(k) && mixed(k))
         .map(|k| CutCloud { id: k as u32, cells: bounds[k], lum: lum(k) })
         .collect();
-    let capped = caps(img, px, &cells, (&split, &ids), &cut_clouds, &mut clouds, &mut rng);
+    let capped =
+        if super::debug::left_out(super::SkyStage::CloudCaps) { Vec::new() } else { caps(img, px, &cells, (&split, &ids), &cut_clouds, &mut clouds, &mut rng) };
     // Where stamps may go: filled sky clear of the horizon and well away from the picture's clear
     // sky (a stamp there met it in a flat cut, a cloud where the picture has blue sky). Beside the
     // picture's cloud a stamp may come up to the picture: a strip beside cut clouds is seeded with
@@ -402,7 +405,7 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
         // light (from farther round when the fill under it is all mush, as beside cut clouds).
         let (Some(from_sky), Some(to_sky)) = (cells.mean_sky((sx0, sy0, sx1, sy1), false), cells.sky_around((dx0, dy0, dx0 + cw, dy0 + chh))) else { continue };
         let one = Stamp { id: cloud.id, src: (sx0, sy0, sx1, sy1), dst: (dx0, dy0, cw, chh), mirror, light, skies: (from_sky, to_sky) };
-        draw(img, px, (w, h, ch), f, (&split, &ids), &fade, &one);
+        draw(img, px, (w, h, ch), f, (&split, &ids), (&fade, None), &one);
         take(&mut free, (dx0, dy0, cw, chh), lw, lh);
         clouds[k].uses += 1;
         last = cloud.id;
@@ -431,6 +434,7 @@ fn caps(img: &mut [f32], px: &[Px], cells: &Cells, (split, ids): (&Split, &[u32]
     let (lw, lh) = (cells.lw, cells.lh);
     let mut placed = Vec::new();
     for &CutCloud { id, cells: b, lum } in cut {
+        let join = cap_matte(cells.known, ids, id, lw, lh);
         for (way, seg) in cells.cut_sides(ids, id, b) {
             let along = if way.0 != 0 { seg.3 - seg.1 } else { seg.2 - seg.0 };
             if along < MIN_CAP_CELLS {
@@ -461,12 +465,45 @@ fn caps(img: &mut [f32], px: &[Px], cells: &Cells, (split, ids): (&Split, &[u32]
             let dy0 = (cy - chh as f32 / 2.0).round().clamp(0.0, (lh - chh) as f32) as usize;
             let (Some(from_sky), Some(to_sky)) = (cells.mean_sky(src, false), cells.sky_around((dx0, dy0, dx0 + cw, dy0 + chh))) else { continue };
             let one = Stamp { id: cloud.id, src, dst: (dx0, dy0, cw, chh), mirror: rng.next() & 1 == 1, light: 1.0, skies: (from_sky, to_sky) };
-            draw(img, px, cells.dims, cells.f, (split, ids), cells.fade, &one);
+            draw(img, px, cells.dims, cells.f, (split, ids), (cells.fade, Some(&join)), &one);
             library[k].uses += 1;
             placed.push((dx0, dy0, cw, chh));
         }
     }
     placed
+}
+
+/// Per cell of the reduced picture (`lw` × `lh`, picture where `known`), how much a cap of cloud `id` may cover:
+/// 1 where the nearest picture is that cloud (the cap goes on from it), and toward picture that is anything else
+/// rising from 0 beside it to 1 [`CAP_FADE`] cells off. Only hole pixels are drawn, so a cap reaching past its cut
+/// along the edge ended there in a straight line, the edge's own, wherever the picture beside it was sky.
+pub(super) fn cap_matte(known: &[bool], ids: &[u32], id: u32, lw: usize, lh: usize) -> Vec<f32> {
+    let mut steps = vec![usize::MAX; lw * lh];
+    let mut from_cloud = vec![false; lw * lh];
+    let mut queue = std::collections::VecDeque::new();
+    for (c, _) in known.iter().enumerate().filter(|(_, k)| **k) {
+        steps[c] = 0;
+        from_cloud[c] = ids.get(c) == Some(&id);
+        queue.push_back(c);
+    }
+    while let Some(c) = queue.pop_front() {
+        let next = steps[c] + 1;
+        if next >= CAP_FADE {
+            continue;
+        }
+        let (cx, cy) = (c % lw, c / lw);
+        for ny in cy.saturating_sub(1)..=(cy + 1).min(lh - 1) {
+            for nx in cx.saturating_sub(1)..=(cx + 1).min(lw - 1) {
+                let n = ny * lw + nx;
+                if steps[n] > next {
+                    steps[n] = next;
+                    from_cloud[n] = from_cloud[c];
+                    queue.push_back(n);
+                }
+            }
+        }
+    }
+    steps.iter().zip(&from_cloud).map(|(&d, &cloud)| if cloud || d >= CAP_FADE { 1.0 } else { smooth(d as f32 / CAP_FADE as f32) }).collect()
 }
 
 /// A cloud's height scaled on top of its size when it moves to `ratio` times its height above the
@@ -498,8 +535,16 @@ pub(super) fn tinted(mean: [f32; 3], sky: [f32; 3]) -> f32 {
 /// Draws `stamp` at full size, `f` px a cell of the reduced picture whose cloud labels are `ids`.
 /// Its matte is its cloudiness (by `split`), faded out over a cell past the cloud's own cells (so
 /// a neighbouring cloud in the margin stays behind), over the stamp's border, and by `fade` (per
-/// cell, smoothed between cell centres) toward the picture's clear sky.
-fn draw(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize), f: usize, (split, ids): (&Split, &[u32]), fade: &[f32], stamp: &Stamp) {
+/// cell, smoothed between cell centres) toward the picture's clear sky, and by `join` (the same way) if given.
+fn draw(
+    img: &mut [f32],
+    px: &[Px],
+    (w, h, ch): (usize, usize, usize),
+    f: usize,
+    (split, ids): (&Split, &[u32]),
+    (fade, join): (&[f32], Option<&[f32]>),
+    stamp: &Stamp,
+) {
     let Stamp { id, src, dst, mirror, light, skies } = *stamp;
     let (lw, lh) = (w.div_ceil(f), h.div_ceil(f));
     let (sx0, sy0, sx1, sy1) = (src.0 * f, src.1 * f, (src.2 * f).min(w), (src.3 * f).min(h));
@@ -533,7 +578,7 @@ fn draw(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize), f: usize,
             }
             let u = (ox as f32 + 0.5) / dw as f32;
             let sx = sx0 as f32 + if mirror { 1.0 - u } else { u } * sw;
-            let edge = (u.min(1.0 - u).min(v.min(1.0 - v)) * 8.0).min(1.0) * between(fade, lw, lh, f, x, y);
+            let edge = (u.min(1.0 - u).min(v.min(1.0 - v)) * 8.0).min(1.0) * between(fade, lw, lh, f, x, y) * join.map_or(1.0, |j| between(j, lw, lh, f, x, y));
             if edge <= 0.0 {
                 continue;
             }

@@ -25,6 +25,9 @@ pub enum SkyStage {
     EdgeTone = 8,
     /// Open sky painted from the picture's clear sky and grain, not pieced ([`super::sky_paint`]).
     Paint = 16,
+    /// Clouds the picture's edge cuts capped with a whole cloud past the edge, part of [`SkyStage::WholeClouds`]
+    /// ([`super::clouds`]).
+    CloudCaps = 32,
 }
 
 /// The stages left out, as [`SkyStage`] bits.
