@@ -1392,6 +1392,36 @@ fn a_cut_cloud_goes_on_as_a_body_not_a_point() {
     assert!(k.allows((60, 8), sky_src, w), "beside the rounded top, sky may go");
 }
 
+/// A cloud's copies take only the picture: a hole touching a cloud only at a corner, filled with something bright,
+/// never turns up in them (it did, as a flat wedge cut along the hole's edge).
+#[test]
+fn a_hole_at_a_clouds_corner_never_shows_in_its_copies() {
+    let (w, h) = (420, 220);
+    let (mut img, mut px) = cloudy_scene(w, h);
+    // Where each blob is cloud, about as the stamping tells it (half way from sky to cloud).
+    let cloudy = |img: &[f32], i: usize| img[i * 3] > 0.55;
+    let before = img.clone();
+    // Holes off the clouds' corners: beside a cloud pixel diagonally, beside none straight.
+    let mut marked = 0;
+    for y in 111..h - 1 {
+        for x in 1..w - 1 {
+            let i = y * w + x;
+            let straight = [i - 1, i + 1, i - w, i + w].iter().any(|&n| cloudy(&before, n));
+            let corner = [i - w - 1, i - w + 1, i + w - 1, i + w + 1].iter().any(|&n| cloudy(&before, n));
+            if !cloudy(&before, i) && !straight && corner {
+                px[i] = Px::Hole;
+                img[i * 3..i * 3 + 3].copy_from_slice(&[0.95, 0.75, 0.75]);
+                marked += 1;
+            }
+        }
+    }
+    assert!(marked > 0, "the scene has cloud corners");
+    super::clouds::stamp(&mut img, &px, (w, h, 3), |_| 200, 8, 7);
+    // The sky is bluer than red and the clouds grey: only the marks are redder.
+    let copied = (0..w * h).filter(|&i| i / w < 110 && img[i * 3] > img[i * 3 + 2] + 0.05).count();
+    assert_eq!(copied, 0, "pixels of the holes' fill copied into the sky");
+}
+
 /// A sky with a few clouds low down (known) and a wide hole across its top.
 fn cloudy_scene(w: usize, h: usize) -> (Vec<f32>, Vec<Px>) {
     let mut img = vec![0.0f32; w * h * 3];

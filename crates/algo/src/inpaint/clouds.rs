@@ -269,10 +269,9 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
         let b = &mut bounds[id as usize];
         *b = (b.0.min(cx), b.1.min(cy), b.2.max(cx + 1), b.3.max(cy + 1));
         let border = cx == 0 || cy == 0 || cx + 1 == lw || cy + 1 == lh;
-        let by_hole = [(cx > 0).then(|| c - 1), (cx + 1 < lw).then(|| c + 1), (cy > 0).then(|| c - lw), (cy + 1 < lh).then(|| c + lw)]
-            .into_iter()
-            .flatten()
-            .any(|n| !known[n]);
+        // Every way, corners too: a stamp takes its cloud's pixels a cell out every way, so a cloud the hole touched
+        // only at a corner was copied with a piece of the hole's fill, cut along the hole's edge.
+        let by_hole = (cy.saturating_sub(1)..=(cy + 1).min(lh - 1)).any(|ny| (cx.saturating_sub(1)..=(cx + 1).min(lw - 1)).any(|nx| !known[ny * lw + nx]));
         if border || by_hole {
             cut[id as usize] = true;
         }
@@ -608,6 +607,11 @@ fn draw(
             let sx = sx0 as f32 + if mirror { 1.0 - u } else { u } * sw;
             let edge = (u.min(1.0 - u).min(v.min(1.0 - v)) * 8.0).min(1.0) * between(fade, lw, lh, f, x, y) * join.map_or(1.0, |j| between(j, lw, lh, f, x, y));
             if edge <= 0.0 {
+                continue;
+            }
+            // Only the picture is copied, never what the fill put in a hole beside the cloud.
+            let si = (sy as usize).min(h - 1) * w + (sx as usize).min(w - 1);
+            if !matches!(px[si], Px::Source | Px::Known) {
                 continue;
             }
             sample(img, (w, h, ch), (sx, sy), &mut pixel);
