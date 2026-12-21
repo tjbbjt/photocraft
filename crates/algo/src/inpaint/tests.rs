@@ -1451,7 +1451,7 @@ fn a_cloud_cap_fades_out_toward_picture_that_is_not_its_cloud() {
     // The picture is the top four rows and the hole the rest; cloud 3 is cells 2..6 of the picture's last row.
     let known: Vec<bool> = (0..lw * lh).map(|c| c / lw < 4).collect();
     let ids: Vec<u32> = (0..lw * lh).map(|c| if c / lw == 3 && (2..6).contains(&(c % lw)) { 3 } else { super::sky::NONE }).collect();
-    let m = super::clouds::cap_matte(&known, &ids, 3, lw, lh);
+    let m = super::clouds::cap_matte(&known, |c| ids[c] == 3, lw, lh);
     let at = |x: usize, y: usize| m[y * lw + x];
     assert_eq!(at(4, 4), 1.0, "goes on from its cloud");
     assert_eq!(at(4, 6), 1.0, "and on below it");
