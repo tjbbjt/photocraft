@@ -52,25 +52,21 @@ const LAMA: &str = "LaMa alone";
 /// of cloud stamped (none: as the fill has it) and whether stamps may reach the picture's cloud.
 type Way = (String, Value, Vec<SkyStage>, Option<f32>, bool);
 
-/// Round 171, judged by eye: way 2 (with caps) was best in the left strip, its clouds the size of the picture's;
-/// the whole clouds elsewhere were small and looked pasted, two and three times as many changed little. The debug
-/// pictures showed why: a whole cloud's box had to be all free hole, and the strip is narrow, so only small clouds
-/// fitted. Stamps may now reach over the picture where it is cloud (drawn only in the hole, fading out toward
-/// anything else). Clouds are also labelled eight ways now: the corner's cap cut its cloud in a straight diagonal
-/// where a part touching only at a corner had counted as another cloud. Each way's fill is `(name, parameters,
-/// stages left out, cloud amount, whether stamps reach the picture)`.
+/// Round 172, judged by eye: only way 3 (no caps) came out clean in the left strip and the corner; reaching the
+/// picture's cloud gave no bigger clouds there (beside the strip the picture is sky) and streaked the corner, and the
+/// corner's wedge stayed with caps even with clouds labelled eight ways. It was a cloud the hole touched only at a
+/// corner: not taken for cut, it was copied with the hole's fill a cell out, a flat wedge along the hole's edge.
+/// With that fixed, caps (round 171's way 2 had the best clouds on the left and the best end to the cloud the top
+/// cuts) are tried again beside way 3.
 fn ways() -> Vec<Way> {
     use SkyStage::{CloudCaps, EdgeTone};
     let placed = json!({"method": "lama", "stamp": true, "matchDepth": true, "evenGuide": false, "guideFinest": 3});
-    let way = |name: &str, left_out: Vec<SkyStage>, amount: Option<f32>, reach: bool| (name.to_string(), placed.clone(), left_out, amount, reach);
+    let way = |name: &str, left_out: Vec<SkyStage>| (name.to_string(), placed.clone(), left_out, None, false);
     vec![
         ("every stage, painted sky".to_string(), json!({}), vec![], None, false),
-        way("eighth size, no edge tone, with caps (round 171's 2)", vec![EdgeTone], None, false),
-        way("eighth size, no edge tone, no caps (round 171's 3)", vec![EdgeTone, CloudCaps], None, false),
-        way("eighth size, no edge tone, with caps, stamps reach the picture", vec![EdgeTone], None, true),
-        way("eighth size, no edge tone, no caps, stamps reach the picture", vec![EdgeTone, CloudCaps], None, true),
-        way("eighth size, no edge tone, with caps, stamps reach the picture, twice the clouds", vec![EdgeTone], Some(2.0), true),
-        way("eighth size, no edge tone, no caps, stamps reach the picture, twice the clouds", vec![EdgeTone, CloudCaps], Some(2.0), true),
+        ("every stage, painted sky, no caps".to_string(), json!({}), vec![CloudCaps], None, false),
+        way("eighth size, no edge tone, with caps (round 172's 2)", vec![EdgeTone]),
+        way("eighth size, no edge tone, no caps (round 172's 3)", vec![EdgeTone, CloudCaps]),
     ]
 }
 
