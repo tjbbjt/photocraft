@@ -9,7 +9,7 @@
 
 use super::Px;
 use std::io::Write as _;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 /// A stage of a sky fill that a probe can leave out ([`leave_out_sky_stages`]), to see which one a flaw comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +62,20 @@ pub fn set_sky_cloud_amount(amount: Option<f32>) {
 pub(super) fn cloud_amount() -> f32 {
     let bits = CLOUD_AMOUNT.load(Ordering::Relaxed);
     if bits == u32::MAX { 1.0 } else { f32::from_bits(bits) }
+}
+
+/// Whether whole clouds may reach over the picture where it is cloud (the probe's; off in the app).
+static REACH: AtomicBool = AtomicBool::new(false);
+
+/// From now on, whole clouds stamped beside the picture's clouds may reach over them, drawn only in the hole (false:
+/// only where the box is all free hole, as always). For a probe trying the fill on a picture; the app never calls it.
+pub fn set_sky_stamps_reach_picture(on: bool) {
+    REACH.store(on, Ordering::Relaxed);
+}
+
+/// Whether [`set_sky_stamps_reach_picture`] is on.
+pub(super) fn stamps_reach_picture() -> bool {
+    REACH.load(Ordering::Relaxed)
 }
 
 /// The probe's share set by [`set_sky_cloudy_around`], if any.

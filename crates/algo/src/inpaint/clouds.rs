@@ -54,6 +54,8 @@ const MIN_CAP_CELLS: usize = 3;
 /// A cut cloud is capped only with a whole cloud within this much of its brightness: a faint wisp the edge cuts (a
 /// haze blob) capped with the nearest bright cloud got a bright cloud that ended at the picture's edge.
 const CAP_LUM_GAP: f32 = 0.15;
+/// At least this share of a box a stamp reaching over the picture's cloud goes in is free hole it may draw in.
+const REACH_FREE_SHARE: f32 = 0.5;
 /// Cells over which a cap fades out toward picture that is not the cloud it caps ([`cap_matte`]).
 const CAP_FADE: usize = AWAY;
 /// A cloud is cut by the edge only where the edge runs through its body: the cut is at least this
@@ -254,7 +256,9 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
     let cloudiness: Vec<f32> = (0..lw * lh).map(|c| split.cloudiness(&small, 3, c)).collect();
     // The known clouds whole: inside the picture, not cut by the hole or the border.
     let cloud_mask: Vec<bool> = (0..lw * lh).map(|c| known[c] && height(c) > clear && cloudiness[c] > 0.5).collect();
-    let (ids, sizes) = label(&cloud_mask, lw, lh, false);
+    // Eight ways: parts of a cloud that touch only at a corner are one cloud, not two that a stamp of either cut
+    // apart along a straight diagonal.
+    let (ids, sizes) = label(&cloud_mask, lw, lh, true);
     let mut bounds = vec![(usize::MAX, usize::MAX, 0usize, 0usize); sizes.len()];
     let mut cut = vec![false; sizes.len()];
     for (c, &id) in ids.iter().enumerate() {
@@ -357,6 +361,12 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
         stamped.push([dx0 * f, dy0 * f, ((dx0 + cw) * f).min(w), ((dy0 + chh) * f).min(h)]);
     }
     let room: Vec<usize> = (0..lw * lh).filter(|&c| free[c]).collect();
+    // With the probe's say, a stamp may reach over the picture where the picture is cloud too: only its hole part
+    // is drawn, going on from the picture's cloud and fading out toward anything else, so a strip beside the
+    // picture's clouds takes clouds the size of theirs and not only ones that fit in the strip.
+    let reach = super::debug::stamps_reach_picture();
+    let joinable: Vec<bool> = (0..lw * lh).map(|c| !hole[c] && height(c) > clear && cloudiness[c] > 0.5).collect();
+    let reach_join = reach.then(|| cap_matte(&known, |c| joinable[c], lw, lh));
     if room.is_empty() {
         return stamped;
     }
@@ -398,14 +408,28 @@ pub(super) fn stamp(img: &mut [f32], px: &[Px], (w, h, ch): (usize, usize, usize
             continue;
         }
         let (dx0, dy0) = (ax - cw / 2, ay - chh / 2);
-        if !(dy0..dy0 + chh).all(|y| (dx0..dx0 + cw).all(|x| free[y * lw + x])) {
+        let fits = if reach {
+            let (mut open, mut blocked) = (0usize, false);
+            for c in (dy0..dy0 + chh).flat_map(|y| (dx0..dx0 + cw).map(move |x| y * lw + x)) {
+                if free[c] {
+                    open += 1;
+                } else if !joinable[c] {
+                    blocked = true;
+                    break;
+                }
+            }
+            !blocked && open as f32 >= REACH_FREE_SHARE * (cw * chh) as f32
+        } else {
+            (dy0..dy0 + chh).all(|y| (dx0..dx0 + cw).all(|x| free[y * lw + x]))
+        };
+        if !fits {
             continue;
         }
         // The skies around the cloud where it is and where it goes: the stamp takes the new one's
         // light (from farther round when the fill under it is all mush, as beside cut clouds).
         let (Some(from_sky), Some(to_sky)) = (cells.mean_sky((sx0, sy0, sx1, sy1), false), cells.sky_around((dx0, dy0, dx0 + cw, dy0 + chh))) else { continue };
         let one = Stamp { id: cloud.id, src: (sx0, sy0, sx1, sy1), dst: (dx0, dy0, cw, chh), mirror, light, skies: (from_sky, to_sky) };
-        draw(img, px, (w, h, ch), f, (&split, &ids), (&fade, None), &one);
+        draw(img, px, (w, h, ch), f, (&split, &ids), (&fade, reach_join.as_deref()), &one);
         take(&mut free, (dx0, dy0, cw, chh), lw, lh);
         clouds[k].uses += 1;
         last = cloud.id;
@@ -434,7 +458,7 @@ fn caps(img: &mut [f32], px: &[Px], cells: &Cells, (split, ids): (&Split, &[u32]
     let (lw, lh) = (cells.lw, cells.lh);
     let mut placed = Vec::new();
     for &CutCloud { id, cells: b, lum } in cut {
-        let join = cap_matte(cells.known, ids, id, lw, lh);
+        let join = cap_matte(cells.known, |c| ids.get(c) == Some(&id), lw, lh);
         for (way, seg) in cells.cut_sides(ids, id, b) {
             let along = if way.0 != 0 { seg.3 - seg.1 } else { seg.2 - seg.0 };
             if along < MIN_CAP_CELLS {
@@ -473,17 +497,18 @@ fn caps(img: &mut [f32], px: &[Px], cells: &Cells, (split, ids): (&Split, &[u32]
     placed
 }
 
-/// Per cell of the reduced picture (`lw` × `lh`, picture where `known`), how much a cap of cloud `id` may cover:
-/// 1 where the nearest picture is that cloud (the cap goes on from it), and toward picture that is anything else
-/// rising from 0 beside it to 1 [`CAP_FADE`] cells off. Only hole pixels are drawn, so a cap reaching past its cut
-/// along the edge ended there in a straight line, the edge's own, wherever the picture beside it was sky.
-pub(super) fn cap_matte(known: &[bool], ids: &[u32], id: u32, lw: usize, lh: usize) -> Vec<f32> {
+/// Per cell of the reduced picture (`lw` × `lh`, picture where `known`), how much a cloud laid against the picture
+/// may cover: 1 where the nearest picture `joins` it (a cap's own cloud, or any cloud for a stamp reaching the
+/// picture), and toward picture that is anything else rising from 0 beside it to 1 [`CAP_FADE`] cells off. Only
+/// hole pixels are drawn, so a cloud reaching past where it joins ended there in a straight line, the edge's own,
+/// wherever the picture beside it was sky.
+pub(super) fn cap_matte(known: &[bool], joins: impl Fn(usize) -> bool, lw: usize, lh: usize) -> Vec<f32> {
     let mut steps = vec![usize::MAX; lw * lh];
     let mut from_cloud = vec![false; lw * lh];
     let mut queue = std::collections::VecDeque::new();
     for (c, _) in known.iter().enumerate().filter(|(_, k)| **k) {
         steps[c] = 0;
-        from_cloud[c] = ids.get(c) == Some(&id);
+        from_cloud[c] = joins(c);
         queue.push_back(c);
     }
     while let Some(c) = queue.pop_front() {
