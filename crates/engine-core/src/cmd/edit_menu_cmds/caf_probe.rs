@@ -40,7 +40,7 @@
 //! left out, saying so, when the model's file isn't in the models folder.
 
 use super::*;
-use photocraft_algo::inpaint::{SkyStage, leave_out_sky_stages, set_sky_cloud_amount};
+use photocraft_algo::inpaint::{SkyStage, leave_out_sky_stages, set_sky_cloud_amount, set_sky_stamps_reach_picture};
 
 /// LaMa alone, kept for its fill evened to the edge ([`joins`]).
 const LAMA: &str = "LaMa alone";
@@ -48,24 +48,25 @@ const LAMA: &str = "LaMa alone";
 /// The ways the picture is filled: a name, the parameters over the base ones, the sky stages left out, and the share
 /// of cloud around above which the pieced fill goes on deep in a hole (none: the fill's own).
 ///
-/// Round 170, judged by eye: without caps was better (ways 3 and 5, and 11 with no whole clouds), and a cap still
-/// cut the top-left corner's cloud in a straight line; but the cloud the top edge cuts got a better end with caps
-/// (way 6). Still: the fill by the ridge lost detail and showed a line where it starts, the cut cloud at the top
-/// ended in a band of blocks instead of blue sky, and the left strip got too few clouds. So round 170's picks again,
-/// way 10 with caps (whose debug pictures show where each stamp went), and way 10 without caps with two and three
-/// times as much cloud stamped. Each way's fill is `(name, parameters, stages left out, cloud amount)`.
-fn ways() -> Vec<(String, Value, Vec<SkyStage>, Option<f32>)> {
-    use SkyStage::{CloudCaps, EdgeTone, ToneModel, WholeClouds};
+/// Round 171, judged by eye: way 2 (with caps) was best in the left strip, its clouds the size of the picture's;
+/// the whole clouds elsewhere were small and looked pasted, two and three times as many changed little. The debug
+/// pictures showed why: a whole cloud's box had to be all free hole, and the strip is narrow, so only small clouds
+/// fitted. Stamps may now reach over the picture where it is cloud (drawn only in the hole, fading out toward
+/// anything else). Clouds are also labelled eight ways now: the corner's cap cut its cloud in a straight diagonal
+/// where a part touching only at a corner had counted as another cloud. Each way's fill is `(name, parameters,
+/// stages left out, cloud amount, whether stamps reach the picture)`.
+fn ways() -> Vec<(String, Value, Vec<SkyStage>, Option<f32>, bool)> {
+    use SkyStage::{CloudCaps, EdgeTone};
     let placed = json!({"method": "lama", "stamp": true, "matchDepth": true, "evenGuide": false, "guideFinest": 3});
-    let way = |name: &str, left_out: Vec<SkyStage>, amount: Option<f32>| (name.to_string(), placed.clone(), left_out, amount);
+    let way = |name: &str, left_out: Vec<SkyStage>, amount: Option<f32>, reach: bool| (name.to_string(), placed.clone(), left_out, amount, reach);
     vec![
-        ("every stage, painted sky".to_string(), json!({}), vec![], None),
-        way("eighth size, every stage but the edge tone, with caps (round 170's 2)", vec![EdgeTone], None),
-        way("eighth size, every stage but the edge tone, no caps (round 170's 3)", vec![EdgeTone, CloudCaps], None),
-        way("eighth size, no tone model, no caps (round 170's 5)", vec![EdgeTone, ToneModel, CloudCaps], None),
-        way("eighth size, no whole clouds (round 170's 11)", vec![EdgeTone, WholeClouds], None),
-        way("eighth size, no caps, twice the clouds", vec![EdgeTone, CloudCaps], Some(2.0)),
-        way("eighth size, no caps, three times the clouds", vec![EdgeTone, CloudCaps], Some(3.0)),
+        ("every stage, painted sky".to_string(), json!({}), vec![], None, false),
+        way("eighth size, no edge tone, with caps (round 171's 2)", vec![EdgeTone], None, false),
+        way("eighth size, no edge tone, no caps (round 171's 3)", vec![EdgeTone, CloudCaps], None, false),
+        way("eighth size, no edge tone, with caps, stamps reach the picture", vec![EdgeTone], None, true),
+        way("eighth size, no edge tone, no caps, stamps reach the picture", vec![EdgeTone, CloudCaps], None, true),
+        way("eighth size, no edge tone, with caps, stamps reach the picture, twice the clouds", vec![EdgeTone], Some(2.0), true),
+        way("eighth size, no edge tone, no caps, stamps reach the picture, twice the clouds", vec![EdgeTone, CloudCaps], Some(2.0), true),
     ]
 }
 
@@ -838,7 +839,7 @@ fn caf_probe() {
     };
     let mut kept: Option<Vec<[u16; 4]>> = None;
     let mut n = 0;
-    for (name, over, left_out, amount) in ways() {
+    for (name, over, left_out, amount, reach) in ways() {
         n += 1;
         let mut params = json!({"method": "classicDepth"});
         for source in [&over, &extra] {
@@ -853,6 +854,7 @@ fn caf_probe() {
         }
         leave_out_sky_stages(&left_out);
         set_sky_cloud_amount(amount);
+        set_sky_stamps_reach_picture(reach);
         let mut s = crate::session();
         s.add_document(doc.clone(), None);
         let picked = selection.clone();
@@ -865,6 +867,7 @@ fn caf_probe() {
         let result = s.execute("edit.contentAwareFill", params.clone());
         leave_out_sky_stages(&[]);
         set_sky_cloud_amount(None);
+        set_sky_stamps_reach_picture(false);
         eprintln!("caf probe {n}: {name} {params} in {:.1} s: {result:?}", started.elapsed().as_secs_f32());
         let st = s.active().unwrap();
         let rect = st.doc.bounds();
