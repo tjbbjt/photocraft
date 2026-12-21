@@ -48,6 +48,10 @@ const LAMA: &str = "LaMa alone";
 /// The ways the picture is filled: a name, the parameters over the base ones, the sky stages left out, and the share
 /// of cloud around above which the pieced fill goes on deep in a hole (none: the fill's own).
 ///
+/// One way the picture is filled: its name, the parameters over the base ones, the sky stages left out, the multiple
+/// of cloud stamped (none: as the fill has it) and whether stamps may reach the picture's cloud.
+type Way = (String, Value, Vec<SkyStage>, Option<f32>, bool);
+
 /// Round 171, judged by eye: way 2 (with caps) was best in the left strip, its clouds the size of the picture's;
 /// the whole clouds elsewhere were small and looked pasted, two and three times as many changed little. The debug
 /// pictures showed why: a whole cloud's box had to be all free hole, and the strip is narrow, so only small clouds
@@ -55,7 +59,7 @@ const LAMA: &str = "LaMa alone";
 /// anything else). Clouds are also labelled eight ways now: the corner's cap cut its cloud in a straight diagonal
 /// where a part touching only at a corner had counted as another cloud. Each way's fill is `(name, parameters,
 /// stages left out, cloud amount, whether stamps reach the picture)`.
-fn ways() -> Vec<(String, Value, Vec<SkyStage>, Option<f32>, bool)> {
+fn ways() -> Vec<Way> {
     use SkyStage::{CloudCaps, EdgeTone};
     let placed = json!({"method": "lama", "stamp": true, "matchDepth": true, "evenGuide": false, "guideFinest": 3});
     let way = |name: &str, left_out: Vec<SkyStage>, amount: Option<f32>, reach: bool| (name.to_string(), placed.clone(), left_out, amount, reach);
