@@ -639,7 +639,7 @@ fn start_export(
                     }
                     None => doc,
                 };
-                crate::app::ensure_memory_to_save(out, path)?;
+                crate::app::ensure_memory_to_save(out, path, &settings)?;
                 let warnings = save(out, path.as_str(), &settings, &crate::jobs_ui::SaveCtl { job: ctx.clone() })?;
                 // The save committed before replacing this file; the next file can be cancelled
                 // again. The last one stays committed: the job runs to its end, as a save does.
@@ -950,7 +950,7 @@ fn write_quick(app: &mut PhotocraftApp, docs: Vec<Arc<Document>>, paths: Vec<Str
     forget_layer_source();
     let files: Vec<(Arc<Document>, String)> = docs.into_iter().zip(paths).collect();
     let plan: ExportPlan = Box::new(move |_| Ok(files));
-    start_export(app, &first, plan, None, ExportSettings { xmp_all: false, ..Default::default() }, profile, None)
+    start_export(app, &first, plan, None, ExportSettings { layer_alpha: true, xmp_all: false, ..Default::default() }, profile, None)
 }
 
 fn write_quick_pngs(app: &mut PhotocraftApp, docs: &[Arc<Document>], paths: impl IntoIterator<Item = String>, new_files_only: bool) -> Result<Value, String> {
@@ -959,9 +959,10 @@ fn write_quick_pngs(app: &mut PhotocraftApp, docs: &[Arc<Document>], paths: impl
     let mut exported = Vec::new();
     for (doc, path) in docs.iter().zip(paths) {
         let doc: &Document = doc;
-        crate::app::ensure_memory_to_save(doc, &path)?;
+        let settings = ExportSettings { layer_alpha: true, xmp_all: false, ..Default::default() };
+        crate::app::ensure_memory_to_save(doc, &path, &settings)?;
         let export = app.services.export.as_ref().ok_or("no exporter configured")?;
-        let (bytes, warnings) = export(doc, &path, &ExportSettings { layer_alpha: true, xmp_all: false, ..Default::default() })?;
+        let (bytes, warnings) = export(doc, &path, &settings)?;
         // A file may have appeared at a generated path while the encoder was running.
         let write = if new_files_only {
             app.services.write_new.as_mut().ok_or("no exclusive export writer configured")?
@@ -1286,8 +1287,8 @@ fn settings(f: &Map<String, Value>) -> ExportSettings {
         xmp_contact: metadata_choice(f) == "copyright",
         tga_bits: if fmt == "tga" { tga_bits(f) } else { None },
         embed_icc: f.get("embedProfile").and_then(Value::as_bool).unwrap_or(true),
-        // Metadata: None drops EXIF and resolution as well as XMP. A missing key keeps them,
-        // which is what Export As wrote before the choice existed.
+        // Metadata: None drops EXIF as well as XMP; JPEG, PNG and TIFF keep the resolution. A
+        // missing key keeps EXIF, which is what Export As wrote before the choice existed.
         embed_metadata: metadata != "none",
         // Export As's JPGs are progressive (SOF2) in the reference application, measured at its
         // default quality; the scan layout is one setting for the whole dialog.
@@ -1738,7 +1739,13 @@ fn sync_preview(app: &PhotocraftApp, work: &PreviewWork) -> Result<PreviewPixels
 fn preview_of(ctx: &egui::Context, open: &mut ExportOpen, work: &PreviewWork, result: Result<PreviewPixels, String>) -> ExportPreview {
     match result {
         Ok(pixels) => {
-            let filter = if nearest(&work.settings) { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
+            // Nearest Neighbor magnifies to hard pixels but shrinks with linear sampling, so the fitted
+            // view of a picture larger than the well does not skip rows and columns.
+            let filter = if nearest(&work.settings) {
+                egui::TextureOptions { magnification: egui::TextureFilter::Nearest, ..egui::TextureOptions::LINEAR }
+            } else {
+                egui::TextureOptions::LINEAR
+            };
             let image = egui::ColorImage::from_rgba_unmultiplied([pixels.width, pixels.height], &pixels.rgba);
             let texture = ctx.load_texture("export-preview", image, filter);
             let state = PreviewState::Ready(egui::load::SizedTexture::from_handle(&texture));
@@ -1792,9 +1799,10 @@ fn export_to(app: &mut PhotocraftApp, f: &Map<String, Value>, path: &str) -> Res
         // Composited (a layer not kept yet), converted, encoded and written on the export's worker.
         let doc = app.session.active().ok_or("no document")?.doc.clone();
         let source_profile = effective_source_profile(app, &doc);
+        let settings = source_scoped_settings(&doc, f);
         let (fields, target) = (f.clone(), path.to_string());
         let plan: ExportPlan = Box::new(move |_: &photocraft_engine::jobs::JobCtx| Ok(vec![(source_document_from(doc, &fields)?, target)]));
-        return start_export(app, path, plan, Some(f.clone()), settings(f), source_profile, step);
+        return start_export(app, path, plan, Some(f.clone()), settings, source_profile, step);
     }
     let doc = source_document(app, f);
     // The export holds its own reference: the kept composite isn't needed after it.
@@ -1903,9 +1911,10 @@ fn write_export_file(
     new_file_only: bool,
 ) -> Result<Value, String> {
     let out = export_for_encoding(doc, f, None, source_profile)?;
-    crate::app::ensure_memory_to_save(&out, path)?;
+    let settings = source_scoped_settings(doc, f);
+    crate::app::ensure_memory_to_save(&out, path, &settings)?;
     let export = app.services.export.as_ref().ok_or("no exporter configured")?;
-    let (bytes, warnings) = export(&out, path, &source_scoped_settings(doc, f))?;
+    let (bytes, warnings) = export(&out, path, &settings)?;
     let write = if new_file_only {
         app.services.write_new.as_mut().ok_or("no exclusive export writer configured")?
     } else {
@@ -2040,7 +2049,7 @@ fn write_layer_file(
     path: &str,
 ) -> Result<Value, String> {
     let out = export_for_encoding(doc, f, None, source_profile)?;
-    crate::app::ensure_memory_to_save(&out, path)?;
+    crate::app::ensure_memory_to_save(&out, path, settings)?;
     let export = app.services.export.as_ref().ok_or("no exporter configured")?;
     let (bytes, warnings) = export(&out, path, settings)?;
     let write = app.services.write.as_mut().ok_or("no writer configured")?;
