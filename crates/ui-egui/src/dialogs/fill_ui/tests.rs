@@ -57,6 +57,7 @@ fn photocraft_content_aware_runs_the_content_aware_fill_command() {
     let mut f = defaults([1.0, 0.0, 0.0], None, None, None);
     let pixels = json!({"target": "pixels", "layer": 7});
     assert_eq!(f.text("fillMode"), Some("photocraft"));
+    f.set("contents", "foreground");
     assert_eq!(photocraft_params(&f, &pixels), None, "Foreground is Fill's");
     f.set("contents", "contentAware");
     f.set("method", "lama");

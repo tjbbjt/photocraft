@@ -33,6 +33,10 @@ fn the_box_is_greyed_at_the_targets_state_and_the_remembered_choice_survives() {
         let (mut app, background, paint) = app();
         let id = open(&mut app);
         assert_eq!(preserve(&mut app, id), (false, true), "{name}: a pixel layer offers the default");
+        // PhotoCraft's Content-Aware has nothing to sample on a layer filled only where it is selected.
+        if name == "Fill" {
+            set(&mut app, id, "contents", json!("foreground"));
+        }
         set(&mut app, id, "preserveTransparency", json!(true));
         confirm(&mut app, id);
 
