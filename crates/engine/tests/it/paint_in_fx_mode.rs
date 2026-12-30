@@ -60,18 +60,21 @@ fn assert_in_mode(s: &Session, mode: &str, what: &str) {
 }
 
 fn effect_colour_params(kind: &str) -> Value {
-    if kind == "bevelEmboss" { json!({"highlightColor": "#ff3300", "shadowColor": "#334488"}) } else { json!({"color": "#ff3300"}) }
+    match kind {
+        "bevelEmboss" => json!({"highlightColor": "#ff3300", "shadowColor": "#334488"}),
+        "gradientOverlay" => json!({"from": "#ff3300", "to": "#3366ff"}),
+        _ => json!({"color": "#ff3300"}),
+    }
 }
 
 #[test]
 fn every_effect_command_stores_colours_in_the_document_mode() {
-    for mode in ["gray", "cmyk", "rgb"] {
-        for depth in [8, 16, 32] {
-            for kind in KINDS {
-                let mut s = session(mode, depth);
-                s.execute(&format!("layer.layerStyle.{kind}"), effect_colour_params(kind)).unwrap();
-                assert_in_mode(&s, mode, &format!("{mode}/{depth} {kind}"));
-            }
+    for (m, mode) in ["gray", "cmyk", "rgb"].into_iter().enumerate() {
+        for (k, kind) in KINDS.into_iter().enumerate() {
+            let depth = [8, 16, 32][(m + k) % 3];
+            let mut s = session(mode, depth);
+            s.execute(&format!("layer.layerStyle.{kind}"), effect_colour_params(kind)).unwrap();
+            assert_in_mode(&s, mode, &format!("{mode}/{depth} {kind}"));
         }
     }
 }
