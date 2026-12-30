@@ -20,13 +20,17 @@ use serde_json::{Value, json};
 use crate::PhotocraftApp;
 
 fn app_harness() -> Harness<'static, Box<PhotocraftApp>> {
+    app_harness_with(crate::Services::default())
+}
+
+fn app_harness_with(services: crate::Services) -> Harness<'static, Box<PhotocraftApp>> {
     let mut h = Harness::builder().with_size(vec2(1280.0, 800.0)).with_max_steps(8).build_eframe(|cc| {
         PhotocraftApp::setup_context(&cc.egui_ctx, Default::default());
         let mut s = photocraft_engine::Session::new();
         s.execute("file.new", json!({"width": 320, "height": 240})).unwrap();
         s.execute("layer.new.layer", json!({})).unwrap();
         s.execute("edit.fill", json!({"color": "#3366cc"})).unwrap();
-        let mut app = PhotocraftApp::with_context(cc.egui_ctx.clone(), s, crate::Services::default());
+        let mut app = PhotocraftApp::with_context(cc.egui_ctx.clone(), s, services);
         app.background_jobs = true;
         app
     });
@@ -1502,7 +1506,7 @@ fn layer_export_as_prepares_and_writes_in_the_background() {
     assert!(!h.state().exporting());
     assert_eq!(gates.written(), [path], "written by the worker save");
     assert!(h.state().ui.status.starts_with(&format!("Exported {path}")), "{}", h.state().ui.status);
-    assert!(noticed(&h, "a warning"), "the export warnings are shown");
+    assert!(noticed(h.state(), "a warning"), "the export warnings are shown");
 }
 
 /// Several selected layers, one of them empty: the prepare leaves the empty one out on its worker
@@ -1584,7 +1588,7 @@ fn a_failed_export_does_not_close_the_window_over_its_error() {
     gates.encode.store(true, Ordering::Relaxed);
     step_until(&mut h, |a| !a.exporting());
     h.run_steps(2);
-    assert!(noticed(&h, "disk full"), "the error is shown");
+    assert!(noticed(h.state(), "disk full"), "the error is shown");
     assert!(!h.state().jobs.close_after_saves, "the window stays open to show the error");
 }
 
