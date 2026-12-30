@@ -334,10 +334,15 @@ impl Settings {
         // An old file without a percentage loads as None: with no limit in MB either, that is the default.
         let unset = prefs.performance.memory_usage_mb == crate::prefs::DEFAULT_MEMORY_USAGE_MB;
         let default = unset.then_some(crate::prefs::DEFAULT_MEMORY_USAGE_PERCENT);
+        // The percent is not used under Auto, so it stays out of the limit in MB too.
+        let mut limit = prefs.performance.clone();
+        if auto {
+            limit.memory_usage_percent = None;
+        }
         Settings {
             percent: if auto { Some(AUTO_PERCENT) } else { prefs.performance.memory_usage_percent.or(default) },
             // The limit where the reachable memory is unknown, with the web build's cap.
-            absolute_mb: prefs.performance.effective_memory_usage_mb(),
+            absolute_mb: limit.effective_memory_usage_mb(),
             #[cfg(not(target_arch = "wasm32"))]
             dir: prefs
                 .scratch_disks
