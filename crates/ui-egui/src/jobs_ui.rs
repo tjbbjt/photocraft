@@ -1341,9 +1341,6 @@ fn on_event(app: &mut PhotocraftApp, ctx: &egui::Context, e: JobEvent) {
     if ended_elsewhere(app, &e) {
         return;
     }
-    if quick_export_ended(app, &e) {
-        return;
-    }
     if app.jobs.place.as_ref().is_some_and(|p| p.job == e.id)
         && let Some(place) = app.jobs.place.take()
     {
@@ -1501,6 +1498,9 @@ fn tell_failure(app: &mut PhotocraftApp, label: &str, err: &str, alerting_copy: 
 /// A job whose end its own feature reports: a recovery save, Camera Raw's open-time re-develop and its final step, and a
 /// Data Sets as Files export that may ask about a missing image.
 fn ended_elsewhere(app: &mut PhotocraftApp, e: &JobEvent) -> bool {
+    if quick_export_ended(app, e) {
+        return true;
+    }
     // Camera Raw's open-time re-develop and its final step, and RAW Develop's Save Images.
     crate::prefs_ui::on_recovery_event(app, e) || crate::camera_raw_ui::on_job_event(app, e) || crate::view_cmds::dialogs::data_sets_job_ended(app, e)
 }
