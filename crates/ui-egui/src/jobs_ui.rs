@@ -1279,6 +1279,17 @@ fn job_warnings(app: &mut PhotocraftApp, command: &str, result: &Value) {
     }
 }
 
+/// Quick Export says what it wrote: one file, or one per artboard (#12902). Whether `e` is one that ended well.
+fn quick_export_ended(app: &mut PhotocraftApp, e: &JobEvent) -> bool {
+    let JobOutcome::Done(result) = &e.outcome else { return false };
+    if e.command != "file.export.quickExport" {
+        return false;
+    }
+    app.sync_views();
+    crate::export_dialog::quick_export_done(app, result);
+    true
+}
+
 /// Handles one finished job: optional completion beep, waiting control replies, and the
 /// command-specific open, save, transform and recovery paths.
 fn on_event(app: &mut PhotocraftApp, ctx: &egui::Context, e: JobEvent) {
@@ -1330,12 +1341,7 @@ fn on_event(app: &mut PhotocraftApp, ctx: &egui::Context, e: JobEvent) {
     if ended_elsewhere(app, &e) {
         return;
     }
-    // Quick Export says what it wrote: one file, or one per artboard (#12902).
-    if e.command == "file.export.quickExport"
-        && let JobOutcome::Done(result) = &e.outcome
-    {
-        app.sync_views();
-        crate::export_dialog::quick_export_done(app, result);
+    if quick_export_ended(app, &e) {
         return;
     }
     if app.jobs.place.as_ref().is_some_and(|p| p.job == e.id)
