@@ -62,6 +62,8 @@ mod sky;
 mod sky_edges;
 mod sky_model;
 mod sky_paint;
+mod flat_edge;
+pub use flat_edge::{FlatEdgeInput, flat_edge_fill, flat_edge_mask_supported};
 mod solver;
 mod sources;
 mod synthesis;
