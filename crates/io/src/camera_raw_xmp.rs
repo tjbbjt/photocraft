@@ -23,6 +23,7 @@
 //! Filter has none). Without `HasCrop`, or with `HasCrop="False"`, the crop keys are stale and
 //! mean nothing. A straightened crop (`CropAngle` other than 0) isn't applied.
 
+pub use craft::imaging::raw::RawSnapshot;
 use craft::imaging::raw::VignetteStyle;
 pub use craft_crs::{CROP_KEYS, CRS_NS, Crop, MAX_XMP_BYTES};
 use craft_crs::{CropState, Settings, Value, number, points, signed, toolkit};
@@ -173,21 +174,64 @@ pub struct LoadReport {
     pub marks: Marks,
 }
 
-/// A photo's star rating (`xmp:Rating`) and colour label (`xmp:Label`), which a raw file's
+/// A photo's star rating (`xmp:Rating`), colour label (`xmp:Label`) and snapshots, which a raw file's
 /// sidecar carries beside its settings (RAW Develop's Done writes them).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Marks {
     /// The stars, 0 to 5 (a reject rating other applications write reads as none).
     pub rating: u8,
     /// The label's name as written (`Select`, `Second`, …).
     pub label: Option<String>,
+    /// RAW Develop's snapshots of the photo, oldest first (#27704).
+    pub snapshots: Vec<RawSnapshot>,
 }
 
 impl Marks {
-    /// No rating and no label.
+    /// No rating, no label and no snapshot.
     pub fn is_empty(&self) -> bool {
-        self.rating == 0 && self.label.is_none()
+        self.rating == 0 && self.label.is_none() && self.snapshots.is_empty()
     }
+}
+
+/// The namespace of what PhotoCraft alone keeps in a sidecar. Other applications leave it alone.
+const PHOTOCRAFT_NS: &str = "https://github.com/storytold/photocraft/ns/raw/1.0/";
+/// The snapshots' property, an `rdf:Seq` with one JSON object for each: its `name` and `settings`, every setting in full
+/// where the `crs:` ones are rounded as Camera Raw rounds them.
+const SNAPSHOTS: &str = "photocraft:RawSnapshots";
+
+/// The snapshots of the sidecar `bytes`, without those that can't be read. A number past its slider's range is held to
+/// it, as [`load`] holds the settings.
+fn read_snapshots(bytes: &[u8]) -> Vec<RawSnapshot> {
+    // Most sidecars have none, and the packet is parsed a second time for them.
+    let Some(text) = std::str::from_utf8(bytes).ok().filter(|text| text.contains(SNAPSHOTS)) else { return Vec::new() };
+    let Ok(packet) = craft_metadata::parse_xmp(text) else { return Vec::new() };
+    let Some(craft_metadata::XmpValue::Array(items)) = packet.values.get(SNAPSHOTS) else { return Vec::new() };
+    items.iter().filter_map(|item| read_snapshot(item.text()?)).collect()
+}
+
+fn read_snapshot(json: &str) -> Option<RawSnapshot> {
+    let mut snapshot: RawSnapshot = serde_json::from_str(json).ok()?;
+    let settings = &mut snapshot.settings;
+    for (_, field, lo, hi) in SCALARS {
+        let value = field(settings);
+        *value = value.clamp(*lo, *hi);
+    }
+    let usable = !snapshot.name.trim().is_empty() && CURVES.iter().all(|(_, field)| validate_curve(field(&mut snapshot.settings)).is_ok());
+    usable.then_some(snapshot)
+}
+
+/// `xmp`, a file [`Settings::to_xmp`] wrote, with `snapshots` in a description of their own.
+fn with_snapshots(xmp: String, snapshots: &[RawSnapshot]) -> String {
+    let Some(end) = xmp.rfind(" </rdf:RDF>").filter(|_| !snapshots.is_empty()) else { return xmp };
+    let items: String = snapshots
+        .iter()
+        .filter_map(|snapshot| serde_json::to_string(snapshot).ok())
+        .map(|json| format!("     <rdf:li>{}</rdf:li>\n", craft_xml::esc(&json)))
+        .collect();
+    let (head, tail) = xmp.split_at(end);
+    format!(
+        "{head}  <rdf:Description rdf:about=\"\"\n    xmlns:photocraft=\"{PHOTOCRAFT_NS}\">\n   <{SNAPSHOTS}>\n    <rdf:Seq>\n{items}    </rdf:Seq>\n   </{SNAPSHOTS}>\n  </rdf:Description>\n{tail}"
+    )
 }
 
 /// `"0, 0"` items of an `rdf:Seq` → curve points.
@@ -308,7 +352,8 @@ pub fn load(params: &mut CameraRaw, bytes: &[u8]) -> Result<LoadReport, String> 
         }
     }
     drop_idle_parts(&mut report, &settings, &next);
-    report.marks = Marks { rating: settings.rating.and_then(|r| u8::try_from(r).ok()).unwrap_or(0), label: settings.label.clone() };
+    report.marks =
+        Marks { rating: settings.rating.and_then(|r| u8::try_from(r).ok()).unwrap_or(0), label: settings.label.clone(), snapshots: read_snapshots(bytes) };
     match settings.crop() {
         CropState::None => {}
         CropState::Crop(c) => {
@@ -343,7 +388,7 @@ pub fn save_with_crop(params: &CameraRaw, crop: Option<Crop>) -> String {
     save_sidecar(params, crop, &Marks::default())
 }
 
-/// [`save_with_crop`] with the photo's rating and label: a raw file's sidecar as RAW Develop's
+/// [`save_with_crop`] with the photo's rating, label and snapshots: a raw file's sidecar as RAW Develop's
 /// Done writes it. A rating of 0 and no label write neither.
 pub fn save_sidecar(params: &CameraRaw, crop: Option<Crop>, marks: &Marks) -> String {
     let mut p = params.clone();
@@ -379,7 +424,7 @@ pub fn save_sidecar(params: &CameraRaw, crop: Option<Crop>, marks: &Marks) -> St
         let items = pts.into_iter().map(|[x, y]| format!("{}, {}", x.round(), y.round())).collect();
         settings.set_seq(name, items);
     }
-    settings.to_xmp(TOOLKIT)
+    with_snapshots(settings.to_xmp(TOOLKIT), &marks.snapshots)
 }
 
 #[cfg(test)]
@@ -496,6 +541,39 @@ mod tests {
         let r = load(&mut back, text.as_bytes()).unwrap();
         assert!(r.ignored.is_empty(), "{:?}", r.ignored);
         assert_eq!(back, p);
+    }
+
+    /// #27704: the snapshots come back whole, beside the settings Camera Raw reads.
+    #[test]
+    fn a_sidecar_keeps_the_snapshots() {
+        let warm = RawSnapshot::new("Warm <1> & \"2\"", cr! { temperature: 12.345, contrast: 33.3, point_curve: vec![[0.0, 10.0], [255.0, 240.0]]});
+        let marks = Marks { snapshots: vec![warm, RawSnapshot::new("2026-12-30 09:08:07", CameraRaw::default())], ..Marks::default() };
+        let text = save_sidecar(&cr! { exposure: 1.0}, None, &marks);
+        let mut back = CameraRaw::default();
+        let r = load(&mut back, text.as_bytes()).unwrap();
+        assert_eq!((back.exposure, back.contrast), (1.0, 0.0), "the photo's own settings, not a snapshot's");
+        assert!(r.ignored.is_empty(), "{:?}", r.ignored);
+        assert_eq!(r.marks, marks, "{text}");
+        assert!(is_photocraft_xmp(text.as_bytes()));
+        assert!(!save_sidecar(&CameraRaw::default(), None, &Marks::default()).contains("RawSnapshots"), "nothing written without one");
+    }
+
+    #[test]
+    fn a_snapshot_that_cannot_be_read_is_left_out_and_a_number_past_its_slider_is_held() {
+        let marks = Marks { snapshots: vec![RawSnapshot::new("Good", cr! { exposure: 1.5})], ..Marks::default() };
+        let text = save_sidecar(&CameraRaw::default(), None, &marks);
+        let item = text.lines().find(|line| line.contains("<rdf:li>{")).unwrap().to_owned();
+        let hostile = [
+            item.clone(),
+            "<rdf:li>not JSON</rdf:li>".to_owned(),
+            "<rdf:li>{}</rdf:li>".to_owned(),
+            item.replace("Good", " "),
+            item.replace("Good", "Far").replace("1.5", "900.0"),
+            item.replace("Good", "Curve").replace("pointCurve&quot;:[]", "pointCurve&quot;:[[9.0,1.0]]").replace("pointCurve\":[]", "pointCurve\":[[9.0,1.0]]"),
+        ];
+        let r = load(&mut CameraRaw::default(), text.replace(&item, &hostile.join("\n")).as_bytes()).unwrap();
+        let read: Vec<(&str, f32)> = r.marks.snapshots.iter().map(|snapshot| (snapshot.name.as_str(), snapshot.settings.exposure)).collect();
+        assert_eq!(read, [("Good", 1.5), ("Far", 5.0)]);
     }
 
     #[test]

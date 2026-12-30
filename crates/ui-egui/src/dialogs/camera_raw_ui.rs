@@ -750,6 +750,10 @@ impl RawDevelopSource for PcRawSource {
     fn has_selection(&self) -> bool {
         self.selection.is_some()
     }
+
+    fn local_time(&self) -> Option<String> {
+        Some(chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string())
+    }
 }
 
 /// Gives each pixel the gray a Grayscale source stores.

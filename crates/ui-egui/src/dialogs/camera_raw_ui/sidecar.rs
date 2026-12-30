@@ -65,15 +65,28 @@ pub(super) fn read_configured_sidecar(
 pub(super) fn write_sidecar(app: &mut PhotocraftApp, raw: &RawOpen, params: &CameraRaw, loaded: Option<&CameraRaw>) {
     let defaults = &app.session.prefs().raw_defaults;
     if defaults.ignore_xmp_sidecars || !defaults.write_xmp_sidecars {
+        report_lost_snapshots(app, raw);
         return;
     }
-    // A rating or label given in the dialog is kept even when no setting moved. The marks the
+    // A rating, label or snapshot given in the dialog is kept even when no setting moved. The marks the
     // open read are compared as the dialog's tile shows them, so a label it has no colour for isn't
     // a change, and a sidecar saved elsewhere since the open isn't overwritten.
     if loaded == Some(params) && shown_marks(&raw.marks) == shown_marks(&raw.read_marks) {
         return;
     }
-    store_sidecar(app, raw, params);
+    if store_sidecar(app, raw, params) == Stored::Skipped {
+        report_lost_snapshots(app, raw);
+    }
+}
+
+/// Says in a notice that the snapshots created since `raw` was opened end with the dialog: they are kept in its sidecar
+/// alone, and none is written.
+fn report_lost_snapshots(app: &mut PhotocraftApp, raw: &RawOpen) {
+    if raw.marks.snapshots == raw.read_marks.snapshots {
+        return;
+    }
+    let lost = crate::i18n::fmt(tl!("The snapshots of {name} were not kept: no sidecar was written for it"), &[("name", &raw.name)]);
+    crate::notices::post(app, lost, Vec::new(), craft::theme::variant::Tone::Neutral, None);
 }
 
 /// `marks` as the dialog's tile holds them (`filmstrip::film_item`): a label is one of its colours
@@ -81,7 +94,7 @@ pub(super) fn write_sidecar(app: &mut PhotocraftApp, raw: &RawOpen, params: &Cam
 fn shown_marks(marks: &photocraft_io::camera_raw_xmp::Marks) -> photocraft_io::camera_raw_xmp::Marks {
     use craft::imaging::ui::raw_develop::RawLabel;
     let label = marks.label.as_deref().and_then(RawLabel::from_xmp).map(|label| label.xmp_name().to_owned());
-    photocraft_io::camera_raw_xmp::Marks { rating: marks.rating.min(5), label }
+    photocraft_io::camera_raw_xmp::Marks { rating: marks.rating.min(5), label, snapshots: marks.snapshots.clone() }
 }
 
 /// What [`store_sidecar`] did.
@@ -121,8 +134,13 @@ pub(super) fn store_sidecar(app: &mut PhotocraftApp, raw: &RawOpen, params: &Cam
         _ => {}
     }
     // The crop it opened with stays in the file, though the dialog has no control for it; the rating and label go
-    // beside the settings.
+    // beside the settings, and the snapshots after them.
     let bytes = photocraft_io::camera_raw_xmp::save_sidecar(params, raw.crop, &raw.marks).into_bytes();
+    if bytes.len() > photocraft_io::camera_raw_xmp::MAX_XMP_BYTES {
+        let error = tl!("it would be too large to read again");
+        crate::notices::error(app, crate::i18n::fmt(tl!("Could not write {name}: {error}"), &[("name", &name), ("error", error)]));
+        return Stored::Failed;
+    }
     let Some(write) = app.services.write.as_mut() else { return Stored::Skipped };
     if let Err(e) = write(&sidecar, &bytes) {
         crate::notices::error(app, crate::i18n::fmt(tl!("Could not write {name}: {error}"), &[("name", &name), ("error", &e)]));

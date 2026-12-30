@@ -126,6 +126,7 @@ pub(super) fn film_item(app: &PhotocraftApp, raw: &RawOpen) -> RawFilmItem {
     item.rating = raw.marks.rating.min(5);
     item.label = raw.marks.label.as_deref().and_then(RawLabel::from_xmp);
     item.delete = raw.trash;
+    item.snapshots = raw.marks.snapshots.clone();
     let Some(doc) = super::open::document_index(app, raw.document).and_then(|i| app.session.documents().get(i)).map(|st| &st.doc) else {
         return item;
     };
@@ -152,7 +153,7 @@ pub(super) fn film_item(app: &PhotocraftApp, raw: &RawOpen) -> RawFilmItem {
     item
 }
 
-/// Copies the dialog's ratings, labels and deletion marks onto the raws they belong to: each
+/// Copies the dialog's ratings, labels, snapshots and deletion marks onto the raws they belong to: each
 /// tile is a raw of the shelf, in order, and a shown raw that isn't on the shelf is the tile after
 /// them. Open and Done write what this copied.
 pub(super) fn sync_marks(app: &mut PhotocraftApp) {
@@ -164,6 +165,7 @@ pub(super) fn sync_marks(app: &mut PhotocraftApp) {
             raw.marks.label = item.label.map(|label| label.xmp_name().to_owned());
         }
         raw.trash = item.delete;
+        raw.marks.snapshots.clone_from(&item.snapshots);
     };
     for (held, item) in app.raw_shelf.iter_mut().zip(&items) {
         mark(&mut held.raw, item);
@@ -671,7 +673,9 @@ fn trash_marked(app: &mut PhotocraftApp, raws: &[RawOpen]) -> (Vec<String>, Vec<
 }
 
 fn has_done_edits(raw: &RawOpen, settings: Option<(&CameraRaw, &CameraRaw)>) -> bool {
-    settings.is_some_and(|(current, original)| current != raw.initial_auto.as_deref().unwrap_or(original)) || raw.demosaic != raw.developed_with
+    settings.is_some_and(|(current, original)| current != raw.initial_auto.as_deref().unwrap_or(original))
+        || raw.demosaic != raw.developed_with
+        || raw.marks.snapshots != raw.read_marks.snapshots
 }
 
 #[cfg(test)]
