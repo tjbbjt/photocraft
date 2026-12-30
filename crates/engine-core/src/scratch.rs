@@ -109,7 +109,7 @@ mod native {
             use crate::prefs::{DEFAULT_MEMORY_USAGE_MB, DEFAULT_MEMORY_USAGE_PERCENT};
             // The default values, chosen explicitly, are still caps: only Auto lifts them.
             assert_eq!(percent_for(false, DEFAULT_MEMORY_USAGE_MB, Some(DEFAULT_MEMORY_USAGE_PERCENT)), Some(DEFAULT_MEMORY_USAGE_PERCENT));
-            assert_eq!(percent_for(false, DEFAULT_MEMORY_USAGE_MB, None), None);
+            assert_eq!(percent_for(false, DEFAULT_MEMORY_USAGE_MB, None), Some(DEFAULT_MEMORY_USAGE_PERCENT), "an old file without a percentage");
             assert_eq!(percent_for(false, DEFAULT_MEMORY_USAGE_MB, Some(60)), Some(60));
             assert_eq!(percent_for(false, 2048, None), None);
             // Auto ignores them, and raising the MB while Auto stays Auto.
@@ -302,10 +302,6 @@ mod native {
     }
 }
 
-/// The ceiling Auto Memory Usage asks for: the most `memory::budgets` takes, so what the system
-/// has free (with its own safety margin) is the limit.
-const AUTO_PERCENT: u8 = 95;
-
 /// What [`configure`] reads from the preferences. An edit that leaves it the same leaves the
 /// scratch disk and the memory budgets as they are ([`crate::Session::apply_prefs`]): configuring
 /// them again re-measures memory, probes the scratch folder and restarts a paused disk's backoff,
@@ -325,16 +321,22 @@ pub(crate) struct Settings {
     tile_override: Option<usize>,
 }
 
+/// The process ceiling under Automatic Memory Usage: the largest share the process may take.
+const AUTO_PERCENT: u8 = photocraft_raster::memory::MAX_PROCESS_PERCENT;
+
 impl Settings {
     pub(crate) fn of(prefs: &Preferences) -> Self {
         // Auto (`Performance::memory_usage_auto`) lets only the hardware bound the process (the RAM
         // the system has free, less a safety margin for everything else; see `memory::budgets`),
-        // not a fixed 8 GB on a machine with 32 or 128. Otherwise the percentage or size the user
-        // chose is a cap below that, even when it equals the default.
+        // not the default share of it. Otherwise the process ceiling is the percent the Preferences
+        // field shows (#25957).
         let auto = prefs.performance.memory_usage_auto;
+        // An old file without a percentage loads as None: with no limit in MB either, that is the default.
+        let unset = prefs.performance.memory_usage_mb == crate::prefs::DEFAULT_MEMORY_USAGE_MB;
+        let default = unset.then_some(crate::prefs::DEFAULT_MEMORY_USAGE_PERCENT);
         Settings {
-            percent: if auto { Some(AUTO_PERCENT) } else { prefs.performance.memory_usage_percent },
-            // The web build's cap applies here too (effective_memory_usage_mb).
+            percent: if auto { Some(AUTO_PERCENT) } else { prefs.performance.memory_usage_percent.or(default) },
+            // The limit where the reachable memory is unknown, with the web build's cap.
             absolute_mb: prefs.performance.effective_memory_usage_mb(),
             #[cfg(not(target_arch = "wasm32"))]
             dir: prefs

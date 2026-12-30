@@ -35,7 +35,7 @@ fn an_old_settings_file_keeps_its_absolute_limit_when_read_leniently() {
 #[test]
 fn memory_preferences_validate_and_can_restore_absolute_mode() {
     let mut p = Preferences::default();
-    assert!(p.set("performance.memoryUsagePercent", json!(96)).is_err());
+    assert!(p.set("performance.memoryUsagePercent", json!(101)).is_err());
     assert!(p.set("performance.memoryUsagePercent", json!(0)).is_err());
     assert!(p.set("performance.gpuMemoryMb", json!(-1)).is_err());
     p.set("performance.memoryUsagePercent", json!(75)).unwrap();
