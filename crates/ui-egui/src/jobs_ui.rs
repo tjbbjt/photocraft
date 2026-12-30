@@ -1378,10 +1378,6 @@ fn on_event(app: &mut PhotocraftApp, ctx: &egui::Context, e: JobEvent) {
         end_batch(app);
         return;
     }
-    // Export As: a layer composited for its dialog, or the files it wrote.
-    if crate::export_dialog::on_job_event(app, &e) {
-        return;
-    }
     // A removal that wrote its fill to a new layer above a Smart Object explains that layer when the
     // job ends (#12555): the engine's result says which removal it was, which is the only thing the
     // interface can read after a background run.
@@ -1493,6 +1489,8 @@ fn tell_failure(app: &mut PhotocraftApp, label: &str, err: &str, alerting_copy: 
 fn ended_elsewhere(app: &mut PhotocraftApp, e: &JobEvent) -> bool {
     // Camera Raw's open-time re-develop and its final step, and RAW Develop's Save Images.
     crate::prefs_ui::on_recovery_event(app, e) || crate::camera_raw_ui::on_job_event(app, e) || crate::view_cmds::dialogs::data_sets_job_ended(app, e)
+        // Export As: a layer composited for its dialog, or the files it wrote.
+        || crate::export_dialog::on_job_event(app, e)
 }
 
 /// What [`crate::PhotocraftApp::open_bytes`] does after decoding, for a background open's result
