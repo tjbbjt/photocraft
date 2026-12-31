@@ -987,7 +987,7 @@ fn finish_save(app: &mut PhotocraftApp, ctx: &egui::Context, save: SaveJob, labe
 /// no save worker is left.
 fn close_after_saves(app: &mut PhotocraftApp, ctx: &egui::Context) {
     app.jobs.saves.retain(|s| !(s.ended && s.state.finished()));
-    if !app.saving() && !app.printing() && std::mem::take(&mut app.jobs.close_after_saves) {
+    if !app.saving() && !app.printing() && !app.exporting() && std::mem::take(&mut app.jobs.close_after_saves) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 }
@@ -1036,7 +1036,7 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
         app.jobs.focus = app.jobs.opens.last().map(|o| o.job);
     }
     close_after_saves(app, ctx);
-    if app.saving() || app.printing() {
+    if app.saving() || app.printing() || app.exporting() {
         // Keep checking on a cancelled save's worker until it returns.
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
@@ -1503,6 +1503,8 @@ fn ended_elsewhere(app: &mut PhotocraftApp, e: &JobEvent) -> bool {
     }
     // Camera Raw's open-time re-develop and its final step, and RAW Develop's Save Images.
     crate::prefs_ui::on_recovery_event(app, e) || crate::camera_raw_ui::on_job_event(app, e) || crate::view_cmds::dialogs::data_sets_job_ended(app, e)
+        // Export As: a layer composited for its dialog, or the files it wrote.
+        || crate::export_dialog::on_job_event(app, e)
 }
 
 /// What [`crate::PhotocraftApp::open_bytes`] does after decoding, for a background open's result
