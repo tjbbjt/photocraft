@@ -1279,6 +1279,17 @@ fn job_warnings(app: &mut PhotocraftApp, command: &str, result: &Value) {
     }
 }
 
+/// Quick Export says what it wrote: one file, or one per artboard (#12902). Whether `e` is one that ended well.
+fn quick_export_ended(app: &mut PhotocraftApp, e: &JobEvent) -> bool {
+    let JobOutcome::Done(result) = &e.outcome else { return false };
+    if e.command != "file.export.quickExport" {
+        return false;
+    }
+    app.sync_views();
+    crate::export_dialog::quick_export_done(app, result);
+    true
+}
+
 /// Handles one finished job: optional completion beep, waiting control replies, and the
 /// command-specific open, save, transform and recovery paths.
 fn on_event(app: &mut PhotocraftApp, ctx: &egui::Context, e: JobEvent) {
@@ -1487,6 +1498,9 @@ fn tell_failure(app: &mut PhotocraftApp, label: &str, err: &str, alerting_copy: 
 /// A job whose end its own feature reports: a recovery save, Camera Raw's open-time re-develop and its final step, and a
 /// Data Sets as Files export that may ask about a missing image.
 fn ended_elsewhere(app: &mut PhotocraftApp, e: &JobEvent) -> bool {
+    if quick_export_ended(app, e) {
+        return true;
+    }
     // Camera Raw's open-time re-develop and its final step, and RAW Develop's Save Images.
     crate::prefs_ui::on_recovery_event(app, e) || crate::camera_raw_ui::on_job_event(app, e) || crate::view_cmds::dialogs::data_sets_job_ended(app, e)
 }
