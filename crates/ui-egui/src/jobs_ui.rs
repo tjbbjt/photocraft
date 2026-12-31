@@ -1221,6 +1221,62 @@ fn stopped_with_report(e: &JobEvent) -> bool {
         && matches!(&e.outcome, JobOutcome::Done(result) if result.get("cancelled").and_then(Value::as_bool) == Some(true))
 }
 
+/// The log's lines for a background Content-Aware Fill: its size, how long it took and by which
+/// method, and the process's memory after each of its stages (and the most during each).
+fn log_content_aware_fill(outcome: &JobOutcome) {
+    match outcome {
+        JobOutcome::Done(v) => {
+            let size = |key: &str| {
+                let a = v.get(key).and_then(Value::as_array);
+                let at = |i: usize| a.and_then(|a| a.get(i)).and_then(Value::as_u64).unwrap_or(0);
+                (at(2), at(3))
+            };
+            let ((ww, wh), (bw, bh)) = (size("window"), size("fillBounds"));
+            let filled = v.get("filled").and_then(Value::as_u64).unwrap_or(0);
+            let ms = v.get("ms").and_then(Value::as_u64).unwrap_or(0);
+            let method = v.get("method").and_then(Value::as_str).unwrap_or("?");
+            log::info!(
+                "content-aware fill: {filled} px ({:.1} MP) filled in {ms} ms by {method}; window {ww}x{wh} ({:.1} MP), fill area bounds {bw}x{bh}",
+                filled as f64 / 1e6,
+                (ww * wh) as f64 / 1e6
+            );
+            let stages: Vec<String> = v
+                .get("memory")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .map(|m| {
+                            let gb = |k: &str| m.get(k).and_then(Value::as_u64).unwrap_or(0) as f64 / 1024.0;
+                            format!("{} {:.1} GB (peak {:.1} GB)", m.get("stage").and_then(Value::as_str).unwrap_or("?"), gb("mb"), gb("peakMb"))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !stages.is_empty() {
+                log::info!("content-aware fill memory: {}", stages.join(", "));
+            }
+        }
+        JobOutcome::Failed(err) => log::info!("content-aware fill: failed: {err}"),
+        JobOutcome::Cancelled => log::info!("content-aware fill: cancelled"),
+    }
+}
+
+/// Every finished job in the log, with how long it ran, so a log shows what took the time
+/// (Edit ▸ Fill's Content-Aware too, which logs nothing of its own).
+fn log_job_end(app: &PhotocraftApp, e: &JobEvent) {
+    let ran =
+        app.session.jobs_with_recent().into_iter().rev().find(|j| j.id == e.id).map(|j| format!(" after {:.1} s", j.elapsed_ms / 1000.0)).unwrap_or_default();
+    let how = match &e.outcome {
+        JobOutcome::Done(_) => "done".to_string(),
+        JobOutcome::Failed(err) => format!("failed: {err}"),
+        JobOutcome::Cancelled => "cancelled".to_string(),
+    };
+    log::info!("job {} ({}): {how}{ran}", e.command, e.label);
+    if e.command == "edit.contentAwareFill" {
+        log_content_aware_fill(&e.outcome);
+    }
+}
+
 /// The weak-selection warning of a channel load that ran as a job, started by key or in the Channels panel.
 fn warn_weak_landed_load(app: &mut PhotocraftApp, command: &str, result: &Value, from_panel: bool) {
     crate::shortcut_dispatch::warn_weak_channel_load(app, command, result);
@@ -1295,6 +1351,7 @@ fn quick_export_ended(app: &mut PhotocraftApp, e: &JobEvent) -> bool {
 fn on_event(app: &mut PhotocraftApp, ctx: &egui::Context, e: JobEvent) {
     crate::adjust_preview::job_ended(app, e.id);
     let cancelled_batch = stopped_with_report(&e);
+    log_job_end(app, &e);
     end_batch_folder_job(app, ctx, &e);
     let loads = app.jobs.panel_channel_loads.len();
     app.jobs.panel_channel_loads.retain(|id| *id != e.id);
