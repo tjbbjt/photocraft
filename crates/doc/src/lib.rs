@@ -542,6 +542,8 @@ pub struct TextLayer {
     pub fractional_widths: bool,
     /// Dynamic Text layout read from or written to a PSD. `None` = ordinary type.
     pub dynamic: Option<text::DynamicText>,
+    /// First baseline of an imported PSD text box, from its rendered `Txt2` line.
+    pub psd_first_baseline: Option<text::PsdFirstBaseline>,
 }
 
 impl Default for TextLayer {
@@ -563,6 +565,7 @@ impl Default for TextLayer {
             warp: None,
             fractional_widths: true,
             dynamic: None,
+            psd_first_baseline: None,
         }
     }
 }

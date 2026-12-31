@@ -147,6 +147,7 @@ fn video_m(v: &photocraft_doc::VideoData, sink: &mut dyn Sink) -> crate::manifes
     }
 }
 
+/// Serialize a layer and its children, preserving each content variant in the native manifest.
 fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
     let content = match &l.content {
         LayerContent::Raster(s) => ContentM::Raster { surface: surface_m(s, sink) },
@@ -175,6 +176,7 @@ fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
             warp: t.warp.clone(),
             fractional_widths: (!t.fractional_widths).then_some(false),
             dynamic: t.dynamic.map(photocraft_doc::text::DynamicText::normalized),
+            psd_first_baseline: t.psd_first_baseline.clone(),
             hyphenation_limits: true,
             paragraph_spacing: true,
             hanging_punctuation: true,
@@ -611,6 +613,7 @@ impl Loader<'_> {
                 warp,
                 fractional_widths,
                 dynamic,
+                psd_first_baseline,
                 hyphenation_limits: _,
                 paragraph_spacing: _,
                 hanging_punctuation: _,
@@ -638,6 +641,7 @@ impl Loader<'_> {
                     warp: warp.clone(),
                     fractional_widths,
                     dynamic: dynamic.map(photocraft_doc::text::DynamicText::normalized),
+                    psd_first_baseline: psd_first_baseline.clone(),
                 })
             }
             ContentM::Shape { fill, cache, psd_raw, path, stroke, use_aligned_rendering, live, arrow_live, triangle_live, density, feather } => {

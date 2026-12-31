@@ -348,6 +348,8 @@ pub enum ContentM {
         /// Dynamic Text layout (missing in older files = ordinary type).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dynamic: Option<text::DynamicText>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        psd_first_baseline: Option<text::PsdFirstBaseline>,
         /// Whether `paragraphs` hold every hyphenation limit (#29151). Written only when so; files
         /// from before the limits existed lack it, and the load then reads a type layer's limits
         /// from its `psd_raw` and the document's shared text block, as they held them.
