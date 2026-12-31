@@ -337,6 +337,8 @@ pub(super) struct ResolvedSource {
     invert: bool,
 }
 
+/// Resolve a channel reference (`p`) to the document, layer and plane it reads, for `cmd`;
+/// `gray`: whether a colour composite reads as its luminosity.
 pub(super) fn resolve_source(s: &Session, p: &Value, cmd: &str, gray: bool) -> Result<ResolvedSource> {
     resolve_source_as(s, p, cmd, gray, true)
 }
@@ -423,6 +425,13 @@ fn visible_unscaled_content(layers: &[photocraft_doc::Layer]) -> bool {
 }
 
 impl ResolvedSource {
+    /// The layer whose own transparency this loads (⌘-click on its thumbnail), if any, and only
+    /// in the document `doc_id`: what Paste Into Each Selected Layer remembers per click.
+    pub(super) fn transparency_layer(&self, doc_id: photocraft_doc::DocId) -> Option<LayerId> {
+        let own = self.r == ChanRef::Transparency && !self.merged_transparency && !self.invert && self.doc.id == doc_id;
+        own.then(|| self.layer.or(self.active)).flatten()
+    }
+
     fn proxy_faithful(&self) -> bool {
         let doc = &self.doc;
         let merged = || photocraft_compose::proxy::proxy_faithful(doc) && !visible_unscaled_content(&doc.layers);

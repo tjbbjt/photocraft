@@ -177,6 +177,8 @@ impl Luminosity {
     }
 }
 
+/// `select.loadSelection`: combine a channel, a layer's transparency or a saved selection with
+/// the selection, as a background job.
 pub(super) fn load_selection(s: &mut Session, p: &Value) -> Result<Value> {
     load_channel(s, p, false)
 }
@@ -263,6 +265,19 @@ pub(super) fn load_channel(s: &mut Session, p: &Value, always_report: bool) -> R
             m.format() == PixelFormat::GRAY8 && m.default_pixel().first().is_none_or(|v| *v == 0.0) && m.content_bounds().intersect(&area) == m.content_bounds()
         });
     let label_owned = label.to_string();
+    // Which thumbnails built the selection, for Paste Into Each Selected Layer: a ⌘-click
+    // starts the list, a ⌘⇧-click adds to it if the selection is still the one the list built,
+    // and any other load (subtract, intersect, a channel) forgets it.
+    let sources = match (src.transparency_layer(target.doc.id), mode) {
+        (Some(id), SelectionMode::Replace) => Some(vec![id]),
+        (Some(id), SelectionMode::Add) => target.selection_sources().map(|mut ids| {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+            ids
+        }),
+        _ => None,
+    };
     // Nothing more than half selected: the reference application warns that the edges won't show, after
     // recording the step (#18436); the shell shows that warning. This walks the mask, so the job does it.
     let with_weak = move |selection: Option<Surface>| {
@@ -308,6 +323,9 @@ pub(super) fn load_channel(s: &mut Session, p: &Value, always_report: bool) -> R
                 doc.selection = selection;
                 Ok(doc.selection.is_some())
             })?;
+            if let Some(st) = s.active_mut() {
+                st.selection_layers = st.doc.selection.clone().zip(sources);
+            }
             Ok(if always_report || (weak && selected) {
                 json!({ "selected": selected, "noPixelsAbove50Percent": weak })
             } else {
