@@ -684,6 +684,11 @@ pub(super) fn rules(ctx: &egui::Context) -> Vec<SettingRule> {
     if cfg!(target_arch = "wasm32") {
         tweak(&mut rules, "performance.lowLatencyDrawing", |r| r.hidden());
     }
+    tweak(&mut rules, "performance.memoryUsageAuto", |r| {
+        r.label("Automatic Memory Usage").help(
+            "On: PhotoCraft may use most of the memory the system has free, not a fixed share of it. Memory Usage and its percentage then only bound each document and its History. Off: the percentage (or the limit above, with no percentage) caps the whole process.",
+        )
+    });
     tweak(&mut rules, "performance.multithreadedCompositing", |r| {
         r.label("Multithreaded compositing")
             .help("Combines the layers on several processor cores at once, which is usually faster. Switch it off if images look wrong. Applies at once.")

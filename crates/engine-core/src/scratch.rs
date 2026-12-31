@@ -89,29 +89,31 @@ mod native {
     mod tests {
         use super::*;
 
-        fn ceiling_percent_for(mb: u32, percent: Option<u8>) -> Option<u8> {
+        fn percent_for(auto: bool, mb: u32, percent: Option<u8>) -> Option<u8> {
             use crate::prefs::Preferences;
             let mut prefs = Preferences::default();
+            prefs.performance.memory_usage_auto = auto;
             prefs.performance.memory_usage_mb = mb;
             prefs.performance.memory_usage_percent = percent;
             super::super::Settings::of(&prefs).percent
         }
 
-        /// The process ceiling is the percent the Preferences field shows, on a new install too (#25957).
         #[test]
-        fn default_memory_usage_is_the_default_percent() {
-            use crate::prefs::{DEFAULT_MEMORY_USAGE_MB, DEFAULT_MEMORY_USAGE_PERCENT, Preferences};
-            let default = Some(DEFAULT_MEMORY_USAGE_PERCENT);
-            assert_eq!(super::super::Settings::of(&Preferences::default()).percent, default);
-            assert_eq!(ceiling_percent_for(DEFAULT_MEMORY_USAGE_MB, None), default, "an old file without a percentage");
+        fn default_memory_usage_is_auto() {
+            use crate::prefs::Preferences;
+            assert_eq!(super::super::Settings::of(&Preferences::default()).percent, Some(super::super::AUTO_PERCENT));
         }
 
         #[test]
         fn a_chosen_memory_usage_stays_a_cap() {
             use crate::prefs::{DEFAULT_MEMORY_USAGE_MB, DEFAULT_MEMORY_USAGE_PERCENT};
-            assert_eq!(ceiling_percent_for(DEFAULT_MEMORY_USAGE_MB, Some(60)), Some(60));
-            assert_eq!(ceiling_percent_for(2048, Some(DEFAULT_MEMORY_USAGE_PERCENT)), Some(DEFAULT_MEMORY_USAGE_PERCENT));
-            assert_eq!(ceiling_percent_for(2048, None), None);
+            // The default values, chosen explicitly, are still caps: only Auto lifts them.
+            assert_eq!(percent_for(false, DEFAULT_MEMORY_USAGE_MB, Some(DEFAULT_MEMORY_USAGE_PERCENT)), Some(DEFAULT_MEMORY_USAGE_PERCENT));
+            assert_eq!(percent_for(false, DEFAULT_MEMORY_USAGE_MB, None), Some(DEFAULT_MEMORY_USAGE_PERCENT), "an old file without a percentage");
+            assert_eq!(percent_for(false, DEFAULT_MEMORY_USAGE_MB, Some(60)), Some(60));
+            assert_eq!(percent_for(false, 2048, None), None);
+            // Auto ignores them, and raising the MB while Auto stays Auto.
+            assert_eq!(percent_for(true, 16384, Some(DEFAULT_MEMORY_USAGE_PERCENT)), Some(super::super::AUTO_PERCENT));
         }
 
         #[test]
@@ -239,8 +241,14 @@ mod native {
                 p.sections.insert("photocraft.test.window".into(), serde_json::json!({"x": 1}));
             });
             assert_eq!(configured(), before, "a section edit configured the scratch disk again");
+            // Auto ignores the percentage: only a cap reaches the budgets.
             session.edit_prefs(|p| p.performance.memory_usage_percent = Some(p.performance.memory_usage_percent.unwrap_or(70) - 10));
-            assert!(configured() > before, "a Memory Usage edit must reach the memory budgets");
+            assert_eq!(configured(), before, "a percentage edit while Auto changed the budgets");
+            session.edit_prefs(|p| p.performance.memory_usage_auto = false);
+            assert!(configured() > before, "leaving Auto must reach the memory budgets");
+            let after = configured();
+            session.edit_prefs(|p| p.performance.memory_usage_percent = Some(p.performance.memory_usage_percent.unwrap_or(70) - 10));
+            assert!(configured() > after, "a Memory Usage edit must reach the memory budgets");
         }
 
         #[test]
@@ -264,6 +272,7 @@ mod native {
             let temporary_dir = tempfile::tempdir_in(&root).unwrap();
             let set = |session: &mut crate::Session, mb, dir: &std::path::Path| {
                 session.edit_prefs(|p| {
+                    p.performance.memory_usage_auto = false;
                     p.performance.memory_usage_mb = mb;
                     p.performance.memory_usage_percent = None;
                     p.scratch_disks.disks = vec![crate::prefs::ScratchDisk { path: dir.to_string_lossy().into_owned(), enabled: true }];
@@ -316,15 +325,28 @@ pub(crate) struct Settings {
     tile_override: Option<usize>,
 }
 
+/// The process ceiling under Automatic Memory Usage: the largest share the process may take.
+const AUTO_PERCENT: u8 = photocraft_raster::memory::MAX_PROCESS_PERCENT;
+
 impl Settings {
     pub(crate) fn of(prefs: &Preferences) -> Self {
+        // Auto (`Performance::memory_usage_auto`) lets only the hardware bound the process (the RAM
+        // the system has free, less a safety margin for everything else; see `memory::budgets`),
+        // not the default share of it. Otherwise the process ceiling is the percent the Preferences
+        // field shows (#25957).
+        let auto = prefs.performance.memory_usage_auto;
         // An old file without a percentage loads as None: with no limit in MB either, that is the default.
         let unset = prefs.performance.memory_usage_mb == crate::prefs::DEFAULT_MEMORY_USAGE_MB;
         let default = unset.then_some(crate::prefs::DEFAULT_MEMORY_USAGE_PERCENT);
+        // The percent is not used under Auto, so it stays out of the limit in MB too.
+        let mut limit = prefs.performance.clone();
+        if auto {
+            limit.memory_usage_percent = None;
+        }
         Settings {
-            percent: prefs.performance.memory_usage_percent.or(default),
+            percent: if auto { Some(AUTO_PERCENT) } else { prefs.performance.memory_usage_percent.or(default) },
             // The limit where the reachable memory is unknown, with the web build's cap.
-            absolute_mb: prefs.performance.effective_memory_usage_mb(),
+            absolute_mb: limit.effective_memory_usage_mb(),
             #[cfg(not(target_arch = "wasm32"))]
             dirs: disk_choice::candidates(&prefs.scratch_disks.disks),
             #[cfg(not(target_arch = "wasm32"))]

@@ -6,7 +6,12 @@ snapshots keep their copy-on-write tiles, including disk-backed tiles, until His
 retires them. Web builds retain their explicit memory limit (capped like Memory Usage) and do not use a
 filesystem.
 
-New preferences use **70% of the memory the process can reach** as the process ceiling: the installed
+New preferences use **Automatic Memory Usage** (`performance.memoryUsageAuto`): the process
+ceiling is 95% of the memory the process can reach, bounded by what the system has free less its
+own safety margin. Turned off, the percent below is the ceiling; older preferences, which have no
+`performance.memoryUsageAuto`, load with it off.
+
+That percent is **70% of the memory the process can reach** by default: the installed
 RAM, or the limit of its memory cgroup (a container, a systemd slice) where that is lower. Everything
 the setting limits, and the Preferences page, take their share of this one total
 (`photocraft_raster::memory::reachable_memory`). The percent is configurable from
